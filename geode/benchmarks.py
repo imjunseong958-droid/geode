@@ -1,0 +1,282 @@
+"""Commercial-Grade 7-Benchmark Torture Suite & 6-Item Paper Ablation Runner for GEODE."""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Optional
+
+import torch
+
+from geode.baselines import (
+    SolveReport,
+    VanillaNedoBaseline,
+    solve_block_jacobi_vbd,
+    solve_geode,
+    solve_ift_adjoint,
+    solve_lbfgs,
+    solve_newton_pcg,
+    solve_vanilla_nedo,
+)
+from geode.model import GeodeConfig, GeodeSolver
+from geode.physics import (
+    make_cloth_scene,
+    make_cosserat_rod_scene,
+    make_coupled_multiphysics_scene,
+    make_rigid_stack_and_fracture_scene,
+    make_tet_softbody_scene,
+)
+from geode.train import TrainConfig, train_geode
+
+
+@dataclass
+class BenchRow:
+    benchmark: str
+    method: str
+    params: int
+    fp16_kb: float
+    iters: int
+    wall_ms: float
+    init_energy: float
+    final_energy: float
+    final_grad_norm: float
+    whitened_grad_norm: float
+    penetrations: int
+
+
+def _row(bench: str, method: str, params: int, rep: SolveReport) -> BenchRow:
+    return BenchRow(
+        benchmark=bench,
+        method=method,
+        params=params,
+        fp16_kb=round(params * 2 / 1024.0, 2),
+        iters=rep.iterations,
+        wall_ms=round(rep.wall_ms, 2),
+        init_energy=round(rep.initial_energy, 5),
+        final_energy=round(rep.final_energy, 5),
+        final_grad_norm=float(f"{rep.final_grad_norm:.3e}"),
+        whitened_grad_norm=float(f"{rep.whitened_grad_norm:.3e}"),
+        penetrations=rep.penetrations,
+    )
+
+
+def build_commercial_suite(
+    device: str | torch.device = "cpu",
+    scale: str = "fast",
+) -> list[tuple[str, tuple]]:
+    """Construct the 6 forward torture benchmarks (Bench 7 is IFT differentiability).
+
+    scale='fast' runs cleanly on CPU in seconds; scale='paper' uses high-res Colab GPU meshes.
+    """
+    cloth_n = 8 if scale == "fast" else 24
+    hi_n = 12 if scale == "fast" else 48
+    tet_nx = 5 if scale == "fast" else 12
+    blocks = 6 if scale == "fast" else 16
+
+    return [
+        (
+            "B1_MultiLayer_Cloth_Contact",
+            make_cloth_scene(
+                grid_n=cloth_n, layers=2, stiffness_mu=150.0, stiffness_lam=450.0,
+                bending_k=0.03, with_sphere=True, device=device,
+            ),
+        ),
+        (
+            "B2_HighRes_Scaling",
+            make_cloth_scene(
+                grid_n=hi_n, layers=1, stiffness_mu=200.0, stiffness_lam=600.0,
+                bending_k=0.02, with_sphere=True, device=device,
+            ),
+        ),
+        (
+            "B3_Stiffness1e5_Mass1e4_Tet",
+            make_tet_softbody_scene(
+                nx=tet_nx, ny=2, nz=2, mu=300.0, lam=900.0,
+                stiffness_contrast=1.0e5, mass_contrast=1.0e4, device=device,
+            ),
+        ),
+        (
+            "B4_Flattened_Recovery_Tet",
+            make_tet_softbody_scene(
+                nx=4, ny=2, nz=2, mu=400.0, lam=1200.0,
+                flattened_init=True, device=device,
+            ),
+        ),
+        (
+            "B5_SE3_RigidTower_Fracture",
+            make_rigid_stack_and_fracture_scene(
+                num_blocks=blocks, glued=True, mass_ratio=100.0, glue_k=5.0e4, device=device,
+            ),
+        ),
+        (
+            "B6_Coupled_RigidCloth_Dirac",
+            make_coupled_multiphysics_scene(
+                cloth_n=cloth_n, rigid_mass=50.0, port_k=3.0e3, device=device,
+            ),
+        ),
+        (
+            "B6b_Cosserat_Rod_Darboux",
+            make_cosserat_rod_scene(num_pts=14 if scale == "fast" else 40, device=device),
+        ),
+    ]
+
+
+def run_benchmark_suite(
+    geode_solver: GeodeSolver,
+    nedo_baseline: Optional[VanillaNedoBaseline] = None,
+    device: str | torch.device = "cpu",
+    scale: str = "fast",
+    iters: int = 10,
+    out_json: Optional[str | Path] = None,
+) -> dict:
+    """Run all 7 commercial benchmarks comparing GEODE, GEODE+Stage2, NeDO, VBD, L-BFGS, Newton-PCG."""
+    geode_solver.to(device).eval()
+    if nedo_baseline is not None:
+        nedo_baseline.to(device).eval()
+
+    suite = build_commercial_suite(device=device, scale=scale)
+    rows: list[BenchRow] = []
+
+    for name, (scene, state0) in suite:
+        rows.append(_row(name, "VBD/BlockJacobi", 0, solve_block_jacobi_vbd(scene, state0, iters=iters)))
+        rows.append(_row(name, "L-BFGS", 0, solve_lbfgs(scene, state0, iters=iters)))
+        rows.append(_row(name, "Newton-PCG", 0, solve_newton_pcg(scene, state0, iters=max(4, iters // 2))))
+        if nedo_baseline is not None:
+            rows.append(
+                _row(
+                    name,
+                    "VanillaNeDO(flat)",
+                    nedo_baseline.num_parameters(),
+                    solve_vanilla_nedo(nedo_baseline, scene, state0, iters=iters),
+                )
+            )
+        rows.append(
+            _row(
+                name,
+                "GEODE(Stage1)",
+                geode_solver.num_parameters(),
+                solve_geode(geode_solver, scene, state0, iters=iters, polish_newton_pcg_steps=0),
+            )
+        )
+        rows.append(
+            _row(
+                name,
+                "GEODE(Stg1+2_PCG)",
+                geode_solver.num_parameters(),
+                solve_geode(geode_solver, scene, state0, iters=max(4, iters - 2), polish_newton_pcg_steps=2),
+            )
+        )
+
+    # Bench 7: Differentiability / IFT Adjoint Backward-Pass Acceleration
+    scene_ift, st0_ift = make_coupled_multiphysics_scene(cloth_n=6, rigid_mass=20.0, device=device)
+    rep_star = solve_geode(geode_solver, scene_ift, st0_ift, iters=8, polish_newton_pcg_steps=2)
+    dloss_dq = torch.zeros_like(rep_star.state.x)
+    dloss_dq[scene_ift.free_mask, 1] = 1.0  # Loss = sum of vertical positions
+
+    t_j = time.perf_counter()
+    w_jac, it_jac, res_jac = solve_ift_adjoint(scene_ift, rep_star.state, dloss_dq, precond_op=None, max_cg_iters=64)
+    ms_jac = (time.perf_counter() - t_j) * 1e3
+
+    t_g = time.perf_counter()
+    w_geo, it_geo, res_geo = solve_ift_adjoint(
+        scene_ift, rep_star.state, dloss_dq, precond_op=rep_star.last_op, max_cg_iters=64
+    )
+    ms_geo = (time.perf_counter() - t_g) * 1e3
+
+    cos_sim = float(
+        (
+            (w_jac * w_geo).sum()
+            / (torch.linalg.norm(w_jac).clamp_min(1e-12) * torch.linalg.norm(w_geo).clamp_min(1e-12))
+        ).item()
+    )
+    ift_report = {
+        "jacobi_cg_iters": it_jac,
+        "jacobi_ms": round(ms_jac, 2),
+        "jacobi_res": float(f"{res_jac:.3e}"),
+        "geode_spd_cg_iters": it_geo,
+        "geode_spd_ms": round(ms_geo, 2),
+        "geode_spd_res": float(f"{res_geo:.3e}"),
+        "adjoint_cosine_similarity": round(cos_sim, 6),
+    }
+
+    payload = {
+        "scale": scale,
+        "iters": iters,
+        "geode_params": geode_solver.num_parameters(),
+        "geode_fp16_kb": round(geode_solver.footprint_bytes_fp16() / 1024.0, 2),
+        "rows": [asdict(r) for r in rows],
+        "B7_IFT_Adjoint": ift_report,
+    }
+    if out_json is not None:
+        Path(out_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
+
+
+def run_ablation_study(
+    train_steps: int = 200,
+    device: str = "cpu",
+    eval_iters: int = 10,
+) -> list[dict]:
+    """Run the 6-item paper ablation study quantifying each mathematical component's gain."""
+    variants = [
+        ("GEODE-Core (Full)", GeodeConfig.core()),
+        ("w/o Multigrid AMG", GeodeConfig(use_multigrid=False)),
+        ("w/o Anisotropic Edge", GeodeConfig(use_anisotropic_edge=False)),
+        ("w/o Rank-4 SPD Basis", GeodeConfig(use_rank_spd_basis=False)),
+        ("w/o Primal-Dual r_trunc", GeodeConfig(use_r_trunc_feedback=False)),
+        ("w/o Scalar GRU Memory", GeodeConfig(use_scalar_memory=False)),
+        ("w/o Momentum Head", GeodeConfig(use_momentum_head=False)),
+    ]
+    eval_scenes = build_commercial_suite(device=device, scale="fast")
+    results = []
+    for label, cfg in variants:
+        solver = GeodeSolver(cfg)
+        train_geode(
+            solver,
+            TrainConfig(total_steps=train_steps, device=device, log_every=0, seed=42),
+        )
+        mean_w_grad = 0.0
+        mean_drop = 0.0
+        total_pens = 0
+        for _name, (sc, st0) in eval_scenes:
+            rep = solve_geode(solver, sc, st0, iters=eval_iters)
+            mean_w_grad += rep.whitened_grad_norm
+            mean_drop += (rep.initial_energy - rep.final_energy) / max(abs(rep.initial_energy), 1e-4)
+            total_pens += rep.penetrations
+        n_s = len(eval_scenes)
+        results.append(
+            {
+                "variant": label,
+                "params": solver.num_parameters(),
+                "fp16_kb": round(solver.footprint_bytes_fp16() / 1024.0, 2),
+                "mean_whitened_grad": float(f"{mean_w_grad / n_s:.4e}"),
+                "mean_rel_energy_drop": round(mean_drop / n_s, 4),
+                "total_penetrations": total_pens,
+            }
+        )
+    return results
+
+
+def format_markdown_table(payload: dict) -> str:
+    """Format benchmark payload as a crisp Markdown table ready for papers & README."""
+    lines = [
+        "| Benchmark | Method | Params | FP16 KB | Iters | Time (ms) | E_final | Whitened ||g|| | Pens |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in payload["rows"]:
+        lines.append(
+            f"| {r['benchmark']} | {r['method']} | {r['params']:,} | {r['fp16_kb']:.1f} | "
+            f"{r['iters']} | {r['wall_ms']:.2f} | {r['final_energy']:.4f} | "
+            f"{r['whitened_grad_norm']:.2e} | {r['penetrations']} |"
+        )
+    ift = payload["B7_IFT_Adjoint"]
+    lines.append("")
+    lines.append(
+        f"**B7 IFT Adjoint Backward Pass**: Jacobi-PCG = `{ift['jacobi_cg_iters']}` iters "
+        f"({ift['jacobi_ms']:.2f} ms) vs **GEODE Head-1 SPD-PCG** = `{ift['geode_spd_cg_iters']}` iters "
+        f"({ift['geode_spd_ms']:.2f} ms) | cosine sim = `{ift['adjoint_cosine_similarity']}`"
+    )
+    return "\n".join(lines)
