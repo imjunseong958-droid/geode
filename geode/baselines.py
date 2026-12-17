@@ -25,7 +25,7 @@ from torch import Tensor
 
 from geode.model import GeodeLinearOperator, GeodeSolver, GeodeStepState
 from geode.physics import UnifiedScene, UnifiedState
-from geode.sheaf import AmgHierarchy, SheafGraph, build_amg_hierarchy
+from geode.sheaf import AmgHierarchy, SheafGraph, build_amg_hierarchy, refresh_amg_metrics
 
 
 @dataclass
@@ -84,7 +84,6 @@ def _pcg_solve(
         z = precond(r) * mask
         rz_new = (r * z).sum()
         if rz <= 1e-30 or rz_new <= 0.0:
-            # Non-SPD guard (should never trigger for GEODE Head-1!)
             break
         beta = rz_new / rz
         p = z + beta * p
@@ -101,9 +100,9 @@ def solve_geode(
     lyapunov_guard: bool = True,
     polish_newton_pcg_steps: int = 0,
     polish_cg_iters: int = 8,
-    rebuild_hierarchy_every: int = 4,
+    refresh_metrics_every: int = 1,
 ) -> SolveReport:
-    """Run GEODE Stage 1 (+ optional Stage 2 SPD-PCG polishing) on a UnifiedScene."""
+    """Run GEODE v2 Stage 1 (+ optional Stage 2 SPD-PCG polishing) with zero CPU AMG rebuilds."""
     t0 = time.perf_counter()
     st = state0.clone()
     E0, g0 = scene.energy_and_grad(st)
@@ -114,15 +113,14 @@ def solve_geode(
 
     step_state = GeodeStepState()
     cur_E, cur_g = E0, g0
-    graph: Optional[SheafGraph] = None
-    hier: Optional[AmgHierarchy] = None
+    graph: SheafGraph = scene.build_sheaf_graph(st)
+    hier: AmgHierarchy = build_amg_hierarchy(graph, num_levels=solver.cfg.num_levels)
     last_op: Optional[GeodeLinearOperator] = None
 
     for k in range(iters):
-        if graph is None or (rebuild_hierarchy_every > 0 and k % rebuild_hierarchy_every == 0):
+        if k > 0 and refresh_metrics_every > 0 and k % refresh_metrics_every == 0:
             graph = scene.build_sheaf_graph(st)
-            hier = build_amg_hierarchy(graph, num_levels=solver.cfg.num_levels)
-        assert hier is not None
+            hier = refresh_amg_metrics(hier, graph)
 
         with torch.no_grad():
             dq_prop, op, next_state = solver.propose_step(
@@ -134,7 +132,6 @@ def solve_geode(
             else:
                 dq_dat = dq_prop
 
-        # Lyapunov monotone safeguard (triggers rarely thanks to structural SPD!).
         alpha = 1.0
         accepted = False
         st_next = st
@@ -162,11 +159,11 @@ def solve_geode(
         if g_trace[-1] <= 1e-6:
             break
 
-    # Optional Stage 2: Exact Newton-PCG Polishing using GEODE's Head-1 SPD Preconditioner!
+    # Optional Stage 2: Exact Newton-PCG Polishing using GEODE Head-1 SPD Preconditioner!
     if polish_newton_pcg_steps > 0 and float(torch.linalg.norm(cur_g).item()) > 1e-6:
         for _ in range(polish_newton_pcg_steps):
             graph = scene.build_sheaf_graph(st)
-            hier = build_amg_hierarchy(graph, num_levels=solver.cfg.num_levels)
+            hier = refresh_amg_metrics(hier, graph)
             with torch.no_grad():
                 op, _, _ = solver.build_operator(graph, hier, cur_g, state=step_state, iteration=iters)
                 last_op = op

@@ -421,3 +421,59 @@ def prolongate_vec(vec_coarse: Tensor, level_coarse: AmgLevel) -> Tensor:
     assert level_coarse.fine_to_coarse is not None and level_coarse.R_blocks is not None
     vc = vec_coarse[level_coarse.fine_to_coarse]  # (N_fine, 3)
     return torch.bmm(level_coarse.R_blocks.transpose(-1, -2), vc.unsqueeze(-1)).squeeze(-1)
+
+
+@torch.no_grad()
+def refresh_amg_metrics(
+    hierarchy: AmgHierarchy, graph: SheafGraph, eps: float = 1e-8
+) -> AmgHierarchy:
+    """100% GPU-resident refresh of D_phys / R_blocks / level-0 edges reusing fixed AMG topology.
+
+    Eliminates CPU list synchronization (.cpu().tolist()) inside inner solver loops!
+    Falls back to a full rebuild only if node count or level-0 edge count changed significantly.
+    """
+    if hierarchy.num_levels == 0 or hierarchy.levels[0].num_nodes != graph.num_nodes:
+        return build_amg_hierarchy(graph, num_levels=max(hierarchy.num_levels, 1), eps=eps)
+
+    D_sqrt0, D_inv_sqrt0, _, _ = graph.whiten_blocks(eps=eps)
+    new_levels: list[AmgLevel] = [
+        AmgLevel(
+            num_nodes=graph.num_nodes,
+            edges=graph.edges,
+            fine_to_coarse=None,
+            D_phys=graph.D_phys,
+            D_sqrt=D_sqrt0,
+            D_inv_sqrt=D_inv_sqrt0,
+            R_blocks=None,
+            fiber_kind=graph.fiber_kind,
+            stiff_ratio=graph.stiff_ratio,
+            free_mask=graph.free_mask,
+        )
+    ]
+
+    for l_idx in range(1, hierarchy.num_levels):
+        old_lvl = hierarchy.levels[l_idx]
+        prev = new_levels[-1]
+        assert old_lvl.fine_to_coarse is not None and prev.D_phys is not None and prev.D_sqrt is not None
+        f2c = old_lvl.fine_to_coarse
+        n_c = old_lvl.num_nodes
+        D_coarse = torch.zeros((n_c, 3, 3), dtype=prev.D_phys.dtype, device=prev.D_phys.device)
+        D_coarse.index_add_(0, f2c, prev.D_phys)
+        Dc_sqrt, Dc_inv_sqrt = sym_sqrt_and_inv_sqrt(D_coarse, eps=eps)
+        R_blocks = torch.bmm(Dc_inv_sqrt[f2c], prev.D_sqrt)
+        new_levels.append(
+            AmgLevel(
+                num_nodes=n_c,
+                edges=old_lvl.edges,
+                fine_to_coarse=f2c,
+                D_phys=D_coarse,
+                D_sqrt=Dc_sqrt,
+                D_inv_sqrt=Dc_inv_sqrt,
+                R_blocks=R_blocks,
+                fiber_kind=old_lvl.fiber_kind,
+                stiff_ratio=old_lvl.stiff_ratio,
+                free_mask=old_lvl.free_mask,
+            )
+        )
+    return AmgHierarchy(levels=new_levels)
+

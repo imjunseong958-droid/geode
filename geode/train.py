@@ -27,7 +27,7 @@ import torch
 from torch import Tensor
 
 from geode.baselines import VanillaNedoBaseline
-from geode.model import GeodeSolver, GeodeStepState
+from geode.model import GeodeLinearOperator, GeodeSolver, GeodeStepState
 from geode.physics import (
     UnifiedScene,
     UnifiedState,
@@ -37,7 +37,13 @@ from geode.physics import (
     make_rigid_stack_and_fracture_scene,
     make_tet_softbody_scene,
 )
-from geode.sheaf import AmgHierarchy, SheafGraph, build_amg_hierarchy
+from geode.sheaf import (
+    AmgHierarchy,
+    SheafGraph,
+    build_amg_hierarchy,
+    prolongate_vec,
+    refresh_amg_metrics,
+)
 
 
 @dataclass
@@ -48,7 +54,8 @@ class TrainConfig:
     min_lr: float = 1.0e-4
     weight_decay: float = 1e-5
     grad_clip: float = 1.0
-    lambda_res: float = 0.25  # Weight on final whitened residual norm ||D^{-1/2} g^(K)||^2
+    lambda_res: float = 0.30  # Weight on final whitened residual norm ||D^{-1/2} g^(K)||^2
+    lambda_precond: float = 0.35  # Hutchinson inverse-Hessian operator matching ||D^{1/2}(P_theta H z - z)||^2
     pool_size: int = 24
     reset_prob: float = 0.12
     log_every: int = 25
@@ -70,7 +77,6 @@ def _sample_procedural_scene(
     stage: int, rng: random.Random, device: torch.device, num_levels: int
 ) -> _PoolEntry:
     """Sample a domain-randomized procedural multiphysics scene for curriculum stage 0/1/2."""
-    # Stage 0: deformables + rods; Stage 1: adds multi-layer contact; Stage 2: full unified Sheaf!
     if stage == 0:
         domain = rng.choices(["cloth", "tet", "rod"], weights=[0.45, 0.35, 0.20])[0]
     elif stage == 1:
@@ -79,8 +85,8 @@ def _sample_procedural_scene(
         )[0]
     else:
         domain = rng.choices(
-            ["cloth_multi", "tet", "rod", "rigid_stack", "coupled"],
-            weights=[0.25, 0.20, 0.15, 0.20, 0.20],
+            ["cloth_multi", "cloth", "tet", "rod", "rigid_stack", "coupled"],
+            weights=[0.22, 0.15, 0.18, 0.13, 0.16, 0.16],
         )[0]
 
     stiff_exp = rng.uniform(0.0, 4.0)
@@ -88,9 +94,10 @@ def _sample_procedural_scene(
     stiff_contrast = 10.0**stiff_exp if rng.random() < 0.6 else 1.0
     mass_contrast = 10.0**mass_exp if rng.random() < 0.5 else 1.0
     dt = rng.choice([1.0 / 30.0, 1.0 / 60.0, 1.0 / 120.0])
+    is_cuda = device.type == "cuda"
 
     if domain == "cloth":
-        n = rng.choice([5, 6, 8])
+        n = rng.choice([6, 8, 12, 16] if is_cuda else [5, 6, 8])
         mu = 10.0 ** rng.uniform(1.0, 3.0)
         scene, state = make_cloth_scene(
             grid_n=n,
@@ -106,7 +113,7 @@ def _sample_procedural_scene(
             device=device,
         )
     elif domain == "cloth_multi":
-        n = rng.choice([5, 6])
+        n = rng.choice([6, 8, 10] if is_cuda else [5, 6])
         mu = 10.0 ** rng.uniform(1.5, 3.0)
         scene, state = make_cloth_scene(
             grid_n=n,
@@ -120,10 +127,23 @@ def _sample_procedural_scene(
             with_sphere=True,
             device=device,
         )
+        # Drop multi-layer cloth directly onto sphere with shear velocity so Planar-DAT & r_trunc fire!
+        if rng.random() < 0.75:
+            verts_per = (n + 1) * (n + 1)
+            state.x[:, 1] -= 0.045
+            state.x[verts_per:, 1] -= 0.020
+            state.x_prev.copy_(state.x)
+            free_f = scene.free_mask.unsqueeze(-1).to(state.x.dtype)
+            vel_kick = torch.tensor(
+                [rng.uniform(-1.2, 1.2), rng.uniform(-2.5, -0.8), rng.uniform(-1.2, 1.2)],
+                dtype=state.x.dtype,
+                device=device,
+            )
+            scene.x_tilde = state.x + free_f * (dt * vel_kick + (dt * dt) * scene.gravity)
     elif domain == "tet":
         mu = 10.0 ** rng.uniform(2.0, 3.8)
         scene, state = make_tet_softbody_scene(
-            nx=rng.choice([3, 4, 5]),
+            nx=rng.choice([3, 4, 5, 6] if is_cuda else [3, 4, 5]),
             ny=2,
             nz=2,
             mu=mu,
@@ -138,7 +158,7 @@ def _sample_procedural_scene(
         )
     elif domain == "rod":
         scene, state = make_cosserat_rod_scene(
-            num_pts=rng.choice([8, 10, 14]),
+            num_pts=rng.choice([10, 14, 20] if is_cuda else [8, 10, 14]),
             k_stretch=10.0 ** rng.uniform(2.0, 4.0),
             k_bend=10.0 ** rng.uniform(-0.5, 1.5),
             k_twist=10.0 ** rng.uniform(-0.5, 1.0),
@@ -147,7 +167,7 @@ def _sample_procedural_scene(
         )
     elif domain == "rigid_stack":
         scene, state = make_rigid_stack_and_fracture_scene(
-            num_blocks=rng.choice([4, 6, 8]),
+            num_blocks=rng.choice([4, 6, 8, 10] if is_cuda else [4, 6, 8]),
             glued=rng.random() < 0.65,
             mass_ratio=10.0 ** rng.uniform(0.0, 3.0),
             glue_k=10.0 ** rng.uniform(3.5, 5.5),
@@ -156,14 +176,13 @@ def _sample_procedural_scene(
         )
     else:  # coupled
         scene, state = make_coupled_multiphysics_scene(
-            cloth_n=rng.choice([4, 6]),
+            cloth_n=rng.choice([5, 6, 8] if is_cuda else [4, 6]),
             rigid_mass=10.0 ** rng.uniform(0.5, 2.5),
             port_k=10.0 ** rng.uniform(2.5, 4.5),
             dt=dt,
             device=device,
         )
 
-    # Apply random 3D initial perturbation / velocity kick so pool states stay rich and dynamic
     if rng.random() < 0.5:
         free = scene.free_mask & (~((scene.fiber_kind == 2) | (scene.fiber_kind == 3)))
         kick = 0.03 * torch.randn_like(state.x) * free.unsqueeze(-1).to(state.x.dtype)
@@ -189,7 +208,12 @@ def _advance_scene_tick(entry: _PoolEntry, new_state: UnifiedState, num_levels: 
 
     next_st = UnifiedState(x=st.x.clone(), x_prev=st.x.clone(), R=st.R.clone(), R_prev=st.R.clone())
     graph = scene.build_sheaf_graph(next_st)
-    hier = build_amg_hierarchy(graph, num_levels=num_levels)
+    # 100% GPU-resident metric refresh when AMG hierarchy already matches topology!
+    hier = (
+        refresh_amg_metrics(entry.hierarchy, graph)
+        if entry.hierarchy.num_levels > 0
+        else build_amg_hierarchy(graph, num_levels=num_levels)
+    )
     return _PoolEntry(
         scene=scene,
         state=next_st,
@@ -200,11 +224,99 @@ def _advance_scene_tick(entry: _PoolEntry, new_state: UnifiedState, num_levels: 
     )
 
 
+def _hutchinson_precond_loss(
+    scene: UnifiedScene,
+    st_eval: UnifiedState,
+    graph: SheafGraph,
+    hier: AmgHierarchy,
+    op: GeodeLinearOperator,
+    g_ref_tilde: Tensor,
+    rng: random.Random,
+) -> tuple[Tensor, float]:
+    """Dual-spectrum Hutchinson inverse-Hessian operator loss ||P_theta H_tilde z - z||^2.
+
+    Uses TWO complementary probes from a single energy/grad pass:
+      1. High-frequency Gaussian probe z_hi -> calibrates local P_diag & smoother S_l.
+      2. Algebraically smooth coarse-prolongated probe z_lo -> calibrates SA-AMG coarse
+         V-cycle gains gamma_l so Head-1 P_theta accelerates Stage-2 PCG and B7 IFT Adjoint!
+    Automatically skips indefinite curvature directions (z^T H z <= 0) on inverted/flattened states.
+    """
+    dtype = st_eval.x.dtype
+    device = st_eval.x.device
+    mask = graph.free_mask.unsqueeze(-1).to(dtype)
+    zero = torch.zeros((), dtype=dtype, device=device)
+    if not graph.free_mask.any():
+        return zero, 0.0
+
+    # Probe 1: high-frequency isotropic Gaussian probe on free DOFs
+    z_hi = torch.randn_like(g_ref_tilde) * mask
+    z_hi_n = torch.linalg.norm(z_hi).clamp_min(1e-12)
+    z1 = z_hi / z_hi_n
+
+    # Probe 2: algebraically smooth coarse-level prolongated mode + physical gradient mode
+    if hier.num_levels >= 2:
+        c_lvl = rng.randint(1, hier.num_levels - 1)
+        v_c = torch.randn((hier.levels[c_lvl].num_nodes, 3), dtype=dtype, device=device)
+        for lv in range(c_lvl, 0, -1):
+            v_c = prolongate_vec(v_c, hier.levels[lv])
+        v_c = v_c * mask
+        v_c_n = torch.linalg.norm(v_c).clamp_min(1e-12)
+        z_smooth = v_c / v_c_n
+    else:
+        z_smooth = z1
+
+    g_free = g_ref_tilde.detach() * mask
+    g_n = torch.linalg.norm(g_free)
+    if float(g_n.item()) > 1e-8:
+        z2_raw = 0.70 * z_smooth + 0.30 * (g_free / g_n)
+    else:
+        z2_raw = z_smooth
+    z2 = z2_raw / torch.linalg.norm(z2_raw).clamp_min(1e-12)
+
+    z1_phys = graph.unwhiten_disp(z1, op.D_inv_sqrt, op.R6_inv_sqrt)
+    z2_phys = graph.unwhiten_disp(z2, op.D_inv_sqrt, op.R6_inv_sqrt)
+
+    # Single forward/grad graph computes BOTH exact matrix-free HVPs cleanly
+    st_det = st_eval.detach()
+    with torch.enable_grad():
+        dq_h = torch.zeros_like(st_det.x, requires_grad=True)
+        E_h = scene.energy(st_det, dq_tangent=dq_h)
+        (g_h,) = torch.autograd.grad(E_h, dq_h, create_graph=True)
+        g_h = g_h * mask
+        (hv1,) = torch.autograd.grad((g_h * z1_phys).sum(), dq_h, retain_graph=True)
+        (hv2,) = torch.autograd.grad((g_h * z2_phys).sum(), dq_h, retain_graph=False)
+
+    hv1 = (hv1 * mask).detach()
+    hv2 = (hv2 * mask).detach()
+
+    hz1 = graph.whiten_grad(hv1, op.D_inv_sqrt, op.R6_inv_sqrt)
+    hz2 = graph.whiten_grad(hv2, op.D_inv_sqrt, op.R6_inv_sqrt)
+
+    terms: list[Tensor] = []
+    raw_errs: list[float] = []
+    for z_k, hz_k in ((z1, hz1), (z2, hz2)):
+        if not torch.isfinite(hz_k).all():
+            continue
+        rq = float((z_k * hz_k).sum().item())
+        if rq <= 1e-4:
+            continue
+        err = op.apply_whitened(hz_k) - z_k
+        err_sq = (err * err).sum()
+        if torch.isfinite(err_sq):
+            terms.append(torch.log1p(err_sq))
+            raw_errs.append(math.sqrt(max(float(err_sq.detach().item()), 0.0)))
+
+    if not terms:
+        return zero, 0.0
+    loss_p = sum(terms) / float(len(terms))
+    return loss_p, sum(raw_errs) / float(len(raw_errs))
+
+
 def train_geode(
     solver: GeodeSolver,
     cfg: Optional[TrainConfig] = None,
 ) -> dict[str, list[float]]:
-    """Train GEODE unsupervised via dimensionless incremental-potential descent."""
+    """Train GEODE unsupervised via dimensionless incremental-potential descent + SPD preconditioning."""
     cfg = cfg or TrainConfig()
     device = torch.device(cfg.device)
     solver.to(device)
@@ -230,6 +342,7 @@ def train_geode(
         "loss": [],
         "rel_res": [],
         "energy_drop_ratio": [],
+        "precond_err": [],
     }
     t0 = time.perf_counter()
 
@@ -268,10 +381,20 @@ def train_geode(
         w_sum = sum(weights)
 
         valid_rollout = True
+        st_precond: Optional[UnifiedState] = None
+        op_precond: Optional[GeodeLinearOperator] = None
         for k in range(K):
-            dq_prop, _, next_state = solver.propose_step(
+            if k > 0:
+                graph = scene.build_sheaf_graph(st.detach())
+                hier = refresh_amg_metrics(hier, graph)
+            if k == K - 1:
+                st_precond = st.detach()
+            dq_prop, op_k, next_state = solver.propose_step(
                 graph, hier, cur_g, state=step_state, iteration=k, use_momentum=True
             )
+            if k == K - 1:
+                op_precond = op_k
+
             # Soft-clamped step magnitude during training prevents NaN explosions on extreme inits
             dq_norm = torch.linalg.norm(dq_prop, dim=-1, keepdim=True)
             dq_safe = dq_prop * (0.5 / dq_norm.clamp_min(0.5))
@@ -314,7 +437,20 @@ def train_geode(
         # Final whitened gradient residual loss ||D^{-1/2} g^(K)||^2 / ||D^{-1/2} g^(0)||^2
         gK_tilde = graph.whiten_grad(cur_g, D_inv_sqrt0, R6_inv_sqrt0)
         rel_res_sq = (gK_tilde * gK_tilde).sum() / g0_w_sq
-        loss = loss_energy + cfg.lambda_res * torch.log1p(rel_res_sq)
+
+        # Dual-spectrum Hutchinson inverse-Hessian preconditioner loss on Head-1 P_theta!
+        loss_precond = torch.zeros((), dtype=st.x.dtype, device=device)
+        precond_err_val = 0.0
+        if cfg.lambda_precond > 0.0 and st_precond is not None and op_precond is not None:
+            loss_precond, precond_err_val = _hutchinson_precond_loss(
+                scene, st_precond, graph, hier, op_precond, g0_tilde, rng
+            )
+
+        loss = (
+            loss_energy
+            + cfg.lambda_res * torch.log1p(rel_res_sq)
+            + cfg.lambda_precond * loss_precond
+        )
 
         if torch.isfinite(loss):
             loss.backward()
@@ -334,13 +470,15 @@ def train_geode(
             history["loss"].append(float(loss.detach().item()))
             history["rel_res"].append(rel_res_val)
             history["energy_drop_ratio"].append(drop_val)
+            history["precond_err"].append(precond_err_val)
 
             if cfg.log_every > 0 and (step % cfg.log_every == 0 or step == 1 or step == cfg.total_steps):
                 elapsed = time.perf_counter() - t0
                 print(
                     f"[GEODE step {step:4d}/{cfg.total_steps} | stg {stage} | {entry.domain:11s}] "
                     f"loss={loss.item():+.4f} | rel_res={rel_res_val:.4f} | "
-                    f"dE/g0^2={drop_val:+.4f} | lr={scheduler.get_last_lr()[0]:.2e} | {elapsed:.1f}s"
+                    f"p_err={precond_err_val:.3f} | dE/g0^2={drop_val:+.4f} | "
+                    f"lr={scheduler.get_last_lr()[0]:.2e} | {elapsed:.1f}s"
                 )
 
     solver.eval()

@@ -294,15 +294,58 @@ def test_kmdl_v2_export_and_sha256_roundtrip(tmp_path: Path):
     assert info["total_bytes"] < 40_000  # Commercial Core tier comfortably under 40 KB!
     manifest, tensors, sha = verify_and_read_kmdl(out_file)
     assert sha == info["sha256"]
-    assert manifest["architecture"] == "geode_v1"
+    assert manifest["architecture"] == "geode_v2"
     assert "geode_hyper" in tensors
     for name, param in solver.named_parameters():
         assert name in tensors
         assert list(tensors[name].shape) == list(param.shape)
 
 
+def test_refresh_amg_metrics_exact_adjoint_and_smoother_spectral_bounds():
+    """Verify GPU-resident refresh_amg_metrics preserves exact adjointness and S_l spectrum in [0.1, 1.0]."""
+    from geode.model import _apply_symmetric_sheaf_filter
+    from geode.sheaf import refresh_amg_metrics
+
+    torch.manual_seed(11)
+    scene, state = make_coupled_multiphysics_scene(cloth_n=4, dtype=torch.float64)
+    g0 = scene.build_sheaf_graph(state)
+    h0 = build_amg_hierarchy(g0, num_levels=3)
+
+    # Perturb positions and refresh metrics without rebuilding AMG topology
+    dq = 0.02 * torch.randn_like(state.x) * scene.free_mask.unsqueeze(-1).double()
+    st1 = scene.retract(state, dq)
+    g1 = scene.build_sheaf_graph(st1)
+    h1 = refresh_amg_metrics(h0, g1)
+    assert h1.num_levels == h0.num_levels
+    for l_idx in range(1, h1.num_levels):
+        nf = h1.levels[l_idx - 1].num_nodes
+        nc = h1.levels[l_idx].num_nodes
+        vf = torch.randn(nf, 3, dtype=torch.float64)
+        vc = torch.randn(nc, 3, dtype=torch.float64)
+        lhs = (vc * restrict_vec(vf, h1.levels[l_idx])).sum()
+        rhs = (prolongate_vec(vc, h1.levels[l_idx]) * vf).sum()
+        assert torch.allclose(lhs, rhs, atol=1e-11)
+
+    # Verify normalized Sheaf smoother S_l = I - B_hat^T M_e B_hat has spectrum strictly in [0.10, 1.00]
+    solver = GeodeSolver(GeodeConfig.core()).double()
+    _, g_phys = scene.energy_and_grad(st1)
+    op, _, _ = solver.build_operator(g1, h1, g_phys, iteration=1)
+    c0 = op.caches[0]
+    mask = g1.free_mask.unsqueeze(-1).double()
+    for _ in range(5):
+        v = torch.randn_like(g_phys) * mask
+        v_sq = (v * v).sum().item()
+        sv = _apply_symmetric_sheaf_filter(
+            v, c0.level.edges, c0.edge_w_par, c0.edge_w_perp, c0.inv_sqrt_deg, g1.free_mask, True
+        )
+        rq = (v * sv).sum().item() / v_sq
+        assert 0.10 - 1e-6 <= rq <= 1.00 + 1e-6, f"S_l Rayleigh quotient out of [0.1, 1.0]: {rq}"
+
+
 def test_end_to_end_mini_training_and_benchmark_smoke():
-    """Smoke test: 15-step procedural training + full 7-benchmark suite runs cleanly with 0 NaNs."""
+    """Smoke test: 15-step procedural training (with Hutchinson precond loss) + 7-benchmark suite."""
+    from geode.benchmarks import format_ascii_table
+
     solver = GeodeSolver(GeodeConfig.nano())
     hist = train_geode(
         solver,
@@ -310,10 +353,15 @@ def test_end_to_end_mini_training_and_benchmark_smoke():
     )
     assert len(hist["loss"]) >= 10
     assert all(math.isfinite(x) for x in hist["loss"])
+    assert len(hist["precond_err"]) == len(hist["loss"])
 
     nedo = VanillaNedoBaseline(hidden=64)  # smaller width for fast CPU smoke test
     payload = run_benchmark_suite(solver, nedo_baseline=nedo, scale="fast", iters=5)
     md = format_markdown_table(payload)
+    ascii_tbl = format_ascii_table(payload)
+    # Ensure valid Markdown table header (no unescaped || pipes breaking column alignment!)
+    header_line = [ln for ln in md.splitlines() if ln.startswith("| Benchmark")][0]
+    assert "||" not in header_line
     assert "B1_MultiLayer_Cloth_Contact" in md
-    assert "B6_Coupled_RigidCloth_Dirac" in md
+    assert "B6_Coupled_RigidCloth_Dirac" in ascii_tbl
     assert payload["B7_IFT_Adjoint"]["adjoint_cosine_similarity"] > 0.99

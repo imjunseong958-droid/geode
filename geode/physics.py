@@ -498,7 +498,9 @@ class UnifiedScene:
         strain_list: list[Tensor] = []
         kind_list: list[Tensor] = []
 
-        # Exact analytical FEM diagonal Hessian scale for 2D triangles: A * (mu + lam) * ||grad N_i||^2
+        # Exact O(3)-equivariant anisotropic 3x3 diagonal Hessian for 2D Stable Neo-Hookean triangles!
+        # In-plane:  A * (mu * ||b_i||^2 * P_tan + lam * (g_i g_i^T)), where g_i = F @ b_i
+        # Normal:    A * max(lam * (J - 1), 0) * ||b_i||^2 * (n n^T)  (0 at rest, exact stress-stiffness under tension!)
         if self.triangles is not None and self.triangles.numel() > 0:
             assert (
                 self.tri_Dm_inv is not None
@@ -506,14 +508,58 @@ class UnifiedScene:
                 and self.tri_mu is not None
                 and self.tri_lam is not None
             )
+            x0 = state.x[self.triangles[:, 0]]
+            x1 = state.x[self.triangles[:, 1]]
+            x2 = state.x[self.triangles[:, 2]]
+            Ds = torch.stack([x1 - x0, x2 - x0], dim=-1)  # (T, 3, 2)
+            F_mat = torch.bmm(Ds, self.tri_Dm_inv)  # (T, 3, 2)
+            f0, f1 = F_mat[:, :, 0], F_mat[:, :, 1]
+            cross_f = torch.linalg.cross(f0, f1, dim=-1)
+            n_tri, J_col = safe_unit(cross_f, eps=1e-8)  # (T, 3), (T, 1)
+            J_tri = J_col.squeeze(-1)
+            nn_t = torch.bmm(n_tri.unsqueeze(-1), n_tri.unsqueeze(-2))  # (T, 3, 3)
+            P_tan = eye3.unsqueeze(0) - nn_t  # rank-2 tangent projector (exact O(3)-equivariant!)
+            # Geometric stress stiffness in normal direction: mu + lam*(J - alpha) = lam*(J - 1)
+            k_norm_mat = F.relu(self.tri_lam * (J_tri - 1.0))
+
             # Shape function gradients in 2D ref frame: b1 = row0(Dm_inv), b2 = row1(Dm_inv), b0 = -(b1 + b2)
             b1 = self.tri_Dm_inv[:, 0, :]  # (T, 2)
             b2 = self.tri_Dm_inv[:, 1, :]  # (T, 2)
             b0 = -(b1 + b2)
-            k_mat = self.tri_area * (self.tri_mu + self.tri_lam)
             for local_i, bi in enumerate((b0, b1, b2)):
-                k_node = k_mat * (bi * bi).sum(dim=-1)
-                D_stiff.index_add_(0, self.triangles[:, local_i], k_node[:, None, None] * eye3)
+                bi_sq = (bi * bi).sum(dim=-1)  # (T,)
+                # Tangent vector g_i = F @ b_i in R^3 (exact Jacobian of J w.r.t. x_i up to cofactor)
+                g_i = torch.bmm(F_mat, bi.unsqueeze(-1)).squeeze(-1)  # (T, 3)
+                gg_t = torch.bmm(g_i.unsqueeze(-1), g_i.unsqueeze(-2))
+                # Exact SPD tangent + tension normal 3x3 block:
+                K_tri = self.tri_area[:, None, None] * (
+                    (self.tri_mu * bi_sq)[:, None, None] * P_tan
+                    + self.tri_lam[:, None, None] * gg_t
+                    + (k_norm_mat * bi_sq)[:, None, None] * nn_t
+                )
+                D_stiff.index_add_(0, self.triangles[:, local_i], K_tri)
+
+        # Discrete hinge bending diagonal normal Hessian (anisotropic along hinge triangle normals!)
+        if self.bend_quads is not None and self.bend_quads.numel() > 0:
+            assert self.bend_stiffness is not None
+            p0 = state.x[self.bend_quads[:, 0]]
+            p1 = state.x[self.bend_quads[:, 1]]
+            p2 = state.x[self.bend_quads[:, 2]]
+            p3 = state.x[self.bend_quads[:, 3]]
+            e = p1 - p0
+            _, e_len = safe_unit(e, eps=1e-8)
+            n1, a1 = safe_unit(torch.linalg.cross(p2 - p0, e, dim=-1), eps=1e-8)
+            n2, a2 = safe_unit(torch.linalg.cross(e, p3 - p0, dim=-1), eps=1e-8)
+            h1 = (a1.squeeze(-1) / e_len.squeeze(-1).clamp_min(1e-4)).clamp_min(1e-3)
+            h2 = (a2.squeeze(-1) / e_len.squeeze(-1).clamp_min(1e-4)).clamp_min(1e-3)
+            kb = self.bend_stiffness * e_len.squeeze(-1)
+            K_b2 = (kb / (h1 * h1))[:, None, None] * torch.bmm(n1.unsqueeze(-1), n1.unsqueeze(-2))
+            K_b3 = (kb / (h2 * h2))[:, None, None] * torch.bmm(n2.unsqueeze(-1), n2.unsqueeze(-2))
+            K_b01 = 0.25 * (K_b2 + K_b3)
+            D_stiff.index_add_(0, self.bend_quads[:, 2], K_b2)
+            D_stiff.index_add_(0, self.bend_quads[:, 3], K_b3)
+            D_stiff.index_add_(0, self.bend_quads[:, 0], K_b01)
+            D_stiff.index_add_(0, self.bend_quads[:, 1], K_b01)
 
         # Exact analytical FEM diagonal Hessian scale for 3D tets: V * (mu + lam) * ||grad N_i||^2
         if self.tets is not None and self.tets.numel() > 0:
@@ -718,6 +764,43 @@ class UnifiedScene:
                 nh = n_hat[active]
                 nn_t = torch.bmm(nh.unsqueeze(-1), nh.unsqueeze(-2))
                 D_stiff[active] = D_stiff[active] + k_n[:, None, None] * nn_t
+
+        # Vertex-Triangle active multi-layer/self contact normal Hessian & contact edges
+        if self.contacts.vt_pairs is not None and self.contacts.vt_pairs.numel() > 0:
+            vt = self.contacts.vt_pairs
+            vp = state.x[vt[:, 0]]
+            ta = state.x[vt[:, 1]]
+            tb = state.x[vt[:, 2]]
+            tc = state.x[vt[:, 3]]
+            n_tri, _ = safe_unit(torch.linalg.cross(tb - ta, tc - ta, dim=-1), eps=1e-8)
+            centroid = (ta + tb + tc) / 3.0
+            diff = vp - centroid
+            dist_n = (diff * n_tri).sum(dim=-1).abs()
+            rad_tri = torch.linalg.norm(ta - centroid, dim=-1).clamp_min(1e-4)
+            in_plane = torch.linalg.norm(diff - (diff * n_tri).sum(dim=-1, keepdim=True) * n_tri, dim=-1)
+            excess = F.relu(in_plane - rad_tri)
+            d_vt = torch.sqrt(dist_n * dist_n + excess * excess + 1e-12)
+            pen = F.relu(self.contacts.d_hat - d_vt)
+            active = pen > 0.0
+            if active.any():
+                k_n = (k_c_scale * pen[active]).clamp_min(1.0)
+                nh = n_tri[active]
+                nn_t = k_n[:, None, None] * torch.bmm(nh.unsqueeze(-1), nh.unsqueeze(-2))
+                D_stiff.index_add_(0, vt[active, 0], nn_t)
+                nn_tri_share = (1.0 / 9.0) * nn_t
+                D_stiff.index_add_(0, vt[active, 1], nn_tri_share)
+                D_stiff.index_add_(0, vt[active, 2], nn_tri_share)
+                D_stiff.index_add_(0, vt[active, 3], nn_tri_share)
+                # Add contact coupling edge between colliding upper vertex and lower triangle anchor
+                ua = vt[active, 0]
+                ub = vt[active, 1]
+                src_list.append(ua)
+                dst_list.append(ub)
+                k_list.append(k_n)
+                l_list.append(d_vt[active].clamp_min(1e-4))
+                dir_list.append(nh)
+                strain_list.append(-pen[active] / self.contacts.d_hat)
+                kind_list.append(torch.full_like(ua, EDGE_CONTACT))
 
         # Rigid-rigid active contact edges (critical so AMG coarsens rigid stacks top-to-bottom!)
         if self.rigid_pairs is not None and self.rigid_radius is not None and self.rigid_pairs.shape[0] > 1:
