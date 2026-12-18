@@ -20,13 +20,13 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 
-from geode.model import GeodeSolver
+from geode.model import GEODE_EDGE_SCALARS, GEODE_NODE_SCALARS, GeodeSolver
 
 KMDL_MAGIC = b"KMDL\x02\x00\x00\x00"
 KMDL_ALIGNMENT = 64
 HEADER_BYTES = 48
+GEODE_NONCOMMERCIAL_LICENSE = "PolyForm-Noncommercial-1.0.0"
 
 
 def _align_up(value: int, align: int = KMDL_ALIGNMENT) -> int:
@@ -48,10 +48,10 @@ def export_geode_to_kmdl(
     solver: GeodeSolver,
     out_path: str | Path,
     model_id: str = "kerf.geode",
-    version: str = "1.0.0",
+    version: str = "2.0.0",
     dtype: str = "f16",
 ) -> dict[str, Any]:
-    """Export trained GEODE weights to a verified, 64-byte-aligned .kmdl v2 binary capsule."""
+    """Export trained GEODE 2.0 weights to a verified, 64-byte-aligned .kmdl v2 binary capsule."""
     if dtype not in ("f16", "f32"):
         raise ValueError(f"Unsupported kmdl dtype '{dtype}', expected 'f16' or 'f32'")
 
@@ -77,20 +77,20 @@ def export_geode_to_kmdl(
             }
         )
 
-    # Pack all trainable GEODE parameter tensors
     for name, param in solver.named_parameters():
         arr = param.detach().cpu().numpy().astype(np_dtype)
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"Parameter '{name}' contains non-finite values")
         append_tensor(name, arr, kmdl_dtype)
 
-    # Pack architectural hyperparameters into a compact f32 tensor for zero-Python loading
+    # Pack full GEODE 2.0 architectural hyperparameters into a compact f32 tensor (prefix-compatible
+    # with GEODE 1.x indices [0..10], extended with GEODE 2.0 flags [10..19]).
     cfg = solver.cfg
     hyper = np.array(
         [
             float(cfg.hidden_node),
             float(cfg.hidden_edge),
-            float(cfg.mem_dim),
+            float(cfg.mem_dim if cfg.use_scalar_memory else 0),
             float(cfg.num_levels),
             float(cfg.spd_floor),
             float(cfg.edge_gain_max),
@@ -98,12 +98,20 @@ def export_geode_to_kmdl(
             1.0 if cfg.use_anisotropic_edge else 0.0,
             float(cfg.coarse_poly_order),
             1.0 if cfg.use_phi_gating else 0.0,
+            # GEODE 2.0 extensions [10..19]
+            1.0 if cfg.use_6dof_coarse else 0.0,
+            1.0 if cfg.use_true_sheaf else 0.0,
+            1.0 if cfg.use_smoothed_prolongation else 0.0,
+            float(cfg.prol_gain_max),
+            1.0 if cfg.use_momentum_head else 0.0,
+            1.0 if cfg.use_sgs_flux_head else 0.0,
+            float(GEODE_NODE_SCALARS),
+            float(GEODE_EDGE_SCALARS),
         ],
         dtype=np.float32,
     )
     append_tensor("geode_hyper", hyper, "f32")
 
-    # Pad final slab to 64-byte boundary for clean GPU buffer alignment
     final_len = _align_up(len(slab), KMDL_ALIGNMENT)
     if final_len > len(slab):
         slab.extend(b"\x00" * (final_len - len(slab)))
@@ -124,13 +132,20 @@ def export_geode_to_kmdl(
             ],
         },
         "tensors": tensor_specs,
-        "estimated_step_us": 80 if cfg.hidden_node <= 64 else 160,
-        "max_storage_buffers": 5,
+        "estimated_step_us": 60 if cfg.hidden_node <= 48 else (90 if cfg.hidden_node <= 64 else 160),
+        "max_storage_buffers": 6,
         "metadata": {
             "family": "GEODE",
+            "generation": "2",
+            "license": GEODE_NONCOMMERCIAL_LICENSE,
+            "domain_partition": "2-domain (ZeroModel + GEODE)",
             "params": str(solver.num_parameters()),
             "weight_dtype": dtype,
-            "equivariance": "O(3)/SO(3)-Weyl-SPD",
+            "equivariance": "Parity-Graded O(3)/Cl(3,0)-Hodge-Sheaf-SPD",
+            "features": (
+                f"6dof={int(cfg.use_6dof_coarse)},sheaf={int(cfg.use_true_sheaf)},"
+                f"gamblet={int(cfg.use_smoothed_prolongation)},sgs={int(cfg.use_sgs_flux_head)}"
+            ),
         },
     }
     manifest_json = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")

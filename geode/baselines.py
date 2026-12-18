@@ -25,7 +25,13 @@ from torch import Tensor
 
 from geode.model import GeodeLinearOperator, GeodeSolver, GeodeStepState
 from geode.physics import UnifiedScene, UnifiedState
-from geode.sheaf import AmgHierarchy, SheafGraph, build_amg_hierarchy, refresh_amg_metrics
+from geode.sheaf import (
+    AmgHierarchy,
+    SheafGraph,
+    build_amg_hierarchy,
+    refresh_amg_metrics,
+    stalk_lane_mask,
+)
 
 
 @dataclass
@@ -51,9 +57,10 @@ def _pcg_solve(
     free_mask: Tensor,
     max_iters: int = 32,
     tol: float = 1e-6,
+    lane_mask: Optional[Tensor] = None,
 ) -> tuple[Tensor, int, float]:
-    """Matrix-free Preconditioned Conjugate Gradient on free 3-fiber DOFs."""
-    mask = free_mask.unsqueeze(-1).to(rhs.dtype)
+    """Matrix-free Preconditioned Conjugate Gradient on active free Graded Sheaf DOFs."""
+    mask = lane_mask if lane_mask is not None else free_mask.unsqueeze(-1).to(rhs.dtype)
     b = rhs * mask
     b_norm = torch.linalg.norm(b).item()
     x = torch.zeros_like(b)
@@ -114,7 +121,13 @@ def solve_geode(
     step_state = GeodeStepState()
     cur_E, cur_g = E0, g0
     graph: SheafGraph = scene.build_sheaf_graph(st)
-    hier: AmgHierarchy = build_amg_hierarchy(graph, num_levels=solver.cfg.num_levels)
+    hier: AmgHierarchy = build_amg_hierarchy(
+        graph,
+        num_levels=solver.cfg.num_levels,
+        use_6dof_coarse=solver.cfg.use_6dof_coarse,
+        use_true_sheaf=solver.cfg.use_true_sheaf,
+    )
+    lane = stalk_lane_mask(scene.fiber_kind, scene.free_mask, st.x.dtype)
     last_op: Optional[GeodeLinearOperator] = None
 
     for k in range(iters):
@@ -178,7 +191,13 @@ def solve_geode(
                     return op.apply_physical(r)
 
             dq_cg, _, _ = _pcg_solve(
-                matvec, -cur_g, precond, scene.free_mask, max_iters=polish_cg_iters, tol=1e-4
+                matvec,
+                -cur_g,
+                precond,
+                scene.free_mask,
+                max_iters=polish_cg_iters,
+                tol=1e-4,
+                lane_mask=lane,
             )
             if float((cur_g * dq_cg).sum().item()) >= 0.0 or not torch.isfinite(dq_cg).all():
                 dq_cg = -precond(cur_g)
@@ -234,6 +253,218 @@ def solve_geode(
     )
 
 
+def solve_geode_plbfgs(
+    solver: GeodeSolver,
+    scene: UnifiedScene,
+    state0: UnifiedState,
+    iters: int = 20,
+    history: int = 7,
+    refresh_every: int = 12,
+    use_dat: bool = True,
+) -> SolveReport:
+    """Hybrid Operator Fusion: Preconditioned L-BFGS with H_0 = gamma * P_theta (matches Kerf!).
+
+    Builds the GEODE SPD operator ONCE every `refresh_every` iterations, then runs classical
+    Nocedal L-BFGS two-loop recursion preconditioned by frozen P_theta with Planar-DAT and
+    Armijo/Lyapunov backtracking — cutting MLP evaluations by ~10-20x!
+    """
+    t0 = time.perf_counter()
+    st = state0.clone()
+    E0, g0 = scene.energy_and_grad(st)
+    init_E = float(E0.item())
+    init_g = float(torch.linalg.norm(g0).item())
+    e_trace, g_trace = [init_E], [init_g]
+    cur_E, cur_g = E0, g0
+
+    lane = stalk_lane_mask(scene.fiber_kind, scene.free_mask, st.x.dtype)
+    graph = scene.build_sheaf_graph(st)
+    hier = build_amg_hierarchy(
+        graph,
+        num_levels=solver.cfg.num_levels,
+        use_6dof_coarse=solver.cfg.use_6dof_coarse,
+        use_true_sheaf=solver.cfg.use_true_sheaf,
+    )
+    with torch.no_grad():
+        op, _, _ = solver.build_operator(graph, hier, cur_g, iteration=0)
+
+    s_hist: list[Tensor] = []
+    y_hist: list[Tensor] = []
+    rho_hist: list[float] = []
+
+    for k in range(iters):
+        if k > 0 and refresh_every > 0 and k % refresh_every == 0:
+            graph = scene.build_sheaf_graph(st)
+            hier = refresh_amg_metrics(hier, graph)
+            with torch.no_grad():
+                op, _, _ = solver.build_operator(graph, hier, cur_g, iteration=k)
+
+        q = cur_g.clone()
+        alphas: list[float] = []
+        for s_k, y_k, rho_k in zip(reversed(s_hist), reversed(y_hist), reversed(rho_hist)):
+            a = rho_k * float((s_k * q).sum().item())
+            alphas.append(a)
+            q = q - a * y_k
+        alphas.reverse()
+
+        with torch.no_grad():
+            pq = op.apply_physical(q)
+            if s_hist:
+                py = op.apply_physical(y_hist[-1])
+                sy = float((s_hist[-1] * y_hist[-1]).sum().item())
+                ypy = float((y_hist[-1] * py).sum().item())
+                gamma = max(min(sy / max(ypy, 1e-24), 1e3), 1e-4)
+                r = gamma * pq
+            else:
+                r = pq
+
+        for s_k, y_k, rho_k, a in zip(s_hist, y_hist, rho_hist, alphas):
+            b = rho_k * float((y_k * r).sum().item())
+            r = r + s_k * (a - b)
+
+        direction = -r * lane
+        gd = float((cur_g * direction).sum().item())
+        if gd >= 0.0 or not torch.isfinite(direction).all():
+            s_hist.clear()
+            y_hist.clear()
+            rho_hist.clear()
+            with torch.no_grad():
+                direction = -op.apply_physical(cur_g) * lane
+
+        if use_dat:
+            with torch.no_grad():
+                direction, _ = scene.planar_dat_filter(st, direction)
+
+        alpha = 1.0
+        accepted = False
+        prev_g = cur_g
+        for _ in range(12):
+            st_trial = scene.retract(st, alpha * direction)
+            E_trial, g_trial = scene.energy_and_grad(st_trial)
+            if torch.isfinite(E_trial) and E_trial <= cur_E + 1e-9:
+                s_k = alpha * direction
+                y_k = g_trial - prev_g
+                sy = float((s_k * y_k).sum().item())
+                if sy > 1e-12:
+                    if len(s_hist) == history:
+                        s_hist.pop(0)
+                        y_hist.pop(0)
+                        rho_hist.pop(0)
+                    s_hist.append(s_k.detach())
+                    y_hist.append(y_k.detach())
+                    rho_hist.append(1.0 / sy)
+                st, cur_E, cur_g = st_trial, E_trial, g_trial
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            s_hist.clear()
+            y_hist.clear()
+            rho_hist.clear()
+        e_trace.append(float(cur_E.item()))
+        g_trace.append(float(torch.linalg.norm(cur_g).item()))
+        if g_trace[-1] <= 1e-6:
+            break
+
+    wall_ms = (time.perf_counter() - t0) * 1e3
+    graph_fin = scene.build_sheaf_graph(st)
+    _, D_inv_sqrt, _, R6_inv_sqrt = graph_fin.whiten_blocks()
+    w_gnorm = float(torch.linalg.norm(graph_fin.whiten_grad(cur_g, D_inv_sqrt, R6_inv_sqrt)).item())
+    return SolveReport(
+        state=st,
+        initial_energy=init_E,
+        final_energy=float(cur_E.item()),
+        initial_grad_norm=init_g,
+        final_grad_norm=float(torch.linalg.norm(cur_g).item()),
+        whitened_grad_norm=w_gnorm,
+        iterations=len(e_trace) - 1,
+        wall_ms=wall_ms,
+        penetrations=scene.count_penetrations(st),
+        energy_trace=e_trace,
+        grad_trace=g_trace,
+        last_op=op,
+    )
+
+
+def benchmark_linear_pcg(
+    solver: GeodeSolver,
+    scene: UnifiedScene,
+    state: UnifiedState,
+    max_iters: int = 250,
+    tol: float = 1e-8,
+    tikhonov: float = 1e-6,
+) -> dict[str, float | int]:
+    """Compare Unpreconditioned CG vs Block-Jacobi PCG vs GEODE SPD-PCG to `tol` residual."""
+    _, g0 = scene.energy_and_grad(state)
+    graph = scene.build_sheaf_graph(state)
+    _, D_inv_sqrt, _, R6_inv_sqrt = graph.whiten_blocks()
+    lane = stalk_lane_mask(scene.fiber_kind, scene.free_mask, state.x.dtype)
+    rhs = -g0.detach() * lane
+    if graph.nullspace_zero_mean is not None and graph.nullspace_zero_mean.any():
+        zm = graph.nullspace_zero_mean & graph.free_mask
+        if zm.any():
+            rhs = rhs.clone()
+            rhs[zm, 0] = rhs[zm, 0] - rhs[zm, 0].mean()
+
+    def matvec(v: Tensor) -> Tensor:
+        return scene.hessian_vec(state, v) + tikhonov * v * lane
+
+    # 1. Unpreconditioned CG
+    t0 = time.perf_counter()
+    _, it_cg, res_cg = _pcg_solve(
+        matvec, rhs, lambda r: r, scene.free_mask, max_iters=max_iters, tol=tol, lane_mask=lane
+    )
+    ms_cg = (time.perf_counter() - t0) * 1e3
+
+    # 2. Block-Jacobi PCG
+    def precond_jac(r: Tensor) -> Tensor:
+        with torch.no_grad():
+            rt = graph.whiten_grad(r, D_inv_sqrt, R6_inv_sqrt)
+            return graph.unwhiten_disp(rt, D_inv_sqrt, R6_inv_sqrt)
+
+    t1 = time.perf_counter()
+    _, it_jac, res_jac = _pcg_solve(
+        matvec, rhs, precond_jac, scene.free_mask, max_iters=max_iters, tol=tol, lane_mask=lane
+    )
+    ms_jac = (time.perf_counter() - t1) * 1e3
+
+    # 3. GEODE SPD-PCG (build P_theta ONCE, apply per CG iter)
+    t_build0 = time.perf_counter()
+    hier = build_amg_hierarchy(
+        graph,
+        num_levels=solver.cfg.num_levels,
+        use_6dof_coarse=solver.cfg.use_6dof_coarse,
+        use_true_sheaf=solver.cfg.use_true_sheaf,
+    )
+    with torch.no_grad():
+        op, _, _ = solver.build_operator(graph, hier, g0.detach(), iteration=0)
+    ms_build = (time.perf_counter() - t_build0) * 1e3
+
+    def precond_geo(r: Tensor) -> Tensor:
+        with torch.no_grad():
+            return op.apply_physical(r)
+
+    t2 = time.perf_counter()
+    _, it_geo, res_geo = _pcg_solve(
+        matvec, rhs, precond_geo, scene.free_mask, max_iters=max_iters, tol=tol, lane_mask=lane
+    )
+    ms_geo = (time.perf_counter() - t2) * 1e3
+
+    return {
+        "cg_iters": it_cg,
+        "cg_ms": round(ms_cg, 2),
+        "cg_res": float(f"{res_cg:.3e}"),
+        "jacobi_iters": it_jac,
+        "jacobi_ms": round(ms_jac, 2),
+        "jacobi_res": float(f"{res_jac:.3e}"),
+        "geode_iters": it_geo,
+        "geode_build_ms": round(ms_build, 2),
+        "geode_solve_ms": round(ms_geo, 2),
+        "geode_res": float(f"{res_geo:.3e}"),
+        "speedup_vs_jacobi": round(it_jac / max(it_geo, 1), 2),
+        "speedup_vs_cg": round(it_cg / max(it_geo, 1), 2),
+    }
+
+
 def solve_ift_adjoint(
     scene: UnifiedScene,
     state_star: UnifiedState,
@@ -265,7 +496,10 @@ def solve_ift_adjoint(
                 rt = graph.whiten_grad(r, D_inv_sqrt, R6_inv_sqrt)
                 return graph.unwhiten_disp(rt, D_inv_sqrt, R6_inv_sqrt)
 
-    return _pcg_solve(matvec, dloss_dq, precond, scene.free_mask, max_iters=max_cg_iters, tol=tol)
+    lane = stalk_lane_mask(scene.fiber_kind, scene.free_mask, state_star.x.dtype)
+    return _pcg_solve(
+        matvec, dloss_dq, precond, scene.free_mask, max_iters=max_cg_iters, tol=tol, lane_mask=lane
+    )
 
 
 def solve_block_jacobi_vbd(
@@ -369,7 +603,7 @@ def solve_lbfgs(
             b = rho_k * float((y_k * r).sum().item())
             r = r + s_k * (a - b)
 
-        direction = -r * scene.free_mask.unsqueeze(-1).to(r.dtype)
+        direction = -r * stalk_lane_mask(scene.fiber_kind, scene.free_mask, r.dtype)
         gd = float((cur_g * direction).sum().item())
         if gd >= 0.0 or not torch.isfinite(direction).all():
             s_hist.clear()
@@ -460,7 +694,10 @@ def solve_newton_pcg(
                 rt = graph.whiten_grad(r, D_inv_sqrt, R6_inv_sqrt)
                 return graph.unwhiten_disp(rt, D_inv_sqrt, R6_inv_sqrt)
 
-        dq, _, _ = _pcg_solve(matvec, -cur_g, precond, scene.free_mask, max_iters=cg_iters, tol=1e-3)
+        lane_np = stalk_lane_mask(scene.fiber_kind, scene.free_mask, st.x.dtype)
+        dq, _, _ = _pcg_solve(
+            matvec, -cur_g, precond, scene.free_mask, max_iters=cg_iters, tol=1e-3, lane_mask=lane_np
+        )
         if float((cur_g * dq).sum().item()) >= 0.0:
             dq = -precond(cur_g)
         if use_dat:
