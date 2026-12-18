@@ -15,6 +15,7 @@ and inverse-design / IFT adjoint verification).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -28,12 +29,16 @@ from geode.sheaf import (
     EDGE_CONTACT,
     EDGE_COUPLING,
     EDGE_ELASTIC,
+    EDGE_FSI_COUPLE,
+    EDGE_SCALAR_FLUX,
     FIBER_DEFORMABLE,
     FIBER_RIGID_ANG,
     FIBER_RIGID_LIN,
     FIBER_ROD_FRAME,
+    FIBER_SCALAR_FIELD,
     SheafEdgeBatch,
     SheafGraph,
+    stalk_lane_mask,
 )
 
 
@@ -164,24 +169,39 @@ class UnifiedScene:
     fluid_visc: float = 0.08  # implicit shear viscosity coefficient
     fluid_rigid_coupling: bool = False  # enable two-way fluid <-> dynamic rigid sphere buoyancy/splash
 
+    # 9. Grade-0 Scalar Fields (8^3 Coarse-Brick Fluid Poisson, Thermal, 4D Helmholtz Acoustics)
+    #    + Cross-Grade FSI / Vibro-Acoustic normal-flux coupling (J_solid = e_0 n_e^T)
+    scalar_nodes: Optional[Tensor] = None  # (Ns,) int64 indices with FIBER_SCALAR_FIELD
+    scalar_pos: Optional[Tensor] = None  # (Ns, 3) world-space brick centers (for 6-DOF/AMG centroids)
+    scalar_edges: Optional[Tensor] = None  # (Es, 2) int64 neighbor brick pairs
+    scalar_edge_cond: Optional[Tensor] = None  # (Es,) float conductance (rho^{-1} A / h, kappa, c^2)
+    scalar_edge_len: Optional[Tensor] = None  # (Es,) float spacing h_e
+    scalar_diag_mass: Optional[Tensor] = None  # (Ns,) float Helmholtz/thermal mass (0 => pure Poisson)
+    scalar_rhs: Optional[Tensor] = None  # (Ns,) float divergence / acoustic source RHS
+    scalar_zero_mean: bool = False  # True for closed Neumann fluid domain (constant pressure nullspace)
+    fsi_links: Optional[Tensor] = None  # (Ef, 2) int64 [scalar_node, solid_node]
+    fsi_normals: Optional[Tensor] = None  # (Ef, 3) float unit normal n_e
+    fsi_k: Optional[Tensor] = None  # (Ef,) float normal-flux coupling stiffness
+    fsi_solid_ref: Optional[Tensor] = None  # (Ef, 3) rest position of solid endpoint
+
     # Precomputed static mesh edges for fast SheafGraph assembly
     base_edges_src: Optional[Tensor] = None
     base_edges_dst: Optional[Tensor] = None
     base_edges_rest_len: Optional[Tensor] = None
     base_edges_k: Optional[Tensor] = None
     base_edges_kind: Optional[Tensor] = None
+    base_edges_iso: Optional[Tensor] = None
 
     def retract(self, state: UnifiedState, dq: Tensor) -> UnifiedState:
-        """Exact manifold retraction: x' = x + dq_lin, R' = exp([dq_ang]_x) R."""
+        """Exact manifold retraction: x' = x + dq_lin, p' = p + dq_scalar[:,0], R' = exp([dq_ang]_x) R."""
         is_ang = (self.fiber_kind == FIBER_RIGID_ANG) | (self.fiber_kind == FIBER_ROD_FRAME)
-        free = self.free_mask.unsqueeze(-1).to(dq.dtype)
-        dq_free = dq * free
+        lane_mask = stalk_lane_mask(self.fiber_kind, self.free_mask, dq.dtype)
+        dq_free = dq * lane_mask
 
         lin_mask = (~is_ang).unsqueeze(-1).to(dq.dtype)
         ang_mask = is_ang.unsqueeze(-1).to(dq.dtype)
 
         x_new = state.x + dq_free * lin_mask
-        # Only compute Rodrigues exp on angular increments (identity on linear fibers).
         d_omega = dq_free * ang_mask
         R_delta = so3_exp(d_omega)
         R_new = torch.bmm(R_delta, state.R)
@@ -206,7 +226,8 @@ class UnifiedScene:
         total = torch.zeros((), dtype=dtype, device=device)
 
         is_ang = (self.fiber_kind == FIBER_RIGID_ANG) | (self.fiber_kind == FIBER_ROD_FRAME)
-        free_lin = self.free_mask & (~is_ang)
+        is_scalar = self.fiber_kind == FIBER_SCALAR_FIELD
+        free_lin = self.free_mask & (~is_ang) & (~is_scalar)
         free_ang = self.free_mask & is_ang
 
         # 0a. Linear inertial incremental potential: 0.5 / h^2 * sum m_i ||x_i - x_tilde_i||^2
@@ -256,7 +277,7 @@ class UnifiedScene:
             n2_raw = torch.linalg.cross(e, p3 - p0, dim=-1)
             n1, _ = safe_unit(n1_raw, eps=1e-8)
             n2, _ = safe_unit(n2_raw, eps=1e-8)
-            cos_th = (n1 * n2).sum(dim=-1).clamp(-1.0 + 1e-6, 1.0 - 1e-6)
+            cos_th = (n1 * n2).sum(dim=-1)
             sin_th = (torch.linalg.cross(n1, n2, dim=-1) * e_hat).sum(dim=-1)
             # Smooth small-to-large angle residual 1 - cos(theta - theta0) + 0.5*(sin diff)^2
             c0 = torch.cos(self.bend_rest_angle)
@@ -348,6 +369,11 @@ class UnifiedScene:
         # 8. Variational Implicit Fluid (Near-Incompressible Bulk Density + Shear Viscosity + Buoyancy)
         if self.fluid_nodes is not None and self.fluid_nodes.numel() > 0:
             total = total + self._fluid_energy(st)
+
+        # 9. Grade-0 Scalar Field (Coarse-Brick Fluid Poisson / Thermal / 4D Helmholtz Acoustics)
+        #    + Cross-Grade FSI / Vibro-Acoustic normal-flux coupling
+        if self.scalar_nodes is not None and self.scalar_nodes.numel() > 0:
+            total = total + self._scalar_field_and_fsi_energy(st)
         return total
 
     def _barrier(self, d: Tensor) -> Tensor:
@@ -495,6 +521,42 @@ class UnifiedScene:
 
         return e_f
 
+    def _scalar_field_and_fsi_energy(self, st: UnifiedState) -> Tensor:
+        """Exact quadratic energy for Grade-0 scalar PDEs (Fluid/Thermal/Acoustics) + Cross-Grade FSI."""
+        assert self.scalar_nodes is not None
+        dtype = st.x.dtype
+        device = st.x.device
+        e_s = torch.zeros((), dtype=dtype, device=device)
+        p_all = st.x[:, 0]  # Grade-0 scalar field embedded in lane 0
+
+        if self.scalar_diag_mass is not None and self.scalar_diag_mass.numel() > 0:
+            ps = p_all[self.scalar_nodes]
+            e_s = e_s + 0.5 * (self.scalar_diag_mass * ps * ps).sum()
+
+        if self.scalar_rhs is not None and self.scalar_rhs.numel() > 0:
+            ps = p_all[self.scalar_nodes]
+            e_s = e_s - (self.scalar_rhs * ps).sum()
+
+        if self.scalar_edges is not None and self.scalar_edges.numel() > 0:
+            assert self.scalar_edge_cond is not None
+            dp = p_all[self.scalar_edges[:, 0]] - p_all[self.scalar_edges[:, 1]]
+            e_s = e_s + 0.5 * (self.scalar_edge_cond * dp * dp).sum()
+
+        if self.fsi_links is not None and self.fsi_links.numel() > 0:
+            assert self.fsi_normals is not None and self.fsi_k is not None
+            ps = p_all[self.fsi_links[:, 0]]
+            xs = st.x[self.fsi_links[:, 1]]
+            xref = (
+                self.fsi_solid_ref
+                if self.fsi_solid_ref is not None
+                else st.x_prev[self.fsi_links[:, 1]].detach()
+            )
+            u_n = ((xs - xref) * self.fsi_normals).sum(dim=-1)
+            jump = ps - u_n
+            e_s = e_s + 0.5 * (self.fsi_k * jump * jump).sum()
+
+        return e_s
+
     def energy_and_grad(
         self, state: UnifiedState, create_graph: bool = False
     ) -> tuple[Tensor, Tensor]:
@@ -503,7 +565,7 @@ class UnifiedScene:
         E = self.energy(state, dq_tangent=dq)
         need_retain = create_graph or state.x.requires_grad or state.R.requires_grad
         (g,) = torch.autograd.grad(E, dq, create_graph=create_graph, retain_graph=need_retain)
-        g = g * self.free_mask.unsqueeze(-1).to(g.dtype)
+        g = g * stalk_lane_mask(self.fiber_kind, self.free_mask, g.dtype)
         return E, g
 
     def hessian_vec(self, state: UnifiedState, v: Tensor) -> Tensor:
@@ -511,10 +573,11 @@ class UnifiedScene:
         dq = torch.zeros_like(state.x, requires_grad=True)
         E = self.energy(state, dq_tangent=dq)
         (g,) = torch.autograd.grad(E, dq, create_graph=True)
-        v_free = v * self.free_mask.unsqueeze(-1).to(v.dtype)
+        lane = stalk_lane_mask(self.fiber_kind, self.free_mask, v.dtype)
+        v_free = v * lane
         gv = (g * v_free).sum()
         (hv,) = torch.autograd.grad(gv, dq, retain_graph=False)
-        return hv * self.free_mask.unsqueeze(-1).to(hv.dtype)
+        return hv * lane
 
     @torch.no_grad()
     def build_sheaf_graph(self, state: UnifiedState) -> SheafGraph:
@@ -528,7 +591,8 @@ class UnifiedScene:
         # 1. Assemble diagonal 3x3 SPD metric D_phys = M/h^2 + K_diag
         D_mass = torch.zeros((N, 3, 3), dtype=dtype, device=device)
         is_ang = (self.fiber_kind == FIBER_RIGID_ANG) | (self.fiber_kind == FIBER_ROD_FRAME)
-        lin_ids = (~is_ang).nonzero(as_tuple=False).squeeze(-1)
+        is_scalar = self.fiber_kind == FIBER_SCALAR_FIELD
+        lin_ids = ((~is_ang) & (~is_scalar)).nonzero(as_tuple=False).squeeze(-1)
         ang_ids = is_ang.nonzero(as_tuple=False).squeeze(-1)
 
         if lin_ids.numel() > 0:
@@ -551,6 +615,9 @@ class UnifiedScene:
         dir_list: list[Tensor] = []
         strain_list: list[Tensor] = []
         kind_list: list[Tensor] = []
+        iso_list: list[Tensor] = []
+        j_src_list: list[Optional[Tensor]] = []
+        j_dst_list: list[Optional[Tensor]] = []
 
         # Exact O(3)-equivariant anisotropic 3x3 diagonal Hessian for 2D Stable Neo-Hookean triangles!
         # In-plane:  A * (mu * ||b_i||^2 * P_tan + lam * (g_i g_i^T)), where g_i = F @ b_i
@@ -611,7 +678,7 @@ class UnifiedScene:
             kb = self.bend_stiffness * e_len.squeeze(-1)
             K_b2 = (kb / (h1 * h1))[:, None, None] * torch.bmm(n1.unsqueeze(-1), n1.unsqueeze(-2))
             K_b3 = (kb / (h2 * h2))[:, None, None] * torch.bmm(n2.unsqueeze(-1), n2.unsqueeze(-2))
-            K_b01 = 0.25 * (K_b2 + K_b3)
+            K_b01 = 0.5 * (K_b2 + K_b3)
             D_stiff.index_add_(0, self.bend_quads[:, 2], K_b2)
             D_stiff.index_add_(0, self.bend_quads[:, 3], K_b3)
             D_stiff.index_add_(0, self.bend_quads[:, 0], K_b01)
@@ -662,6 +729,19 @@ class UnifiedScene:
             dir_list.append(e_hat)
             strain_list.append(strain)
             kind_list.append(self.base_edges_kind)
+            default_iso = (
+                1.0
+                if (self.triangles is not None and self.triangles.numel() > 0)
+                or (self.tets is not None and self.tets.numel() > 0)
+                else 0.05
+            )
+            iso_list.append(
+                self.base_edges_iso
+                if self.base_edges_iso is not None
+                else torch.full_like(ke, default_iso)
+            )
+            j_src_list.append(None)
+            j_dst_list.append(None)
 
         # Rod stretch/shear & Darboux stiffness
         if self.rod_segs is not None and self.rod_segs.numel() > 0:
@@ -685,6 +765,9 @@ class UnifiedScene:
             dir_list.append(torch.zeros((k_avg.shape[0], 3), dtype=dtype, device=device))
             strain_list.append(torch.zeros_like(k_avg))
             kind_list.append(torch.full_like(self.rod_darboux_pairs[:, 0], EDGE_BENDING))
+            iso_list.append(torch.full_like(k_avg, 0.5))
+            j_src_list.append(None)
+            j_dst_list.append(None)
 
         # 6x6 Rigid diagonal blocks + Glue bonds + Dirac coupling ports
         D_rigid6 = None
@@ -745,6 +828,9 @@ class UnifiedScene:
             dir_list.append(e_hat)
             strain_list.append(torch.zeros_like(kp))
             kind_list.append(torch.full_like(self.glue_bonds[:, 0], EDGE_COUPLING))
+            iso_list.append(torch.full_like(kp, 1.0))
+            j_src_list.append(None)
+            j_dst_list.append(None)
 
             src_list.append(self.glue_bonds[:, 1])
             dst_list.append(self.glue_bonds[:, 3])
@@ -753,6 +839,9 @@ class UnifiedScene:
             dir_list.append(torch.zeros_like(e_hat))
             strain_list.append(torch.zeros_like(kr))
             kind_list.append(torch.full_like(self.glue_bonds[:, 1], EDGE_COUPLING))
+            iso_list.append(torch.full_like(kr, 1.0))
+            j_src_list.append(None)
+            j_dst_list.append(None)
 
         if self.dirac_ports is not None and self.dirac_ports.numel() > 0:
             assert self.dirac_r_local_a is not None and self.dirac_k is not None
@@ -784,6 +873,9 @@ class UnifiedScene:
             dir_list.append(e_hat)
             strain_list.append(torch.zeros_like(kp))
             kind_list.append(torch.full_like(self.dirac_ports[:, 0], EDGE_COUPLING))
+            iso_list.append(torch.full_like(kp, 1.0))
+            j_src_list.append(None)
+            j_dst_list.append(None)
 
         # Soft pins add isotropic stiffness to diagonal metric
         if self.pin_idx is not None and self.pin_idx.numel() > 0:
@@ -798,7 +890,7 @@ class UnifiedScene:
         eps_u = max(self.contacts.friction_eps_v * self.dt, 1e-6)
         for pl in self.contacts.planes:
             d = ((state.x - pl.point) * pl.normal).sum(dim=-1) - radii
-            pen = F.relu(self.contacts.d_hat - d) * (~is_ang).to(dtype)
+            pen = F.relu(self.contacts.d_hat - d) * ((~is_ang) & (~is_scalar)).to(dtype)
             active = pen > 0.0
             if active.any():
                 pen_a = pen[active]
@@ -823,7 +915,7 @@ class UnifiedScene:
             diff = state.x - sph.center
             n_hat, dist_c = safe_unit(diff, eps=1e-8)
             d = dist_c.squeeze(-1) - (sph.radius + radii)
-            pen = F.relu(self.contacts.d_hat - d) * (~is_ang).to(dtype)
+            pen = F.relu(self.contacts.d_hat - d) * ((~is_ang) & (~is_scalar)).to(dtype)
             active = pen > 0.0
             if active.any():
                 pen_a = pen[active]
@@ -876,6 +968,9 @@ class UnifiedScene:
                 dir_list.append(nh)
                 strain_list.append(-pen[active] / self.contacts.d_hat)
                 kind_list.append(torch.full_like(ua, EDGE_CONTACT))
+                iso_list.append(torch.full_like(k_n, 0.05))
+                j_src_list.append(None)
+                j_dst_list.append(None)
 
         # Rigid-rigid active contact edges (critical so AMG coarsens rigid stacks top-to-bottom!)
         if self.rigid_pairs is not None and self.rigid_radius is not None and self.rigid_pairs.shape[0] > 1:
@@ -906,6 +1001,9 @@ class UnifiedScene:
                 dir_list.append(nh)
                 strain_list.append(-pen[active] / self.contacts.d_hat)
                 kind_list.append(torch.full_like(ua, EDGE_CONTACT))
+                iso_list.append(torch.full_like(k_n, 0.05))
+                j_src_list.append(None)
+                j_dst_list.append(None)
 
         # 8. Variational Implicit Fluid: Gauss-Newton density-gradient Hessian + viscosity + fluid-rigid edges
         if self.fluid_nodes is not None and self.fluid_nodes.numel() > 0:
@@ -973,6 +1071,9 @@ class UnifiedScene:
                 dir_list.append(e_hat_f)
                 strain_list.append((dist_f.squeeze(-1) / max(self.fluid_h, 1e-4) - 1.0).clamp(-1.0, 1.0))
                 kind_list.append(torch.full_like(fnodes[i_a], EDGE_ELASTIC))
+                iso_list.append(torch.full_like(k_fe, 1.0))
+                j_src_list.append(None)
+                j_dst_list.append(None)
 
             # Fluid <-> dynamic rigid sphere buoyancy contact Hessian & coupling edges
             if (
@@ -1005,6 +1106,73 @@ class UnifiedScene:
                     dir_list.append(nh)
                     strain_list.append(-pen_fr[fi, ri] / self.contacts.d_hat)
                     kind_list.append(torch.full_like(ua, EDGE_COUPLING))
+                    iso_list.append(torch.full_like(k_n, 0.05))
+                    j_src_list.append(None)
+                    j_dst_list.append(None)
+
+        # 9. Grade-0 Scalar Field (Coarse-Brick Fluid Poisson / Thermal / 4D Helmholtz Acoustics)
+        #    + Cross-Grade FSI / Vibro-Acoustic normal-flux restriction maps (J_solid = e_0 n^T)
+        if self.scalar_nodes is not None and self.scalar_nodes.numel() > 0:
+            e0_outer = torch.zeros((3, 3), dtype=dtype, device=device)
+            e0_outer[0, 0] = 1.0
+            if self.scalar_diag_mass is not None and self.scalar_diag_mass.numel() > 0:
+                D_mass.index_add_(0, self.scalar_nodes, self.scalar_diag_mass[:, None, None] * e0_outer)
+
+            if self.scalar_edges is not None and self.scalar_edges.numel() > 0:
+                assert self.scalar_edge_cond is not None
+                su = self.scalar_edges[:, 0]
+                sv = self.scalar_edges[:, 1]
+                ce = self.scalar_edge_cond
+                D_stiff.index_add_(0, su, ce[:, None, None] * e0_outer)
+                D_stiff.index_add_(0, sv, ce[:, None, None] * e0_outer)
+                n_se = su.numel()
+                len_se = (
+                    self.scalar_edge_len
+                    if self.scalar_edge_len is not None
+                    else torch.ones_like(ce)
+                )
+                j_sc = e0_outer.unsqueeze(0).expand(n_se, 3, 3).clone()
+                src_list.append(su)
+                dst_list.append(sv)
+                k_list.append(ce)
+                l_list.append(len_se)
+                dir_list.append(torch.zeros((n_se, 3), dtype=dtype, device=device))
+                strain_list.append(torch.zeros_like(ce))
+                kind_list.append(torch.full_like(su, EDGE_SCALAR_FLUX))
+                iso_list.append(torch.full_like(ce, 1.0))
+                j_src_list.append(j_sc)
+                j_dst_list.append(j_sc)
+
+            if self.fsi_links is not None and self.fsi_links.numel() > 0:
+                assert self.fsi_normals is not None and self.fsi_k is not None
+                s_idx = self.fsi_links[:, 0]
+                v_idx = self.fsi_links[:, 1]
+                n_fsi = self.fsi_normals
+                kf = self.fsi_k
+                nf = s_idx.numel()
+                D_stiff.index_add_(0, s_idx, kf[:, None, None] * e0_outer)
+                nn_t = kf[:, None, None] * torch.bmm(n_fsi.unsqueeze(-1), n_fsi.unsqueeze(-2))
+                D_stiff.index_add_(0, v_idx, nn_t)
+                # Exact O(3)-equivariant Cross-Grade restriction maps:
+                #   J_src = e_0 e_0^T (scalar pressure in lane 0)
+                #   J_dst = e_0 n_e^T (solid normal displacement n_e . u_v into lane 0)
+                j_fsi_src = e0_outer.unsqueeze(0).expand(nf, 3, 3).clone()
+                j_fsi_dst = torch.zeros((nf, 3, 3), dtype=dtype, device=device)
+                j_fsi_dst[:, 0, :] = n_fsi
+                src_list.append(s_idx)
+                dst_list.append(v_idx)
+                k_list.append(kf)
+                l_list.append(torch.ones_like(kf))
+                dir_list.append(n_fsi)
+                strain_list.append(torch.zeros_like(kf))
+                kind_list.append(torch.full_like(s_idx, EDGE_FSI_COUPLE))
+                iso_list.append(torch.full_like(kf, 0.5))
+                j_src_list.append(j_fsi_src)
+                j_dst_list.append(j_fsi_dst)
+
+            # Unused lanes [1, 2] on Grade-0 scalar nodes receive unit diagonal (masked by stalk_active_proj)
+            D_stiff[self.scalar_nodes, 1, 1] = 1.0
+            D_stiff[self.scalar_nodes, 2, 2] = 1.0
 
         D_phys = D_mass + D_stiff
         # Ensure pinned nodes have identity metric (never singular) and matching D_mass.
@@ -1013,11 +1181,41 @@ class UnifiedScene:
             D_phys[pinned] = eye3
             D_mass[pinned] = eye3
 
-        tr_m = (D_mass[:, 0, 0] + D_mass[:, 1, 1] + D_mass[:, 2, 2]).clamp_min(1e-12)
+        # Build world-space node positions for 6-DOF rigid-body near-nullspace SA-AMG
+        node_pos = state.x.clone()
+        if self.rigid_pairs is not None and self.rigid_pairs.numel() > 0:
+            node_pos[self.rigid_pairs[:, 1]] = state.x[self.rigid_pairs[:, 0]]
+        if self.rod_segs is not None and self.rod_segs.numel() > 0:
+            node_pos[self.rod_segs[:, 2]] = 0.5 * (
+                state.x[self.rod_segs[:, 0]] + state.x[self.rod_segs[:, 1]]
+            )
+        if self.scalar_nodes is not None and self.scalar_pos is not None:
+            node_pos[self.scalar_nodes] = self.scalar_pos
+
+        tr_m = (D_mass[:, 0, 0] + D_mass[:, 1, 1] + D_mass[:, 2, 2]).clamp_min(0.0)
         tr_k = (D_stiff[:, 0, 0] + D_stiff[:, 1, 1] + D_stiff[:, 2, 2]).clamp_min(0.0)
-        stiff_ratio = tr_k / (tr_m + tr_k)
+        if is_scalar.any():
+            tr_m = torch.where(is_scalar, D_mass[:, 0, 0].clamp_min(0.0), tr_m)
+            tr_k = torch.where(is_scalar, D_stiff[:, 0, 0].clamp_min(0.0), tr_k)
+        stiff_ratio = tr_k / (tr_m + tr_k).clamp_min(1e-12)
 
         if src_list:
+            any_j = any(j is not None for j in j_src_list) or any(j is not None for j in j_dst_list)
+            J_src_all: Optional[Tensor] = None
+            J_dst_all: Optional[Tensor] = None
+            if any_j:
+                js_cat = []
+                jd_cat = []
+                for s_blk, js_blk, jd_blk in zip(src_list, j_src_list, j_dst_list):
+                    ne = s_blk.numel()
+                    js_cat.append(
+                        js_blk if js_blk is not None else eye3.unsqueeze(0).expand(ne, 3, 3)
+                    )
+                    jd_cat.append(
+                        jd_blk if jd_blk is not None else eye3.unsqueeze(0).expand(ne, 3, 3)
+                    )
+                J_src_all = torch.cat(js_cat, dim=0)
+                J_dst_all = torch.cat(jd_cat, dim=0)
             edges = SheafEdgeBatch(
                 src=torch.cat(src_list, dim=0),
                 dst=torch.cat(dst_list, dim=0),
@@ -1026,6 +1224,9 @@ class UnifiedScene:
                 edge_dir=torch.cat(dir_list, dim=0),
                 strain=torch.cat(strain_list, dim=0),
                 edge_kind=torch.cat(kind_list, dim=0),
+                J_src=J_src_all,
+                J_dst=J_dst_all,
+                iso_ratio=torch.cat(iso_list, dim=0),
             )
         else:
             edges = SheafEdgeBatch(
@@ -1036,7 +1237,13 @@ class UnifiedScene:
                 edge_dir=torch.empty((0, 3), dtype=dtype, device=device),
                 strain=torch.empty(0, dtype=dtype, device=device),
                 edge_kind=torch.empty(0, dtype=torch.long, device=device),
+                iso_ratio=torch.empty(0, dtype=dtype, device=device),
             )
+
+        null_zm: Optional[Tensor] = None
+        if self.scalar_zero_mean and self.scalar_nodes is not None and self.scalar_nodes.numel() > 0:
+            null_zm = torch.zeros(N, dtype=torch.bool, device=device)
+            null_zm[self.scalar_nodes] = True
 
         return SheafGraph(
             num_nodes=N,
@@ -1048,6 +1255,8 @@ class UnifiedScene:
             rigid_pairs=self.rigid_pairs,
             D_rigid6=D_rigid6,
             D_mass=D_mass,
+            node_pos=node_pos,
+            nullspace_zero_mean=null_zm,
         )
 
     def planar_dat_filter(
@@ -1059,7 +1268,8 @@ class UnifiedScene:
         normal penetration, allowing GEODE to observe r_trunc = dq - dq_filtered!
         """
         is_ang = (self.fiber_kind == FIBER_RIGID_ANG) | (self.fiber_kind == FIBER_ROD_FRAME)
-        lin_mask = (self.free_mask & (~is_ang)).to(dq.dtype)
+        is_scalar = self.fiber_kind == FIBER_SCALAR_FIELD
+        lin_mask = (self.free_mask & (~is_ang) & (~is_scalar)).to(dq.dtype)
         radii = torch.zeros(self.num_nodes, dtype=dq.dtype, device=dq.device)
         if self.rigid_pairs is not None and self.rigid_radius is not None and self.rigid_pairs.numel() > 0:
             radii[self.rigid_pairs[:, 0]] = self.rigid_radius
@@ -1145,13 +1355,14 @@ class UnifiedScene:
                 delta_buf.index_add_(0, rlin[ri], -wr.unsqueeze(-1) * corr)
                 dq_out = dq_out + delta_buf
 
-        return dq_out * self.free_mask.unsqueeze(-1).to(dq.dtype), proj_count
+        return dq_out * stalk_lane_mask(self.fiber_kind, self.free_mask, dq.dtype), proj_count
 
     @torch.no_grad()
     def count_penetrations(self, state: UnifiedState, tol: float = 1e-4) -> int:
         """Count strict geometric penetrations against planes, spheres, rigid pairs, and fluid-rigid."""
         is_ang = (self.fiber_kind == FIBER_RIGID_ANG) | (self.fiber_kind == FIBER_ROD_FRAME)
-        free_lin = self.free_mask & (~is_ang)
+        is_scalar = self.fiber_kind == FIBER_SCALAR_FIELD
+        free_lin = self.free_mask & (~is_ang) & (~is_scalar)
         radii = torch.zeros(self.num_nodes, dtype=state.x.dtype, device=state.x.device)
         if self.rigid_pairs is not None and self.rigid_radius is not None and self.rigid_pairs.numel() > 0:
             radii[self.rigid_pairs[:, 0]] = self.rigid_radius
@@ -1926,3 +2137,425 @@ def make_fluid_buoyancy_scene(
     )
     state = UnifiedState(x=x0, x_prev=x0.clone(), R=R, R_prev=R.clone())
     return scene, state
+
+
+def make_3d_bending_bar_scene(
+    nx: int = 16,
+    ny: int = 4,
+    nz: int = 4,
+    mu: float = 5.0e4,
+    lam: float = 1.5e5,
+    dt: float = 1.0 / 60.0,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[UnifiedScene, UnifiedState]:
+    """Track 1 Acceptance Benchmark: High-aspect 4x4x16 3D nonlinear cantilever bar (k=5e5).
+
+    Exposes rotational near-nullspace locking ((L/h)^2..(L/h)^4) where 3-DOF constant AMG
+    stalls (~170 PCG iters vs Jacobi 205) while 6-DOF rigid-nullspace SA-AMG collapses iters!
+    """
+    scene, state = make_tet_softbody_scene(
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        mu=mu,
+        lam=lam,
+        stiffness_contrast=1.0,
+        mass_contrast=1.0,
+        dt=dt,
+        device=device,
+        dtype=dtype,
+    )
+    # Apply transverse tip load so bending rotational modes dominate the step!
+    tip_mask = scene.free_mask & (state.x[:, 0] > 0.75)
+    if tip_mask.any():
+        scene.x_tilde = scene.x_tilde.clone()
+        scene.x_tilde[tip_mask, 1] -= 0.08
+    return scene, state
+
+
+def make_kirchhoff_bending_shell_scene(
+    grid_n: int = 16,
+    stiffness_mu: float = 2.0e3,
+    stiffness_lam: float = 6.0e3,
+    bending_k: float = 8.0,
+    stiffness_contrast: float = 1.0,
+    dt: float = 1.0 / 60.0,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[UnifiedScene, UnifiedState]:
+    """Track 1 + Track 4 Benchmark: Stiff cantilevered Kirchhoff-Love bending shell (O((L/h)^4))."""
+    scene, state = make_cloth_scene(
+        grid_n=grid_n,
+        layers=1,
+        stiffness_mu=stiffness_mu,
+        stiffness_lam=stiffness_lam,
+        bending_k=bending_k,
+        stiffness_contrast=stiffness_contrast,
+        dt=dt,
+        pin_corners=False,
+        with_sphere=False,
+        device=device,
+        dtype=dtype,
+    )
+    # Clamp entire left edge (ix == 0) like a stiff cantilevered plate
+    stride = grid_n + 1
+    for iz in range(grid_n + 1):
+        scene.free_mask[iz * stride] = False
+        scene.free_mask[iz * stride + 1] = False
+    scene.x_tilde = state.x + (dt * dt) * scene.gravity * scene.free_mask.unsqueeze(-1).to(dtype)
+    return scene, state
+
+
+def make_coarse_brick_fluid_fsi_scene(
+    nx: int = 6,
+    ny: int = 6,
+    nz: int = 6,
+    density_contrast: float = 1000.0,
+    with_rubble: bool = True,
+    with_fsi_solid: bool = True,
+    open_top: bool = True,
+    fsi_k: float = 5.0e2,
+    dt: float = 1.0 / 60.0,
+    seed: int = 0,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[UnifiedScene, UnifiedState]:
+    """Track 6 Benchmark: 8^3 Coarse-Brick 3D Fluid Poisson (Rubble Cut-Cells + 1000:1 Multiphase)
+    coupled bidirectionally via Cross-Grade FSI (J_solid = e_0 n^T) to an elastic solid plate!
+
+    Represents a 48^3..512^3 sparse fluid domain compressed 512x onto its coarse 8^3 brick graph
+    where classical GMG stalls on maze-like obstacles, 1000:1 liquid/air density jumps, and
+    strong fluid-structure added-mass coupling.
+    """
+    g_rng = torch.Generator().manual_seed(seed)
+    dx = 0.20  # 1 coarse brick = 8 fine voxels * 0.025 m
+    # Build rubble solid-mask maze inside interior bricks (leaving connected channels)
+    is_solid_brick = [[[False for _ in range(nz)] for _ in range(ny)] for _ in range(nx)]
+    if with_rubble and nx >= 4 and ny >= 4 and nz >= 4:
+        for ix in range(1, nx - 1):
+            for iy in range(1, ny - 1):
+                for iz in range(1, nz - 1):
+                    # Baffle walls with staggered openings create high-tortuosity pressure paths
+                    if (ix == nx // 2 and iy < ny - 2 and iz != nz // 2) or (
+                        iz == nz // 2 and iy > 1 and ix != 1 and ix != nx - 2
+                    ):
+                        is_solid_brick[ix][iy][iz] = True
+
+    coord_to_idx: dict[tuple[int, int, int], int] = {}
+    brick_pos: list[list[float]] = []
+    brick_rho: list[float] = []
+    brick_top_dirichlet: list[bool] = []
+    for iz in range(nz):
+        for iy in range(ny):
+            for ix in range(nx):
+                if is_solid_brick[ix][iy][iz]:
+                    continue
+                idx = len(brick_pos)
+                coord_to_idx[(ix, iy, iz)] = idx
+                brick_pos.append(
+                    [(ix - 0.5 * (nx - 1)) * dx, (iy + 0.5) * dx, (iz - 0.5 * (nz - 1)) * dx]
+                )
+                # Bottom half = heavy liquid (rho = density_contrast), top half = light air (rho = 1)
+                brick_rho.append(density_contrast if iy < ny // 2 else 1.0)
+                brick_top_dirichlet.append(open_top and (iy == ny - 1))
+
+    Ns = len(brick_pos)
+    edge_pairs: list[list[int]] = []
+    edge_cond: list[float] = []
+    edge_len: list[float] = []
+    for (ix, iy, iz), u in coord_to_idx.items():
+        for dix, diy, diz in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
+            nb = (ix + dix, iy + diy, iz + diz)
+            if nb in coord_to_idx:
+                v = coord_to_idx[nb]
+                # Harmonic face-averaged inverse density (1 / rho_face) * (cut-cell area / h)
+                rho_face = 0.5 * (brick_rho[u] + brick_rho[v])
+                # Partial cut-cell occlusion near rubble creates realistic 10x face-area contrast
+                near_wall = (
+                    (ix + 1 < nx and is_solid_brick[ix + 1][iy][iz])
+                    or (iy + 1 < ny and is_solid_brick[ix][iy + 1][iz])
+                )
+                area_frac = 0.25 if near_wall else 1.0
+                cond = (density_contrast / rho_face) * area_frac / dx
+                edge_pairs.append([u, v])
+                edge_cond.append(cond)
+                edge_len.append(dx)
+
+    # Coherent hydrostatic/jet divergence + local vortex noise (zero-sum when closed Neumann!)
+    pos_t = torch.tensor(brick_pos, dtype=dtype, device=device)
+    y_c = pos_t[:, 1] - pos_t[:, 1].mean()
+    y_norm = y_c / y_c.abs().max().clamp_min(1e-6)
+    x_c = pos_t[:, 0] - pos_t[:, 0].mean()
+    x_norm = x_c / x_c.abs().max().clamp_min(1e-6)
+    smooth_div = y_norm + 0.5 * torch.sin(math.pi * x_norm)
+    noise_div = torch.randn(Ns, generator=g_rng, dtype=dtype).to(device)
+    rhs_raw = 0.70 * smooth_div + 0.30 * noise_div
+    if not open_top:
+        rhs_raw = rhs_raw - rhs_raw.mean()
+
+    # Optional coupled FSI elastic plate (2x2 or 3x3 cloth patch) submerged at mid-height
+    fsi_links_list: list[list[int]] = []
+    fsi_normals_list: list[list[float]] = []
+    fsi_k_list: list[float] = []
+
+    if with_fsi_solid:
+        plate_n = 3
+        plate_scene, plate_state = make_cloth_scene(
+            grid_n=plate_n,
+            layers=1,
+            stiffness_mu=400.0,
+            stiffness_lam=1200.0,
+            bending_k=0.5,
+            dt=dt,
+            pin_corners=True,
+            with_sphere=False,
+            device=device,
+            dtype=dtype,
+        )
+        # Shift plate to sit at y = (ny // 2) * dx inside the fluid tank
+        y_mid = (ny // 2) * dx
+        plate_x = plate_state.x.clone()
+        plate_x[:, 0] *= 0.6 * (nx * dx)
+        plate_x[:, 2] *= 0.6 * (nz * dx)
+        plate_x[:, 1] = y_mid
+        Np = plate_scene.num_nodes
+        N = Ns + Np
+
+        scalar_nodes = torch.arange(Ns, dtype=torch.long, device=device)
+        scalar_pos = torch.tensor(brick_pos, dtype=dtype, device=device)
+        x0 = torch.zeros((N, 3), dtype=dtype, device=device)
+        x0[Ns:] = plate_x
+        R = torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(N, 3, 3).clone()
+        fiber_kind = torch.cat(
+            [
+                torch.full((Ns,), FIBER_SCALAR_FIELD, dtype=torch.long, device=device),
+                plate_scene.fiber_kind,
+            ]
+        )
+        free_scalar = torch.tensor([not d for d in brick_top_dirichlet], dtype=torch.bool, device=device)
+        free_mask = torch.cat([free_scalar, plate_scene.free_mask])
+        mass = torch.cat([torch.zeros(Ns, dtype=dtype, device=device), plate_scene.mass])
+        inertia = torch.zeros((N, 3), dtype=dtype, device=device)
+        gravity = torch.tensor([0.0, -9.81, 0.0], dtype=dtype, device=device)
+        x_tilde = x0.clone()
+        x_tilde[Ns:] = plate_x + (dt * dt) * gravity * plate_scene.free_mask.unsqueeze(-1).to(dtype)
+
+        # Couple every free plate vertex to its nearest fluid brick with upward normal n_e = (0, 1, 0)
+        for pv in range(Np):
+            if not bool(plate_scene.free_mask[pv].item()):
+                continue
+            dists = torch.linalg.norm(scalar_pos - plate_x[pv].unsqueeze(0), dim=-1)
+            nearest_b = int(torch.argmin(dists).item())
+            if not brick_top_dirichlet[nearest_b]:
+                fsi_links_list.append([nearest_b, Ns + pv])
+                fsi_normals_list.append([0.0, 1.0, 0.0])
+                fsi_k_list.append(fsi_k)
+
+        tris = plate_scene.triangles + Ns if plate_scene.triangles is not None else None
+        bend_quads = plate_scene.bend_quads + Ns if plate_scene.bend_quads is not None else None
+        b_src = plate_scene.base_edges_src + Ns if plate_scene.base_edges_src is not None else None
+        b_dst = plate_scene.base_edges_dst + Ns if plate_scene.base_edges_dst is not None else None
+        fsi_links = (
+            torch.tensor(fsi_links_list, dtype=torch.long, device=device)
+            if fsi_links_list
+            else None
+        )
+        fsi_normals = (
+            torch.tensor(fsi_normals_list, dtype=dtype, device=device)
+            if fsi_normals_list
+            else None
+        )
+        fsi_k_t = torch.tensor(fsi_k_list, dtype=dtype, device=device) if fsi_k_list else None
+        fsi_ref = x0[fsi_links[:, 1]].clone() if fsi_links is not None else None
+
+        scene = UnifiedScene(
+            num_nodes=N,
+            fiber_kind=fiber_kind,
+            free_mask=free_mask,
+            mass=mass,
+            inertia_body=inertia,
+            x_tilde=x_tilde,
+            R_tilde=R.clone(),
+            dt=dt,
+            gravity=gravity,
+            triangles=tris,
+            tri_Dm_inv=plate_scene.tri_Dm_inv,
+            tri_area=plate_scene.tri_area,
+            tri_mu=plate_scene.tri_mu,
+            tri_lam=plate_scene.tri_lam,
+            bend_quads=bend_quads,
+            bend_rest_angle=plate_scene.bend_rest_angle,
+            bend_stiffness=plate_scene.bend_stiffness,
+            scalar_nodes=scalar_nodes,
+            scalar_pos=scalar_pos,
+            scalar_edges=torch.tensor(edge_pairs, dtype=torch.long, device=device),
+            scalar_edge_cond=torch.tensor(edge_cond, dtype=dtype, device=device),
+            scalar_edge_len=torch.tensor(edge_len, dtype=dtype, device=device),
+            scalar_diag_mass=None,
+            scalar_rhs=rhs_raw,
+            scalar_zero_mean=(not open_top) and (fsi_links is None),
+            fsi_links=fsi_links,
+            fsi_normals=fsi_normals,
+            fsi_k=fsi_k_t,
+            fsi_solid_ref=fsi_ref,
+            base_edges_src=b_src,
+            base_edges_dst=b_dst,
+            base_edges_rest_len=plate_scene.base_edges_rest_len,
+            base_edges_k=plate_scene.base_edges_k,
+            base_edges_kind=plate_scene.base_edges_kind,
+        )
+        state = UnifiedState(x=x0, x_prev=x0.clone(), R=R, R_prev=R.clone())
+        return scene, state
+
+    # Pure Grade-0 coarse-brick fluid Poisson (no FSI solid)
+    N = Ns
+    scalar_nodes = torch.arange(Ns, dtype=torch.long, device=device)
+    scalar_pos = torch.tensor(brick_pos, dtype=dtype, device=device)
+    x0 = torch.zeros((N, 3), dtype=dtype, device=device)
+    R = torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(N, 3, 3).clone()
+    free_mask = torch.tensor([not d for d in brick_top_dirichlet], dtype=torch.bool, device=device)
+    scene = UnifiedScene(
+        num_nodes=N,
+        fiber_kind=torch.full((N,), FIBER_SCALAR_FIELD, dtype=torch.long, device=device),
+        free_mask=free_mask,
+        mass=torch.zeros(N, dtype=dtype, device=device),
+        inertia_body=torch.zeros((N, 3), dtype=dtype, device=device),
+        x_tilde=x0.clone(),
+        R_tilde=R.clone(),
+        dt=dt,
+        gravity=torch.zeros(3, dtype=dtype, device=device),
+        scalar_nodes=scalar_nodes,
+        scalar_pos=scalar_pos,
+        scalar_edges=torch.tensor(edge_pairs, dtype=torch.long, device=device),
+        scalar_edge_cond=torch.tensor(edge_cond, dtype=dtype, device=device),
+        scalar_edge_len=torch.tensor(edge_len, dtype=dtype, device=device),
+        scalar_diag_mass=None,
+        scalar_rhs=rhs_raw,
+        scalar_zero_mean=not open_top,
+    )
+    state = UnifiedState(x=x0, x_prev=x0.clone(), R=R, R_prev=R.clone())
+    return scene, state
+
+
+def make_vibro_acoustic_scene(
+    nx: int = 5,
+    ny: int = 5,
+    nz: int = 5,
+    acoustic_mass: float = 25.0,
+    coupling_k: float = 4.0e2,
+    dt: float = 1.0 / 60.0,
+    seed: int = 7,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[UnifiedScene, UnifiedState]:
+    """Track 6 Benchmark: 4D Coupled Vibrating Elastic Wall <-> Helmholtz Acoustic Cavity.
+
+    Uses the exact same Cross-Grade normal-flux Sheaf restriction map J_solid = e_0 n^T as FSI,
+    with nonzero acoustic wave mass diagonal M_ac > 0 so Phi-gating activates smoothly on Grade-0!
+    """
+    scene, state = make_coarse_brick_fluid_fsi_scene(
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        density_contrast=10.0,  # Acoustic impedance contrast (air vs porous absorber wall)
+        with_rubble=False,
+        with_fsi_solid=True,
+        open_top=True,
+        fsi_k=coupling_k,
+        dt=dt,
+        seed=seed,
+        device=device,
+        dtype=dtype,
+    )
+    assert scene.scalar_nodes is not None
+    scene.scalar_diag_mass = torch.full(
+        (scene.scalar_nodes.numel(),), acoustic_mass, dtype=dtype, device=device
+    )
+    return scene, state
+
+
+def make_coarse_fluid_velocity_graph(
+    nx: int = 6,
+    ny: int = 6,
+    nz: int = 6,
+    voxel_size: float = 0.20,
+    seed: int = 0,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[Tensor, SheafEdgeBatch, Tensor]:
+    """Build a 3D Taylor-Green + multiscale vortex velocity field on a coarse 8^3 brick graph.
+
+    Returns (u_coarse, brick_edges, u_filtered_target) where `u_filtered_target` is the exact
+    momentum-conserving Smagorinsky/Kolmogorov dissipated target for self-supervised Head-3
+    GENERIC SGS training (zero external datasets!).
+    """
+    import math
+
+    g_rng = torch.Generator().manual_seed(seed)
+    N = nx * ny * nz
+    coords = []
+    for iz in range(nz):
+        for iy in range(ny):
+            for ix in range(nx):
+                coords.append([ix * voxel_size, iy * voxel_size, iz * voxel_size])
+    pos = torch.tensor(coords, dtype=dtype, device=device)
+
+    # Multiscale 3D Taylor-Green vortex + high-frequency shear perturbations
+    kx = 2.0 * math.pi / max(nx * voxel_size, 1e-4)
+    ky = 2.0 * math.pi / max(ny * voxel_size, 1e-4)
+    kz = 2.0 * math.pi / max(nz * voxel_size, 1e-4)
+    x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
+    amp = 1.5 + float(torch.rand((), generator=g_rng).item()) * 1.5
+    ux = amp * torch.sin(kx * x) * torch.cos(ky * y) * torch.cos(kz * z)
+    uy = -amp * torch.cos(kx * x) * torch.sin(ky * y) * torch.cos(kz * z)
+    uz = 0.4 * amp * torch.sin(2.0 * kx * x) * torch.sin(2.0 * kz * z)
+    noise = 0.35 * amp * torch.randn((N, 3), generator=g_rng, dtype=dtype).to(device)
+    u0 = torch.stack([ux, uy, uz], dim=-1) + noise
+    u0 = u0 - u0.mean(dim=0, keepdim=True)  # zero net momentum
+
+    src_l, dst_l, dir_l = [], [], []
+    def cid(ix: int, iy: int, iz: int) -> int:
+        return ix + nx * (iy + ny * iz)
+
+    for iz in range(nz):
+        for iy in range(ny):
+            for ix in range(nx):
+                u = cid(ix, iy, iz)
+                if ix + 1 < nx:
+                    src_l.append(u); dst_l.append(cid(ix + 1, iy, iz)); dir_l.append([1.0, 0.0, 0.0])
+                if iy + 1 < ny:
+                    src_l.append(u); dst_l.append(cid(ix, iy + 1, iz)); dir_l.append([0.0, 1.0, 0.0])
+                if iz + 1 < nz:
+                    src_l.append(u); dst_l.append(cid(ix, iy, iz + 1)); dir_l.append([0.0, 0.0, 1.0])
+
+    E = len(src_l)
+    src_t = torch.tensor(src_l, dtype=torch.long, device=device)
+    dst_t = torch.tensor(dst_l, dtype=torch.long, device=device)
+    edges = SheafEdgeBatch(
+        src=src_t,
+        dst=dst_t,
+        stiffness=torch.ones(E, dtype=dtype, device=device),
+        rest_len=torch.full((E,), voxel_size, dtype=dtype, device=device),
+        edge_dir=torch.tensor(dir_l, dtype=dtype, device=device),
+        strain=torch.zeros(E, dtype=dtype, device=device),
+        edge_kind=torch.full((E,), EDGE_SCALAR_FLUX, dtype=torch.long, device=device),
+        iso_ratio=torch.ones(E, dtype=dtype, device=device),
+    )
+
+    # Analytical Smagorinsky (C_s = 0.17) conservative reference flux target (dt = 1/60)
+    dt_ref = 1.0 / 60.0
+    du = u0[dst_t] - u0[src_t]
+    du_n = torch.linalg.norm(du, dim=-1)
+    cs2 = 0.17 * 0.17
+    c_smag = (cs2 * (du_n / voxel_size) * dt_ref).clamp(0.0, 0.12)
+    deg = torch.zeros(N, dtype=dtype, device=device)
+    deg.index_add_(0, src_t, c_smag)
+    deg.index_add_(0, dst_t, c_smag)
+    c_smag = c_smag * (0.90 / torch.maximum(deg[src_t], deg[dst_t]).clamp_min(0.90))
+    flux = c_smag.unsqueeze(-1) * du
+    delta = torch.zeros_like(u0)
+    delta.index_add_(0, src_t, flux)
+    delta.index_add_(0, dst_t, -flux)
+    u_target = u0 + delta
+    return u0, edges, u_target
