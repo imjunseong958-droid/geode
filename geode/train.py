@@ -34,6 +34,7 @@ from geode.physics import (
     make_cloth_scene,
     make_cosserat_rod_scene,
     make_coupled_multiphysics_scene,
+    make_fluid_buoyancy_scene,
     make_rigid_stack_and_fracture_scene,
     make_tet_softbody_scene,
 )
@@ -55,7 +56,7 @@ class TrainConfig:
     weight_decay: float = 1e-5
     grad_clip: float = 1.0
     lambda_res: float = 0.30  # Weight on final whitened residual norm ||D^{-1/2} g^(K)||^2
-    lambda_precond: float = 0.35  # Hutchinson inverse-Hessian operator matching ||D^{1/2}(P_theta H z - z)||^2
+    lambda_precond: float = 0.50  # Dual-spectrum Hutchinson inverse-Hessian operator matching
     pool_size: int = 24
     reset_prob: float = 0.12
     log_every: int = 25
@@ -81,12 +82,13 @@ def _sample_procedural_scene(
         domain = rng.choices(["cloth", "tet", "rod"], weights=[0.45, 0.35, 0.20])[0]
     elif stage == 1:
         domain = rng.choices(
-            ["cloth_multi", "cloth", "tet", "rod"], weights=[0.40, 0.25, 0.20, 0.15]
+            ["cloth_multi", "cloth", "tet", "rod", "fluid"],
+            weights=[0.32, 0.22, 0.18, 0.13, 0.15],
         )[0]
     else:
         domain = rng.choices(
-            ["cloth_multi", "cloth", "tet", "rod", "rigid_stack", "coupled"],
-            weights=[0.22, 0.15, 0.18, 0.13, 0.16, 0.16],
+            ["cloth_multi", "cloth", "tet", "rod", "rigid_stack", "coupled", "fluid"],
+            weights=[0.18, 0.13, 0.16, 0.11, 0.14, 0.14, 0.14],
         )[0]
 
     stiff_exp = rng.uniform(0.0, 4.0)
@@ -174,6 +176,19 @@ def _sample_procedural_scene(
             dt=dt,
             device=device,
         )
+    elif domain == "fluid":
+        fn = rng.choice([3, 4, 5] if is_cuda else [3, 4])
+        scene, state = make_fluid_buoyancy_scene(
+            nx=fn,
+            ny=fn,
+            nz=fn,
+            fluid_kappa=10.0 ** rng.uniform(3.0, 4.3),
+            fluid_visc=10.0 ** rng.uniform(-2.0, -0.5),
+            rigid_mass=10.0 ** rng.uniform(-0.3, 1.0),
+            with_rigid_ball=rng.random() < 0.75,
+            dt=dt,
+            device=device,
+        )
     else:  # coupled
         scene, state = make_coupled_multiphysics_scene(
             cloth_n=rng.choice([5, 6, 8] if is_cuda else [4, 6]),
@@ -183,7 +198,7 @@ def _sample_procedural_scene(
             device=device,
         )
 
-    if rng.random() < 0.5:
+    if rng.random() < 0.5 and domain != "fluid":
         free = scene.free_mask & (~((scene.fiber_kind == 2) | (scene.fiber_kind == 3)))
         kick = 0.03 * torch.randn_like(state.x) * free.unsqueeze(-1).to(state.x.dtype)
         scene.x_tilde = scene.x_tilde + kick
@@ -325,9 +340,17 @@ def train_geode(
     rng = random.Random(cfg.seed)
     torch.manual_seed(cfg.seed)
 
-    optimizer = torch.optim.AdamW(
-        solver.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
-    )
+    mg_params = []
+    base_params = []
+    for pname, p in solver.named_parameters():
+        if "coarse_gain" in pname or "coarse_poly" in pname:
+            mg_params.append(p)
+        else:
+            base_params.append(p)
+    param_groups = [{"params": base_params, "lr": cfg.lr, "weight_decay": cfg.weight_decay}]
+    if mg_params:
+        param_groups.append({"params": mg_params, "lr": cfg.lr * 3.0, "weight_decay": 0.0})
+    optimizer = torch.optim.AdamW(param_groups)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(cfg.total_steps, 1), eta_min=cfg.min_lr
     )

@@ -156,6 +156,14 @@ class UnifiedScene:
     # 7. Contact & friction
     contacts: ContactSpec = field(default_factory=ContactSpec)
 
+    # 8. Variational Implicit Near-Incompressible Fluid (SPH/PBF-style bulk density + shear viscosity)
+    fluid_nodes: Optional[Tensor] = None  # (N_f,) int64 indices of fluid particles
+    fluid_h: float = 0.14  # C^2 Poly6 kernel support radius
+    fluid_rho0: float = 1.0  # target rest kernel density sum
+    fluid_kappa: float = 4.0e3  # bulk incompressibility modulus
+    fluid_visc: float = 0.08  # implicit shear viscosity coefficient
+    fluid_rigid_coupling: bool = False  # enable two-way fluid <-> dynamic rigid sphere buoyancy/splash
+
     # Precomputed static mesh edges for fast SheafGraph assembly
     base_edges_src: Optional[Tensor] = None
     base_edges_dst: Optional[Tensor] = None
@@ -336,6 +344,10 @@ class UnifiedScene:
 
         # 7. Smooth Contact Barriers + Mollified Coulomb Friction
         total = total + self._contact_and_friction_energy(st, free_lin)
+
+        # 8. Variational Implicit Fluid (Near-Incompressible Bulk Density + Shear Viscosity + Buoyancy)
+        if self.fluid_nodes is not None and self.fluid_nodes.numel() > 0:
+            total = total + self._fluid_energy(st)
         return total
 
     def _barrier(self, d: Tensor) -> Tensor:
@@ -441,6 +453,48 @@ class UnifiedScene:
 
         return e_c
 
+    def _fluid_energy(self, st: UnifiedState) -> Tensor:
+        """Variational implicit near-incompressible fluid (Poly6 bulk + shear viscosity + rigid buoyancy)."""
+        assert self.fluid_nodes is not None
+        fnodes = self.fluid_nodes
+        xf = st.x[fnodes]  # (Nf, 3)
+        h2 = max(self.fluid_h * self.fluid_h, 1e-8)
+
+        diff = xf.unsqueeze(1) - xf.unsqueeze(0)  # (Nf, Nf, 3)
+        r2 = (diff * diff).sum(dim=-1)  # (Nf, Nf)
+        q = F.relu(1.0 - r2 / h2)
+        W = q * q * q  # C^2 Poly6 kernel (smooth at r=0 and r=h!)
+        rho = W.sum(dim=-1)  # includes self contribution W(0)=1
+        comp = F.relu(rho / max(self.fluid_rho0, 1e-6) - 1.0)
+        e_f = 0.5 * self.fluid_kappa * (comp * comp).sum()
+
+        # Implicit backward-Euler shear viscosity (exact SPD quadratic energy with fixed x_prev weights)
+        if self.fluid_visc > 0.0:
+            xf_p = st.x_prev[fnodes]
+            diff_p = xf_p.unsqueeze(1) - xf_p.unsqueeze(0)
+            r2_p = (diff_p * diff_p).sum(dim=-1)
+            q_p = F.relu(1.0 - r2_p / h2)
+            w_p = (q_p * q_p * q_p).detach()
+            dx = xf - xf_p
+            ddx = dx.unsqueeze(1) - dx.unsqueeze(0)
+            # Factor 0.25 because each unordered pair (i,j) appears twice in (Nf, Nf)
+            e_f = e_f + 0.25 * (self.fluid_visc / self.dt) * (w_p * (ddx * ddx).sum(dim=-1)).sum()
+
+        # Two-way fluid <-> dynamic rigid sphere buoyancy/splash barrier (Newton's 3rd law exact!)
+        if (
+            self.fluid_rigid_coupling
+            and self.rigid_pairs is not None
+            and self.rigid_radius is not None
+            and self.rigid_pairs.numel() > 0
+        ):
+            xr = st.x[self.rigid_pairs[:, 0]]  # (M, 3)
+            diff_fr = xf.unsqueeze(1) - xr.unsqueeze(0)  # (Nf, M, 3)
+            dist_fr = torch.sqrt((diff_fr * diff_fr).sum(dim=-1) + 1e-12)
+            d_fr = dist_fr - self.rigid_radius.unsqueeze(0)
+            e_f = e_f + self._barrier(d_fr).sum()
+
+        return e_f
+
     def energy_and_grad(
         self, state: UnifiedState, create_graph: bool = False
     ) -> tuple[Tensor, Tensor]:
@@ -520,7 +574,9 @@ class UnifiedScene:
             nn_t = torch.bmm(n_tri.unsqueeze(-1), n_tri.unsqueeze(-2))  # (T, 3, 3)
             P_tan = eye3.unsqueeze(0) - nn_t  # rank-2 tangent projector (exact O(3)-equivariant!)
             # Geometric stress stiffness in normal direction: mu + lam*(J - alpha) = lam*(J - 1)
-            k_norm_mat = F.relu(self.tri_lam * (J_tri - 1.0))
+            # Plus smooth safeguard ONLY for collapsed/degenerate triangles (J < 0.5) to avoid training spikes!
+            collapse_w = F.relu(1.0 - J_tri / 0.5)
+            k_norm_mat = F.relu(self.tri_lam * (J_tri - 1.0)) + 0.05 * self.tri_mu * collapse_w
 
             # Shape function gradients in 2D ref frame: b1 = row0(Dm_inv), b2 = row1(Dm_inv), b0 = -(b1 + b2)
             b1 = self.tri_Dm_inv[:, 0, :]  # (T, 2)
@@ -739,19 +795,29 @@ class UnifiedScene:
         if self.rigid_pairs is not None and self.rigid_radius is not None and self.rigid_pairs.numel() > 0:
             radii[self.rigid_pairs[:, 0]] = self.rigid_radius
         k_c_scale = 6.0 * self.contacts.kappa / max(self.contacts.d_hat, 1e-6)
+        eps_u = max(self.contacts.friction_eps_v * self.dt, 1e-6)
         for pl in self.contacts.planes:
             d = ((state.x - pl.point) * pl.normal).sum(dim=-1) - radii
             pen = F.relu(self.contacts.d_hat - d) * (~is_ang).to(dtype)
             active = pen > 0.0
             if active.any():
-                k_n = k_c_scale * pen[active]
+                pen_a = pen[active]
+                k_n = k_c_scale * pen_a
                 nn_t = torch.outer(pl.normal, pl.normal).unsqueeze(0)
-                D_stiff[active] = D_stiff[active] + k_n[:, None, None] * nn_t
+                K_c = k_n[:, None, None] * nn_t
+                if self.contacts.friction_mu > 0.0:
+                    fn = 3.0 * (self.contacts.kappa / max(self.contacts.d_hat, 1e-6)) * (pen_a * pen_a)
+                    dx_a = state.x[active] - state.x_prev[active]
+                    dx_t = dx_a - (dx_a * pl.normal).sum(dim=-1, keepdim=True) * pl.normal
+                    u_n = torch.linalg.norm(dx_t, dim=-1).clamp_min(eps_u)
+                    k_t = self.contacts.friction_mu * fn / u_n
+                    K_c = K_c + k_t[:, None, None] * (eye3.unsqueeze(0) - nn_t)
+                D_stiff[active] = D_stiff[active] + K_c
                 if D_rigid6 is not None and lin_to_rigid is not None:
                     ridx = lin_to_rigid[active]
                     rv_mask = ridx >= 0
                     if rv_mask.any():
-                        D_rigid6[ridx[rv_mask], :3, :3] += k_n[rv_mask][:, None, None] * nn_t
+                        D_rigid6[ridx[rv_mask], :3, :3] += K_c[rv_mask]
 
         for sph in self.contacts.spheres:
             diff = state.x - sph.center
@@ -760,10 +826,19 @@ class UnifiedScene:
             pen = F.relu(self.contacts.d_hat - d) * (~is_ang).to(dtype)
             active = pen > 0.0
             if active.any():
-                k_n = k_c_scale * pen[active]
+                pen_a = pen[active]
+                k_n = k_c_scale * pen_a
                 nh = n_hat[active]
                 nn_t = torch.bmm(nh.unsqueeze(-1), nh.unsqueeze(-2))
-                D_stiff[active] = D_stiff[active] + k_n[:, None, None] * nn_t
+                K_c = k_n[:, None, None] * nn_t
+                if self.contacts.friction_mu > 0.0:
+                    fn = 3.0 * (self.contacts.kappa / max(self.contacts.d_hat, 1e-6)) * (pen_a * pen_a)
+                    dx_a = state.x[active] - state.x_prev[active]
+                    dx_t = dx_a - (dx_a * nh).sum(dim=-1, keepdim=True) * nh
+                    u_n = torch.linalg.norm(dx_t, dim=-1).clamp_min(eps_u)
+                    k_t = self.contacts.friction_mu * fn / u_n
+                    K_c = K_c + k_t[:, None, None] * (eye3.unsqueeze(0) - nn_t)
+                D_stiff[active] = D_stiff[active] + K_c
 
         # Vertex-Triangle active multi-layer/self contact normal Hessian & contact edges
         if self.contacts.vt_pairs is not None and self.contacts.vt_pairs.numel() > 0:
@@ -832,11 +907,111 @@ class UnifiedScene:
                 strain_list.append(-pen[active] / self.contacts.d_hat)
                 kind_list.append(torch.full_like(ua, EDGE_CONTACT))
 
+        # 8. Variational Implicit Fluid: Gauss-Newton density-gradient Hessian + viscosity + fluid-rigid edges
+        if self.fluid_nodes is not None and self.fluid_nodes.numel() > 0:
+            fnodes = self.fluid_nodes
+            Nf = fnodes.shape[0]
+            xf = state.x[fnodes]
+            h2 = max(self.fluid_h * self.fluid_h, 1e-8)
+            inv_rho0 = 1.0 / max(self.fluid_rho0, 1e-6)
+
+            diff_f = xf.unsqueeze(1) - xf.unsqueeze(0)  # (Nf, Nf, 3)
+            r2_f = (diff_f * diff_f).sum(dim=-1)
+            q_f = F.relu(1.0 - r2_f / h2)
+            W_f = q_f * q_f * q_f
+            rho_f = W_f.sum(dim=-1)
+            comp_mask = (rho_f > self.fluid_rho0).to(dtype)
+
+            # Exact gradient g_ij = d(rho_i/rho0)/dx_i = -(6 / (rho0 * h^2)) * q^2 * (x_i - x_j)
+            g_pair = (-6.0 * inv_rho0 / h2) * (q_f * q_f).unsqueeze(-1) * diff_f  # (Nf, Nf, 3)
+            g_self = g_pair.sum(dim=1)  # (Nf, 3)
+            # Diagonal Gauss-Newton block per particle i: kappa * [1_{rho_i>rho0} g_i g_i^T + sum_j 1_{rho_j>rho0} g_ji g_ji^T]
+            K_self = (self.fluid_kappa * comp_mask)[:, None, None] * torch.bmm(
+                g_self.unsqueeze(-1), g_self.unsqueeze(-2)
+            )
+            # Pair contribution from compressed neighbors j + positive Poly6 radial curvature floor
+            g_flat = g_pair * comp_mask.unsqueeze(0).unsqueeze(-1)  # (Nf, Nf, 3)
+            K_nbr = self.fluid_kappa * torch.einsum("ija,ijb->iab", g_flat, g_pair)
+            comp_val = F.relu(rho_f * inv_rho0 - 1.0)
+            # Radial second derivative of q^3 contributes positive stiffness 24/h^4 * q * r^2 when compressed
+            k_curv = (
+                self.fluid_kappa
+                * (24.0 * inv_rho0 / (h2 * h2))
+                * ((comp_val.unsqueeze(1) + comp_val.unsqueeze(0)) * q_f * r2_f).sum(dim=-1)
+            )
+            K_fluid = K_self + K_nbr + k_curv[:, None, None] * eye3
+
+            if self.fluid_visc > 0.0:
+                xf_p = state.x_prev[fnodes]
+                diff_p = xf_p.unsqueeze(1) - xf_p.unsqueeze(0)
+                q_p = F.relu(1.0 - (diff_p * diff_p).sum(dim=-1) / h2)
+                w_p = q_p * q_p * q_p
+                # Remove self diagonal
+                w_sum = (w_p.sum(dim=-1) - 1.0).clamp_min(0.0)
+                K_fluid = K_fluid + ((self.fluid_visc / self.dt) * w_sum)[:, None, None] * eye3
+            else:
+                w_p = W_f
+
+            D_stiff.index_add_(0, fnodes, K_fluid)
+
+            # Build fluid Sheaf edges for upper-triangle pairs within support radius h (enables SA-AMG pressure wave propagation!)
+            ii_f, jj_f = torch.triu_indices(Nf, Nf, offset=1, device=device)
+            active_f = (q_f[ii_f, jj_f] > 1e-4) | (w_p[ii_f, jj_f] > 1e-4)
+            if active_f.any():
+                i_a = ii_f[active_f]
+                j_a = jj_f[active_f]
+                gp_sq = (g_pair[i_a, j_a] * g_pair[i_a, j_a]).sum(dim=-1)
+                k_bulk_e = self.fluid_kappa * gp_sq * torch.maximum(comp_mask[i_a], comp_mask[j_a])
+                k_visc_e = (self.fluid_visc / self.dt) * w_p[i_a, j_a]
+                k_fe = (k_bulk_e + k_visc_e).clamp_min(1e-2)
+                d_vec = xf[j_a] - xf[i_a]
+                e_hat_f, dist_f = safe_unit(d_vec, eps=1e-8)
+                src_list.append(fnodes[i_a])
+                dst_list.append(fnodes[j_a])
+                k_list.append(k_fe)
+                l_list.append(torch.full_like(k_fe, self.fluid_h * 0.65))
+                dir_list.append(e_hat_f)
+                strain_list.append((dist_f.squeeze(-1) / max(self.fluid_h, 1e-4) - 1.0).clamp(-1.0, 1.0))
+                kind_list.append(torch.full_like(fnodes[i_a], EDGE_ELASTIC))
+
+            # Fluid <-> dynamic rigid sphere buoyancy contact Hessian & coupling edges
+            if (
+                self.fluid_rigid_coupling
+                and self.rigid_pairs is not None
+                and self.rigid_radius is not None
+                and self.rigid_pairs.numel() > 0
+            ):
+                xr = state.x[self.rigid_pairs[:, 0]]
+                diff_fr = xf.unsqueeze(1) - xr.unsqueeze(0)  # (Nf, M, 3)
+                n_fr, dist_fr = safe_unit(diff_fr, eps=1e-8)
+                d_fr = dist_fr.squeeze(-1) - self.rigid_radius.unsqueeze(0)
+                pen_fr = F.relu(self.contacts.d_hat - d_fr)
+                act_fr = pen_fr > 0.0
+                if act_fr.any():
+                    fi, ri = act_fr.nonzero(as_tuple=True)
+                    k_n = (k_c_scale * pen_fr[fi, ri]).clamp_min(1.0)
+                    nh = n_fr[fi, ri]
+                    nn_t = k_n[:, None, None] * torch.bmm(nh.unsqueeze(-1), nh.unsqueeze(-2))
+                    ua = fnodes[fi]
+                    ub = self.rigid_pairs[ri, 0]
+                    D_stiff.index_add_(0, ua, nn_t)
+                    D_stiff.index_add_(0, ub, nn_t)
+                    if D_rigid6 is not None:
+                        D_rigid6[:, :3, :3].index_add_(0, ri, nn_t)
+                    src_list.append(ua)
+                    dst_list.append(ub)
+                    k_list.append(k_n)
+                    l_list.append(self.rigid_radius[ri])
+                    dir_list.append(nh)
+                    strain_list.append(-pen_fr[fi, ri] / self.contacts.d_hat)
+                    kind_list.append(torch.full_like(ua, EDGE_COUPLING))
+
         D_phys = D_mass + D_stiff
-        # Ensure pinned nodes have identity metric (never singular).
+        # Ensure pinned nodes have identity metric (never singular) and matching D_mass.
         pinned = ~self.free_mask
         if pinned.any():
             D_phys[pinned] = eye3
+            D_mass[pinned] = eye3
 
         tr_m = (D_mass[:, 0, 0] + D_mass[:, 1, 1] + D_mass[:, 2, 2]).clamp_min(1e-12)
         tr_k = (D_stiff[:, 0, 0] + D_stiff[:, 1, 1] + D_stiff[:, 2, 2]).clamp_min(0.0)
@@ -872,6 +1047,7 @@ class UnifiedScene:
             edges=edges,
             rigid_pairs=self.rigid_pairs,
             D_rigid6=D_rigid6,
+            D_mass=D_mass,
         )
 
     def planar_dat_filter(
@@ -937,11 +1113,43 @@ class UnifiedScene:
                     delta_buf.index_add_(0, lin_ids[jj[active]], -wb.unsqueeze(-1) * corr)
                     dq_out = dq_out + delta_buf
 
+        # 4. Fluid <-> Dynamic Rigid Sphere separation (mass-weighted two-way buoyancy DAT!)
+        if (
+            self.fluid_rigid_coupling
+            and self.fluid_nodes is not None
+            and self.fluid_nodes.numel() > 0
+            and self.rigid_pairs is not None
+            and self.rigid_radius is not None
+            and self.rigid_pairs.numel() > 0
+        ):
+            fnodes = self.fluid_nodes
+            rlin = self.rigid_pairs[:, 0]
+            pf = state.x[fnodes]  # (Nf, 3)
+            pr = state.x[rlin]  # (M, 3)
+            n_fr, dist_fr = safe_unit(pf.unsqueeze(1) - pr.unsqueeze(0), eps=1e-8)
+            d0 = dist_fr.squeeze(-1) - self.rigid_radius.unsqueeze(0)
+            rel_dq = dq_out[fnodes].unsqueeze(1) - dq_out[rlin].unsqueeze(0)
+            d1 = d0 + (rel_dq * n_fr).sum(dim=-1)
+            min_d = gap_retention * F.relu(d0)
+            viol = F.relu(min_d - d1)
+            act = viol > 1e-9
+            if act.any():
+                fi, ri = act.nonzero(as_tuple=True)
+                proj_count += int(fi.numel())
+                wf = (1.0 / self.mass[fnodes[fi]].clamp_min(1e-6)) * self.free_mask[fnodes[fi]].to(dq.dtype)
+                wr = (1.0 / self.mass[rlin[ri]].clamp_min(1e-6)) * self.free_mask[rlin[ri]].to(dq.dtype)
+                wsum = (wf + wr).clamp_min(1e-12)
+                corr = (viol[fi, ri] / wsum).unsqueeze(-1) * n_fr[fi, ri]
+                delta_buf = torch.zeros_like(dq_out)
+                delta_buf.index_add_(0, fnodes[fi], wf.unsqueeze(-1) * corr)
+                delta_buf.index_add_(0, rlin[ri], -wr.unsqueeze(-1) * corr)
+                dq_out = dq_out + delta_buf
+
         return dq_out * self.free_mask.unsqueeze(-1).to(dq.dtype), proj_count
 
     @torch.no_grad()
     def count_penetrations(self, state: UnifiedState, tol: float = 1e-4) -> int:
-        """Count strict geometric penetrations against planes, spheres, and rigid pairs."""
+        """Count strict geometric penetrations against planes, spheres, rigid pairs, and fluid-rigid."""
         is_ang = (self.fiber_kind == FIBER_RIGID_ANG) | (self.fiber_kind == FIBER_ROD_FRAME)
         free_lin = self.free_mask & (~is_ang)
         radii = torch.zeros(self.num_nodes, dtype=state.x.dtype, device=state.x.device)
@@ -960,6 +1168,19 @@ class UnifiedScene:
             ii, jj = torch.triu_indices(M, M, offset=1, device=state.x.device)
             dist = torch.linalg.norm(state.x[lin_ids[ii]] - state.x[lin_ids[jj]], dim=-1)
             d = dist - (self.rigid_radius[ii] + self.rigid_radius[jj])
+            pens += int((d < -tol).sum().item())
+        if (
+            self.fluid_rigid_coupling
+            and self.fluid_nodes is not None
+            and self.fluid_nodes.numel() > 0
+            and self.rigid_pairs is not None
+            and self.rigid_radius is not None
+            and self.rigid_pairs.numel() > 0
+        ):
+            pf = state.x[self.fluid_nodes]
+            pr = state.x[self.rigid_pairs[:, 0]]
+            dist = torch.linalg.norm(pf.unsqueeze(1) - pr.unsqueeze(0), dim=-1)
+            d = dist - self.rigid_radius.unsqueeze(0)
             pens += int((d < -tol).sum().item())
         return pens
 
@@ -1567,6 +1788,141 @@ def make_coupled_multiphysics_scene(
         base_edges_rest_len=cloth_scene.base_edges_rest_len,
         base_edges_k=cloth_scene.base_edges_k,
         base_edges_kind=cloth_scene.base_edges_kind,
+    )
+    state = UnifiedState(x=x0, x_prev=x0.clone(), R=R, R_prev=R.clone())
+    return scene, state
+
+
+def make_fluid_buoyancy_scene(
+    nx: int = 4,
+    ny: int = 4,
+    nz: int = 4,
+    fluid_kappa: float = 8.0e3,
+    fluid_visc: float = 0.06,
+    rigid_mass: float = 2.0,
+    with_rigid_ball: bool = True,
+    dt: float = 1.0 / 60.0,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[UnifiedScene, UnifiedState]:
+    """Unified Variational Implicit Fluid (Near-Incompressible Liquid + Shear Viscosity + Rigid Buoyancy).
+
+    Tests global hydrostatic pressure-wave propagation across a tank of stiff liquid particles
+    coupled bidirectionally to a plunging dynamic SE(3) rigid sphere (0 initial penetrations).
+    """
+    sp = 0.08
+    h_sph = 1.9 * sp
+    pts = []
+    cx = 0.5 * (nx - 1) * sp
+    cz = 0.5 * (nz - 1) * sp
+    for iy in range(ny):
+        for iz in range(nz):
+            for ix in range(nx):
+                # Slight deterministic jitter avoids degenerate symmetry while staying penetration-free
+                jx = 0.004 * (((ix * 7 + iy * 13 + iz * 19) % 5) - 2)
+                jz = 0.004 * (((ix * 11 + iy * 3 + iz * 17) % 5) - 2)
+                pts.append([ix * sp - cx + jx, 0.04 + iy * sp, iz * sp - cz + jz])
+
+    xf = torch.tensor(pts, dtype=dtype, device=device)
+    Nf = xf.shape[0]
+    fluid_nodes = torch.arange(Nf, dtype=torch.long, device=device)
+
+    # Calibrate rest density to physical interior liquid density (surface particles stay free-surface!)
+    diff0 = xf.unsqueeze(1) - xf.unsqueeze(0)
+    q0 = F.relu(1.0 - (diff0 * diff0).sum(dim=-1) / (h_sph * h_sph))
+    rho_init = (q0 * q0 * q0).sum(dim=-1)
+    rho0 = float(torch.quantile(rho_init, 0.92).item()) * 0.96
+
+    if with_rigid_ball:
+        rad = 0.11
+        y_top = float(xf[:, 1].max().item())
+        # Place rigid sphere 8 mm above liquid column top (0 initial penetration, active barrier d < d_hat!)
+        x_rig = torch.tensor([[0.0, y_top + rad + 0.008, 0.0], [0.0, 0.0, 0.0]], dtype=dtype, device=device)
+        x0 = torch.cat([xf, x_rig], dim=0)
+        N = Nf + 2
+        fiber_kind = torch.cat(
+            [
+                torch.full((Nf,), FIBER_DEFORMABLE, dtype=torch.long, device=device),
+                torch.tensor([FIBER_RIGID_LIN, FIBER_RIGID_ANG], dtype=torch.long, device=device),
+            ]
+        )
+        mass = torch.cat(
+            [
+                torch.full((Nf,), 0.45, dtype=dtype, device=device),
+                torch.tensor([rigid_mass, 0.0], dtype=dtype, device=device),
+            ]
+        )
+        inertia = torch.zeros((N, 3), dtype=dtype, device=device)
+        inertia[Nf + 1] = 0.4 * rigid_mass * rad * rad
+        rigid_pairs: Optional[Tensor] = torch.tensor([[Nf, Nf + 1]], dtype=torch.long, device=device)
+        rigid_radius: Optional[Tensor] = torch.tensor([rad], dtype=dtype, device=device)
+    else:
+        x0 = xf
+        N = Nf
+        fiber_kind = torch.full((Nf,), FIBER_DEFORMABLE, dtype=torch.long, device=device)
+        mass = torch.full((Nf,), 0.45, dtype=dtype, device=device)
+        inertia = torch.zeros((N, 3), dtype=dtype, device=device)
+        rigid_pairs = None
+        rigid_radius = None
+
+    free_mask = torch.ones(N, dtype=torch.bool, device=device)
+    gravity = torch.tensor([0.0, -9.81, 0.0], dtype=dtype, device=device)
+    x_tilde = x0.clone()
+    is_ang = fiber_kind == FIBER_RIGID_ANG
+    lin_free = free_mask & (~is_ang)
+    # Give dam-break / slosh velocity to fluid + downward plunge to rigid ball
+    vel = torch.zeros_like(x0)
+    vel[:Nf, 0] = 0.6
+    vel[:Nf, 1] = -0.8
+    if with_rigid_ball:
+        vel[Nf, 1] = -2.2
+    x_tilde[lin_free] = x0[lin_free] + dt * vel[lin_free] + (dt * dt) * gravity
+
+    # Open-top rigid tank (floor + 4 walls containing the liquid)
+    half_w = max(cx, cz) + 0.14
+    planes = [
+        PlaneObstacle(
+            point=torch.tensor([0.0, 0.0, 0.0], dtype=dtype, device=device),
+            normal=torch.tensor([0.0, 1.0, 0.0], dtype=dtype, device=device),
+        ),
+        PlaneObstacle(
+            point=torch.tensor([-half_w, 0.0, 0.0], dtype=dtype, device=device),
+            normal=torch.tensor([1.0, 0.0, 0.0], dtype=dtype, device=device),
+        ),
+        PlaneObstacle(
+            point=torch.tensor([half_w, 0.0, 0.0], dtype=dtype, device=device),
+            normal=torch.tensor([-1.0, 0.0, 0.0], dtype=dtype, device=device),
+        ),
+        PlaneObstacle(
+            point=torch.tensor([0.0, 0.0, -half_w], dtype=dtype, device=device),
+            normal=torch.tensor([0.0, 0.0, 1.0], dtype=dtype, device=device),
+        ),
+        PlaneObstacle(
+            point=torch.tensor([0.0, 0.0, half_w], dtype=dtype, device=device),
+            normal=torch.tensor([0.0, 0.0, -1.0], dtype=dtype, device=device),
+        ),
+    ]
+
+    R = torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(N, 3, 3).clone()
+    scene = UnifiedScene(
+        num_nodes=N,
+        fiber_kind=fiber_kind,
+        free_mask=free_mask,
+        mass=mass,
+        inertia_body=inertia,
+        x_tilde=x_tilde,
+        R_tilde=R.clone(),
+        dt=dt,
+        gravity=gravity,
+        rigid_pairs=rigid_pairs,
+        rigid_radius=rigid_radius,
+        contacts=ContactSpec(planes=planes, d_hat=0.03, kappa=3.0e3, friction_mu=0.05),
+        fluid_nodes=fluid_nodes,
+        fluid_h=h_sph,
+        fluid_rho0=rho0,
+        fluid_kappa=fluid_kappa,
+        fluid_visc=fluid_visc,
+        fluid_rigid_coupling=with_rigid_ball,
     )
     state = UnifiedState(x=x0, x_prev=x0.clone(), R=R, R_prev=R.clone())
     return scene, state

@@ -74,8 +74,13 @@ class AmgLevel:
     fine_to_coarse: Optional[Tensor] = None  # (N_fine,) int64
     # Galerkin lumped physical 3x3 metric blocks at this level.
     D_phys: Optional[Tensor] = None  # (N_l, 3, 3)
+    D_mass: Optional[Tensor] = None  # (N_l, 3, 3) lumped inertia/mass metric M/h^2
     D_sqrt: Optional[Tensor] = None  # (N_l, 3, 3)
     D_inv_sqrt: Optional[Tensor] = None  # (N_l, 3, 3)
+    # Exact whitened directional inertia & stiffness projectors:
+    #   M_tilde = D^{-1/2} D_mass D^{-1/2} in [0, I],  Phi = I - M_tilde in [0, I]
+    M_tilde: Optional[Tensor] = None  # (N_l, 3, 3)
+    Phi_blocks: Optional[Tensor] = None  # (N_l, 3, 3)
     # Cached symmetric whitened restriction blocks: R_i = D_c^{-1/2} D_i^{1/2} (N_fine, 3, 3)
     R_blocks: Optional[Tensor] = None
     fiber_kind: Optional[Tensor] = None  # (N_l,) int64
@@ -108,6 +113,8 @@ class SheafGraph:
     # with exact 6x6 SPD diagonal Hessian D_rigid6 (M, 6, 6).
     rigid_pairs: Optional[Tensor] = None  # (M, 2) int64
     D_rigid6: Optional[Tensor] = None  # (M, 6, 6) float
+    # Optional pure inertial metric D_mass = M/h^2 (<= D_phys) enabling exact directional Phi gating.
+    D_mass: Optional[Tensor] = None  # (N, 3, 3) float
 
     def whiten_blocks(
         self, eps: float = 1e-8
@@ -249,6 +256,23 @@ def _strength_of_connection_aggregate(
     return torch.tensor(cluster_id, dtype=torch.long, device=device)
 
 
+def _compute_mass_and_phi_blocks(
+    D_inv_sqrt: Tensor, D_mass: Optional[Tensor]
+) -> tuple[Tensor, Tensor]:
+    """Compute exact O(3)-equivariant directional inertia M_tilde and stiffness projector Phi.
+
+    M_tilde = D^{-1/2} D_mass D^{-1/2} in [0, I_3],  Phi = I_3 - M_tilde in [0, I_3].
+    When D_mass is None (legacy call), returns (0, I_3) so behavior falls back cleanly.
+    """
+    eye3 = torch.eye(3, dtype=D_inv_sqrt.dtype, device=D_inv_sqrt.device).unsqueeze(0).expand_as(D_inv_sqrt)
+    if D_mass is None:
+        return torch.zeros_like(D_inv_sqrt), eye3.clone()
+    M_tilde = torch.bmm(D_inv_sqrt, torch.bmm(D_mass, D_inv_sqrt))
+    M_tilde = 0.5 * (M_tilde + M_tilde.transpose(-1, -2))
+    Phi = eye3 - M_tilde
+    return M_tilde, Phi
+
+
 def build_amg_hierarchy(
     graph: SheafGraph,
     num_levels: int = 3,
@@ -260,19 +284,24 @@ def build_amg_hierarchy(
 
     At each coarse level l+1:
         D_phys^{(l+1)}[c] = sum_{i in c} D_phys^{(l)}[i]
+        D_mass^{(l+1)}[c] = sum_{i in c} D_mass^{(l)}[i]
         R_i               = (D_phys^{(l+1)}[c])^{-1/2} (D_phys^{(l)}[i])^{1/2}
     so that in whitened coordinates (R, R^T) is an EXACT adjoint pair and physical constant
     displacements prolongate identically: D_i^{-1/2} R_i^T = D_c^{-1/2}.
     """
     D_sqrt0, D_inv_sqrt0, _, _ = graph.whiten_blocks(eps=eps)
+    M_tilde0, Phi0 = _compute_mass_and_phi_blocks(D_inv_sqrt0, graph.D_mass)
     levels: list[AmgLevel] = [
         AmgLevel(
             num_nodes=graph.num_nodes,
             edges=graph.edges,
             fine_to_coarse=None,
             D_phys=graph.D_phys,
+            D_mass=graph.D_mass,
             D_sqrt=D_sqrt0,
             D_inv_sqrt=D_inv_sqrt0,
+            M_tilde=M_tilde0,
+            Phi_blocks=Phi0,
             R_blocks=None,
             fiber_kind=graph.fiber_kind,
             stiff_ratio=graph.stiff_ratio,
@@ -307,6 +336,12 @@ def build_amg_hierarchy(
         D_coarse = torch.zeros((n_coarse, 3, 3), dtype=dtype, device=device)
         D_coarse.index_add_(0, f2c, prev.D_phys)
         Dc_sqrt, Dc_inv_sqrt = sym_sqrt_and_inv_sqrt(D_coarse, eps=eps)
+
+        D_mass_c: Optional[Tensor] = None
+        if prev.D_mass is not None:
+            D_mass_c = torch.zeros((n_coarse, 3, 3), dtype=dtype, device=device)
+            D_mass_c.index_add_(0, f2c, prev.D_mass)
+        Mc_tilde, Phic = _compute_mass_and_phi_blocks(Dc_inv_sqrt, D_mass_c)
 
         # Exact whitened restriction blocks R_i = D_c^{-1/2} @ D_i^{1/2}.
         R_blocks = torch.bmm(Dc_inv_sqrt[f2c], prev.D_sqrt)
@@ -393,8 +428,11 @@ def build_amg_hierarchy(
                 edges=coarse_edges,
                 fine_to_coarse=f2c,
                 D_phys=D_coarse,
+                D_mass=D_mass_c,
                 D_sqrt=Dc_sqrt,
                 D_inv_sqrt=Dc_inv_sqrt,
+                M_tilde=Mc_tilde,
+                Phi_blocks=Phic,
                 R_blocks=R_blocks,
                 fiber_kind=kind_c,
                 stiff_ratio=stiff_c,
@@ -427,23 +465,27 @@ def prolongate_vec(vec_coarse: Tensor, level_coarse: AmgLevel) -> Tensor:
 def refresh_amg_metrics(
     hierarchy: AmgHierarchy, graph: SheafGraph, eps: float = 1e-8
 ) -> AmgHierarchy:
-    """100% GPU-resident refresh of D_phys / R_blocks / level-0 edges reusing fixed AMG topology.
+    """100% GPU-resident refresh of D_phys / D_mass / Phi / R_blocks reusing fixed AMG topology.
 
     Eliminates CPU list synchronization (.cpu().tolist()) inside inner solver loops!
-    Falls back to a full rebuild only if node count or level-0 edge count changed significantly.
+    Falls back to a full rebuild only if node count changed.
     """
     if hierarchy.num_levels == 0 or hierarchy.levels[0].num_nodes != graph.num_nodes:
         return build_amg_hierarchy(graph, num_levels=max(hierarchy.num_levels, 1), eps=eps)
 
     D_sqrt0, D_inv_sqrt0, _, _ = graph.whiten_blocks(eps=eps)
+    M_tilde0, Phi0 = _compute_mass_and_phi_blocks(D_inv_sqrt0, graph.D_mass)
     new_levels: list[AmgLevel] = [
         AmgLevel(
             num_nodes=graph.num_nodes,
             edges=graph.edges,
             fine_to_coarse=None,
             D_phys=graph.D_phys,
+            D_mass=graph.D_mass,
             D_sqrt=D_sqrt0,
             D_inv_sqrt=D_inv_sqrt0,
+            M_tilde=M_tilde0,
+            Phi_blocks=Phi0,
             R_blocks=None,
             fiber_kind=graph.fiber_kind,
             stiff_ratio=graph.stiff_ratio,
@@ -460,6 +502,11 @@ def refresh_amg_metrics(
         D_coarse = torch.zeros((n_c, 3, 3), dtype=prev.D_phys.dtype, device=prev.D_phys.device)
         D_coarse.index_add_(0, f2c, prev.D_phys)
         Dc_sqrt, Dc_inv_sqrt = sym_sqrt_and_inv_sqrt(D_coarse, eps=eps)
+        D_mass_c: Optional[Tensor] = None
+        if prev.D_mass is not None:
+            D_mass_c = torch.zeros((n_c, 3, 3), dtype=prev.D_phys.dtype, device=prev.D_phys.device)
+            D_mass_c.index_add_(0, f2c, prev.D_mass)
+        Mc_tilde, Phic = _compute_mass_and_phi_blocks(Dc_inv_sqrt, D_mass_c)
         R_blocks = torch.bmm(Dc_inv_sqrt[f2c], prev.D_sqrt)
         new_levels.append(
             AmgLevel(
@@ -467,8 +514,11 @@ def refresh_amg_metrics(
                 edges=old_lvl.edges,
                 fine_to_coarse=f2c,
                 D_phys=D_coarse,
+                D_mass=D_mass_c,
                 D_sqrt=Dc_sqrt,
                 D_inv_sqrt=Dc_inv_sqrt,
+                M_tilde=Mc_tilde,
+                Phi_blocks=Phic,
                 R_blocks=R_blocks,
                 fiber_kind=old_lvl.fiber_kind,
                 stiff_ratio=old_lvl.stiff_ratio,

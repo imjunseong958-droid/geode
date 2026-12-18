@@ -99,10 +99,10 @@ def solve_geode(
     use_dat: bool = True,
     lyapunov_guard: bool = True,
     polish_newton_pcg_steps: int = 0,
-    polish_cg_iters: int = 8,
+    polish_cg_iters: int = 12,
     refresh_metrics_every: int = 1,
 ) -> SolveReport:
-    """Run GEODE v2 Stage 1 (+ optional Stage 2 SPD-PCG polishing) with zero CPU AMG rebuilds."""
+    """Run GEODE v3 Stage 1 (+ optional Stage 2 SPD-PCG polishing) with zero CPU AMG rebuilds."""
     t0 = time.perf_counter()
     st = state0.clone()
     E0, g0 = scene.energy_and_grad(st)
@@ -137,7 +137,7 @@ def solve_geode(
         st_next = st
         E_next = cur_E
         g_next = cur_g
-        for _ in range(6 if lyapunov_guard else 1):
+        for _ in range(8 if lyapunov_guard else 1):
             st_trial = scene.retract(st, alpha * dq_dat)
             E_trial, g_trial = scene.energy_and_grad(st_trial)
             if torch.isfinite(E_trial) and (not lyapunov_guard or E_trial <= cur_E + 1e-9):
@@ -171,8 +171,7 @@ def solve_geode(
             # Matrix-free Gauss-Newton / damped Hessian matvec
             def matvec(v: Tensor) -> Tensor:
                 hv = scene.hessian_vec(st, v)
-                # Tiny Tikhonov floor for indefinite regions
-                return hv + 1e-4 * v
+                return hv + 1e-3 * v
 
             def precond(r: Tensor) -> Tensor:
                 with torch.no_grad():
@@ -181,17 +180,36 @@ def solve_geode(
             dq_cg, _, _ = _pcg_solve(
                 matvec, -cur_g, precond, scene.free_mask, max_iters=polish_cg_iters, tol=1e-4
             )
+            if float((cur_g * dq_cg).sum().item()) >= 0.0 or not torch.isfinite(dq_cg).all():
+                dq_cg = -precond(cur_g)
             if use_dat:
                 with torch.no_grad():
                     dq_cg, _ = scene.planar_dat_filter(st, dq_cg)
+
             alpha = 1.0
-            for _ in range(8):
+            accepted = False
+            for _ in range(14):
                 st_trial = scene.retract(st, alpha * dq_cg)
                 E_trial, g_trial = scene.energy_and_grad(st_trial)
                 if torch.isfinite(E_trial) and E_trial <= cur_E + 1e-9:
                     st, cur_E, cur_g = st_trial, E_trial, g_trial
+                    accepted = True
                     break
                 alpha *= 0.5
+            # Clean SPD descent fallback if Newton step hit a sharp friction V-bottom
+            if not accepted:
+                dq_fb = -precond(cur_g)
+                if use_dat:
+                    with torch.no_grad():
+                        dq_fb, _ = scene.planar_dat_filter(st, dq_fb)
+                alpha_fb = 1.0
+                for _ in range(10):
+                    st_trial = scene.retract(st, alpha_fb * dq_fb)
+                    E_trial, g_trial = scene.energy_and_grad(st_trial)
+                    if torch.isfinite(E_trial) and E_trial <= cur_E + 1e-9:
+                        st, cur_E, cur_g = st_trial, E_trial, g_trial
+                        break
+                    alpha_fb *= 0.5
             e_trace.append(float(cur_E.item()))
             g_trace.append(float(torch.linalg.norm(cur_g).item()))
 

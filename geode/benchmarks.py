@@ -25,6 +25,7 @@ from geode.physics import (
     make_cloth_scene,
     make_cosserat_rod_scene,
     make_coupled_multiphysics_scene,
+    make_fluid_buoyancy_scene,
     make_rigid_stack_and_fracture_scene,
     make_tet_softbody_scene,
 )
@@ -66,9 +67,10 @@ def build_commercial_suite(
     device: str | torch.device = "cpu",
     scale: str = "fast",
 ) -> list[tuple[str, tuple]]:
-    """Construct the 6 forward torture benchmarks (Bench 7 is IFT differentiability).
+    """Construct the 8 forward multiphysics torture benchmarks (Bench 7 is IFT differentiability).
 
-    scale='fast' runs cleanly on CPU in seconds; scale='paper' uses high-res Colab GPU meshes.
+    Covers Cloth, Volumetric Tet FEM, SE(3) Rigid+Fracture, Rigid<->Cloth Dirac Ports,
+    Cosserat Rods on SO(3), and Variational Implicit Near-Incompressible Fluid + Buoyancy!
     """
     cloth_n = 8 if scale == "fast" else 24
     hi_n = 12 if scale == "fast" else 48
@@ -146,6 +148,19 @@ def build_commercial_suite(
             "B6b_Cosserat_Rod_Darboux",
             make_cosserat_rod_scene(num_pts=14 if scale == "fast" else 40, device=device),
         ),
+        (
+            "B8_Implicit_Fluid_Buoyancy",
+            make_fluid_buoyancy_scene(
+                nx=4 if scale == "fast" else 6,
+                ny=4 if scale == "fast" else 5,
+                nz=4 if scale == "fast" else 6,
+                fluid_kappa=8.0e3,
+                fluid_visc=0.06,
+                rigid_mass=2.5,
+                with_rigid_ball=True,
+                device=device,
+            ),
+        ),
     ]
 
 
@@ -157,7 +172,7 @@ def run_benchmark_suite(
     iters: int = 10,
     out_json: Optional[str | Path] = None,
 ) -> dict:
-    """Run all 7 commercial benchmarks comparing GEODE, GEODE+Stage2, NeDO, VBD, L-BFGS, Newton-PCG."""
+    """Run all 8 commercial benchmarks comparing GEODE, GEODE+Stage2, NeDO, VBD, L-BFGS, Newton-PCG."""
     geode_solver.to(device).eval()
     if nedo_baseline is not None:
         nedo_baseline.to(device).eval()
@@ -197,7 +212,7 @@ def run_benchmark_suite(
 
     # Bench 7: Differentiability / IFT Adjoint Backward-Pass Acceleration
     scene_ift, st0_ift = make_coupled_multiphysics_scene(
-        cloth_n=8 if scale == "paper" else 6, rigid_mass=20.0, device=device
+        cloth_n=12 if scale == "paper" else 8, rigid_mass=20.0, device=device
     )
     rep_star = solve_geode(geode_solver, scene_ift, st0_ift, iters=8, polish_newton_pcg_steps=2)
     dloss_dq = torch.zeros_like(rep_star.state.x)
@@ -205,13 +220,13 @@ def run_benchmark_suite(
 
     t_j = time.perf_counter()
     w_jac, it_jac, res_jac = solve_ift_adjoint(
-        scene_ift, rep_star.state, dloss_dq, precond_op=None, max_cg_iters=128
+        scene_ift, rep_star.state, dloss_dq, precond_op=None, max_cg_iters=200
     )
     ms_jac = (time.perf_counter() - t_j) * 1e3
 
     t_g = time.perf_counter()
     w_geo, it_geo, res_geo = solve_ift_adjoint(
-        scene_ift, rep_star.state, dloss_dq, precond_op=rep_star.last_op, max_cg_iters=128
+        scene_ift, rep_star.state, dloss_dq, precond_op=rep_star.last_op, max_cg_iters=200
     )
     ms_geo = (time.perf_counter() - t_g) * 1e3
 
@@ -251,10 +266,11 @@ def run_ablation_study(
     device: str = "cpu",
     eval_iters: int = 10,
 ) -> list[dict]:
-    """Run the 6-item paper ablation study quantifying each mathematical component's gain."""
+    """Run the 7-item paper ablation study quantifying each mathematical component's gain."""
     variants = [
-        ("GEODE-Core (Full)", GeodeConfig.core()),
+        ("GEODE-Core v3 (Full)", GeodeConfig.core()),
         ("w/o Multigrid AMG", GeodeConfig(use_multigrid=False)),
+        ("w/o Phi Stiffness Gate", GeodeConfig(use_phi_gating=False)),
         ("w/o Anisotropic Edge", GeodeConfig(use_anisotropic_edge=False)),
         ("w/o Rank-4 SPD Basis", GeodeConfig(use_rank_spd_basis=False)),
         ("w/o Primal-Dual r_trunc", GeodeConfig(use_r_trunc_feedback=False)),

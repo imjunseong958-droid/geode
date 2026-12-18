@@ -22,6 +22,7 @@ from geode.physics import (
     make_cloth_scene,
     make_cosserat_rod_scene,
     make_coupled_multiphysics_scene,
+    make_fluid_buoyancy_scene,
     make_rigid_stack_and_fracture_scene,
     make_tet_softbody_scene,
 )
@@ -183,6 +184,7 @@ def test_geode_exact_o3_equivariance_and_scale_invariance_and_zero_fixed_point()
         D_phys=rot_m(graph.D_phys),
         stiff_ratio=graph.stiff_ratio,
         edges=rot_edges,
+        D_mass=rot_m(graph.D_mass) if graph.D_mass is not None else None,
     )
     rot_hier = build_amg_hierarchy(rot_graph, num_levels=3)
     rot_hist = GeodeStepState(
@@ -216,6 +218,7 @@ def test_geode_exact_o3_equivariance_and_scale_invariance_and_zero_fixed_point()
         D_phys=graph.D_phys * lam,
         stiff_ratio=graph.stiff_ratio,
         edges=scaled_edges,
+        D_mass=(graph.D_mass * lam) if graph.D_mass is not None else None,
     )
     scaled_hier = build_amg_hierarchy(scaled_graph, num_levels=3)
     scaled_hist = GeodeStepState(
@@ -251,10 +254,11 @@ def test_geode_exact_o3_equivariance_and_scale_invariance_and_zero_fixed_point()
         lambda: make_cosserat_rod_scene(num_pts=5, dtype=torch.float64),
         lambda: make_rigid_stack_and_fracture_scene(num_blocks=3, glued=True, dtype=torch.float64),
         lambda: make_coupled_multiphysics_scene(cloth_n=3, dtype=torch.float64),
+        lambda: make_fluid_buoyancy_scene(nx=2, ny=2, nz=2, dtype=torch.float64),
     ],
 )
 def test_all_physics_energies_match_central_finite_differences(builder):
-    """Verify exact Riemannian tangent gradients on R^3 and SO(3) against central FD."""
+    """Verify exact Riemannian tangent gradients on R^3 and SO(3) (solids + fluids) against central FD."""
     scene, state = builder()
     _, g_ana = scene.energy_and_grad(state)
     eps = 1e-6
@@ -294,7 +298,7 @@ def test_kmdl_v2_export_and_sha256_roundtrip(tmp_path: Path):
     assert info["total_bytes"] < 40_000  # Commercial Core tier comfortably under 40 KB!
     manifest, tensors, sha = verify_and_read_kmdl(out_file)
     assert sha == info["sha256"]
-    assert manifest["architecture"] == "geode_v2"
+    assert manifest["architecture"] == "geode_v3"
     assert "geode_hyper" in tensors
     for name, param in solver.named_parameters():
         assert name in tensors
@@ -343,7 +347,7 @@ def test_refresh_amg_metrics_exact_adjoint_and_smoother_spectral_bounds():
 
 
 def test_end_to_end_mini_training_and_benchmark_smoke():
-    """Smoke test: 15-step procedural training (with Hutchinson precond loss) + 7-benchmark suite."""
+    """Smoke test: 15-step procedural training (with fluid + Hutchinson loss) + 8-benchmark suite."""
     from geode.benchmarks import format_ascii_table
 
     solver = GeodeSolver(GeodeConfig.nano())
@@ -363,5 +367,5 @@ def test_end_to_end_mini_training_and_benchmark_smoke():
     header_line = [ln for ln in md.splitlines() if ln.startswith("| Benchmark")][0]
     assert "||" not in header_line
     assert "B1_MultiLayer_Cloth_Contact" in md
-    assert "B6_Coupled_RigidCloth_Dirac" in ascii_tbl
+    assert "B8_Implicit_Fluid_Buoyancy" in ascii_tbl
     assert payload["B7_IFT_Adjoint"]["adjoint_cosine_similarity"] > 0.99

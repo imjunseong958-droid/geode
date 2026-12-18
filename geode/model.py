@@ -1,23 +1,19 @@
-"""GEODE v2: Spectral-Split Smoothed-Aggregation Equivariant SPD Neural Optimizer.
+"""GEODE v3: Phi-Gated Spectral-Split Polynomial SA-AMG Equivariant SPD Neural Optimizer.
 
-Mathematical upgrades in v2 (driven directly by v1 Colab GPU benchmarks & ablations):
-    1. Spectral-Split Smoothed-Aggregation SPD Operator P_theta:
-           P_l(v) = P_{diag,l}(v)
-                  + S_l( P_{smooth,l}(S_l v) + gamma_{l+1} R_l^T P_{l+1}(R_l S_l v) )
-       - Unfiltered local rank-4 SPD block P_{diag,l} handles high-frequency modes directly
-         with ZERO suppression by S_l^2.
-       - Smoothed Aggregation (S_l R_l^T P_{l+1} R_l S_l) eliminates piecewise-constant
-         coarse cluster boundary staircase spikes completely while staying 100% symmetric PD!
-       - Learned positive coarse level gain gamma_{l+1} = softplus(a_l) prevents 3x additive
-         overshoot on uniform low-frequency gravity modes.
-    2. Exact O(3) Equivariance + Exact Energy-Scale Homogeneity + Exact Zero Fixed-Point.
-    3. Clean active-contact gating on Primal-Dual r_trunc (zero noise on non-contact nodes).
-    4. Dual-Head Mode:
-       - Head 1 (P_theta = P_theta^T > 0): trained jointly for energy descent AND stochastic
-         inverse-Hessian preconditioning ||P_theta H z - z||_D^2 (accelerating Stage 2 PCG
-         and B7 IFT Adjoint backward solves!).
-       - Head 2 (d_mom): bounded momentum + tangential contact slide with closed-form
-         strict descent projection.
+Mathematical upgrades in v3:
+    1. Exact Directional Stiffness-Mass Subspace Decomposition (Phi-Gating):
+           M_l = D_l^{-1/2} D_{mass,l} D_l^{-1/2} in [0, I],   Phi_l = I - M_l in [0, I]
+           P_l(v) = eps v + (1 - eps) M_l v
+                  + Phi_l [ P_{diag,l}(Phi_l v)
+                          + S_l ( P_{smooth,l}(S_l Phi_l v) + gamma_{l+1} R_l^T P_{l+1}(R_l S_l Phi_l v) ) ]
+       - Uncoupled inertia-dominated axes (e.g. flat cloth normal, small-dt free motion)
+         automatically receive exact unit inverse (M_l -> I) with ZERO coarse overshoot!
+       - Stiff coupled axes (in-plane cloth, volumetric tet, rigid glue, fluid pressure)
+         receive full multi-scale SA-AMG amplification!
+    2. Coarsest-Level Adjoint Horner Polynomial SPD Solve (M = 5, only +5 scalar params):
+           P_{coarse}(v) = ... + Phi_L ( sum_{m=1}^M alpha_m S_L^m P_{smooth,L}(S_L^m Phi_L v) )
+       Propagates global low-frequency equilibrium across 16-block towers, 48x48 cloths,
+       and fluid columns in ONE V-cycle while staying 100% strictly global SPD and O(3)-equivariant!
 """
 
 from __future__ import annotations
@@ -40,25 +36,27 @@ from geode.sheaf import (
     restrict_vec,
 )
 
-# Exact scalar input feature dimensions for GEODE v2 NodeMLP and EdgeMLP.
+# Exact scalar input feature dimensions for GEODE v3 NodeMLP and EdgeMLP.
 GEODE_NODE_SCALARS = 22
 GEODE_EDGE_SCALARS = 11
 
 
 @dataclass
 class GeodeConfig:
-    """Configuration for the scalable GEODE v2 family (Nano / Core / Pro) + paper ablations."""
+    """Configuration for the scalable GEODE v3 family (Nano / Core / Pro) + paper ablations."""
 
     hidden_node: int = 64  # Nano=32, Core=64, Pro=96
     hidden_edge: int = 24  # Nano=16, Core=24, Pro=32
     mem_dim: int = 8  # Nano=4, Core=8, Pro=16 (pure O(3)-invariant scalar GRU memory)
     num_levels: int = 3  # Nano/Core=3, Pro=4
+    coarse_poly_order: int = 5  # Coarsest-level symmetric Neumann/Horner SPD order (N <= 16)
     spd_floor: float = 0.05  # Strict minimum eigenvalue eps_min > 0 of P_theta
-    edge_gain_max: float = 0.45  # Spectral stability bound on symmetric smoothing filter S_l
+    edge_gain_max: float = 0.45  # Spectral stability bound keeping S_l in [0.10, 1.00]
     momentum_max_ratio: float = 0.75  # Guarantees <g, dq> <= -(1 - eta) <g, P_theta g> < 0
 
-    # Paper ablation switches (all True for full GEODE v2)
+    # Paper ablation switches (all True for full GEODE v3)
     use_multigrid: bool = True
+    use_phi_gating: bool = True
     use_anisotropic_edge: bool = True
     use_r_trunc_feedback: bool = True
     use_scalar_memory: bool = True
@@ -274,65 +272,136 @@ class GeodeLinearOperator:
     def apply_whitened(self, v_tilde: Tensor) -> Tensor:
         return self._apply_level(0, v_tilde)
 
+    @staticmethod
+    def _bmv(A: Tensor, x: Tensor) -> Tensor:
+        return torch.bmm(A, x.unsqueeze(-1)).squeeze(-1)
+
     def _apply_level(self, lvl_idx: int, v: Tensor) -> Tensor:
         cache = self.caches[lvl_idx]
         cfg = self.solver.cfg
-        free_mask = cache.level.free_mask
+        lvl = cache.level
+        free_mask = lvl.free_mask
         assert free_mask is not None
         mask = free_mask.unsqueeze(-1).to(v.dtype)
         v_free = v * mask
 
-        # 1. Unfiltered local high-frequency SPD branch: eps * v + P_diag(v)
-        diag_out = cfg.spd_floor * v_free + _apply_local_spd(
-            v_free,
-            cache.c_diag0,
-            cache.c_rank,
-            cache.u_basis,
-            free_mask,
-            cfg.use_rank_spd_basis,
-            rank_scale=1.0,
-        )
+        use_phi = cfg.use_phi_gating and (lvl.M_tilde is not None) and (lvl.Phi_blocks is not None)
+        if use_phi:
+            assert lvl.M_tilde is not None and lvl.Phi_blocks is not None
+            M_l = lvl.M_tilde
+            Phi_l = lvl.Phi_blocks
+            v_phi = self._bmv(Phi_l, v_free)
+            # Exact inertia inverse on mass-dominated subspace + strict eps floor:
+            #   eps*I + (1 - eps)*M_l >= eps*I > 0 unconditionally!
+            base_out = cfg.spd_floor * v_free + (1.0 - cfg.spd_floor) * self._bmv(M_l, v_free)
+            diag_phi = _apply_local_spd(
+                v_phi,
+                cache.c_diag0,
+                cache.c_rank,
+                cache.u_basis,
+                free_mask,
+                cfg.use_rank_spd_basis,
+                rank_scale=1.0,
+            )
+            diag_out = base_out + self._bmv(Phi_l, diag_phi)
+        else:
+            Phi_l = None
+            v_phi = v_free
+            diag_out = cfg.spd_floor * v_free + _apply_local_spd(
+                v_free,
+                cache.c_diag0,
+                cache.c_rank,
+                cache.u_basis,
+                free_mask,
+                cfg.use_rank_spd_basis,
+                rank_scale=1.0,
+            )
 
-        # 2. Pre-smooth ONCE via symmetric anisotropic Sheaf filter S_l
-        sv = _apply_symmetric_sheaf_filter(
-            v_free,
-            cache.level.edges,
-            cache.edge_w_par,
-            cache.edge_w_perp,
-            cache.inv_sqrt_deg,
-            free_mask,
-            cfg.use_anisotropic_edge,
-        )
+        is_coarsest = lvl_idx == len(self.caches) - 1
+        poly_logits = self.solver.coarse_poly_logits
+        if (
+            is_coarsest
+            and cfg.use_multigrid
+            and poly_logits is not None
+            and poly_logits.numel() > 0
+            and lvl.edges.num_edges > 0
+        ):
+            # Exact Adjoint Horner Polynomial SPD Coarse Solve on the tiny coarsest level (N <= 16):
+            #   sum_{m=1..M} alpha_m * S_L^m P_{smooth,L}(S_L^m v_phi)  (100% strictly symmetric PSD!)
+            alphas = F.softplus(poly_logits)
+            M = alphas.numel()
+            us: list[Tensor] = []
+            u_cur = v_phi
+            for _ in range(M):
+                u_cur = _apply_symmetric_sheaf_filter(
+                    u_cur,
+                    lvl.edges,
+                    cache.edge_w_par,
+                    cache.edge_w_perp,
+                    cache.inv_sqrt_deg,
+                    free_mask,
+                    cfg.use_anisotropic_edge,
+                )
+                us.append(u_cur)
+            w_acc = torch.zeros_like(v_phi)
+            for m in range(M - 1, -1, -1):
+                y_m = alphas[m] * _apply_local_spd(
+                    us[m],
+                    cache.c_smooth0,
+                    cache.c_rank,
+                    cache.u_basis,
+                    free_mask,
+                    cfg.use_rank_spd_basis,
+                    rank_scale=0.5,
+                )
+                w_acc = _apply_symmetric_sheaf_filter(
+                    w_acc + y_m,
+                    lvl.edges,
+                    cache.edge_w_par,
+                    cache.edge_w_perp,
+                    cache.inv_sqrt_deg,
+                    free_mask,
+                    cfg.use_anisotropic_edge,
+                )
+            smooth_raw = w_acc
+        else:
+            # Fine / intermediate level: symmetric pre-smooth -> mid SPD + coarse V-cycle -> post-smooth
+            sv = _apply_symmetric_sheaf_filter(
+                v_phi,
+                lvl.edges,
+                cache.edge_w_par,
+                cache.edge_w_perp,
+                cache.inv_sqrt_deg,
+                free_mask,
+                cfg.use_anisotropic_edge,
+            )
+            mid_and_coarse = _apply_local_spd(
+                sv,
+                cache.c_smooth0,
+                cache.c_rank,
+                cache.u_basis,
+                free_mask,
+                cfg.use_rank_spd_basis,
+                rank_scale=0.5,
+            )
+            if cfg.use_multigrid and lvl_idx + 1 < len(self.caches):
+                next_lvl = self.caches[lvl_idx + 1].level
+                v_coarse = restrict_vec(sv, next_lvl)
+                u_coarse = self._apply_level(lvl_idx + 1, v_coarse)
+                mid_and_coarse = (
+                    mid_and_coarse + (cache.coarse_gain * prolongate_vec(u_coarse, next_lvl)) * mask
+                )
+            smooth_raw = _apply_symmetric_sheaf_filter(
+                mid_and_coarse,
+                lvl.edges,
+                cache.edge_w_par,
+                cache.edge_w_perp,
+                cache.inv_sqrt_deg,
+                free_mask,
+                cfg.use_anisotropic_edge,
+            )
 
-        # 2a. Mid-frequency local SPD on smoothed vector
-        mid_and_coarse = _apply_local_spd(
-            sv,
-            cache.c_smooth0,
-            cache.c_rank,
-            cache.u_basis,
-            free_mask,
-            cfg.use_rank_spd_basis,
-            rank_scale=0.5,
-        )
-
-        # 2b. Smoothed Aggregation coarse V-cycle: + gamma_{l+1} R_l^T P_{l+1}(R_l S_l v)
-        if cfg.use_multigrid and lvl_idx + 1 < len(self.caches):
-            next_lvl = self.caches[lvl_idx + 1].level
-            v_coarse = restrict_vec(sv, next_lvl)
-            u_coarse = self._apply_level(lvl_idx + 1, v_coarse)
-            mid_and_coarse = mid_and_coarse + (cache.coarse_gain * prolongate_vec(u_coarse, next_lvl)) * mask
-
-        # 2c. Post-smooth ONCE via S_l (exact adjoint of pre-smooth -> zero staircase spikes & exact SPD!)
-        smooth_out = _apply_symmetric_sheaf_filter(
-            mid_and_coarse,
-            cache.level.edges,
-            cache.edge_w_par,
-            cache.edge_w_perp,
-            cache.inv_sqrt_deg,
-            free_mask,
-            cfg.use_anisotropic_edge,
-        )
-
+        smooth_out = self._bmv(Phi_l, smooth_raw) if (use_phi and Phi_l is not None) else smooth_raw
         return (diag_out + smooth_out) * mask
 
     def apply_physical(self, r_phys: Tensor) -> Tensor:
@@ -343,7 +412,7 @@ class GeodeLinearOperator:
 
 
 class GeodeSolver(nn.Module):
-    """GEODE v2 unified multiphysics neural iterative optimizer & SPD preconditioner."""
+    """GEODE v3 unified multiphysics neural iterative optimizer & SPD preconditioner."""
 
     def __init__(self, cfg: Optional[GeodeConfig] = None) -> None:
         super().__init__()
@@ -378,10 +447,19 @@ class GeodeSolver(nn.Module):
         n_coarse_gains = max(self.cfg.num_levels - 1, 1) if self.cfg.use_multigrid else 0
         if n_coarse_gains > 0:
             self.coarse_gain_logits: Optional[nn.Parameter] = nn.Parameter(
-                torch.full((n_coarse_gains,), -1.2)
+                torch.full((n_coarse_gains,), 0.30)  # softplus(0.30) ~= 0.85
             )
         else:
             self.coarse_gain_logits = None
+
+        # Learned positive coarsest-level polynomial SPD weights alpha_m = softplus(coarse_poly_logits[m]).
+        n_poly = self.cfg.coarse_poly_order if self.cfg.use_multigrid else 0
+        if n_poly > 0:
+            self.coarse_poly_logits: Optional[nn.Parameter] = nn.Parameter(
+                torch.full((n_poly,), 0.40)  # softplus(0.40) ~= 0.91
+            )
+        else:
+            self.coarse_poly_logits = None
 
         # Pure scalar GRU-style memory update (preserves exact O(3) equivariance).
         if dm > 0:
@@ -394,14 +472,14 @@ class GeodeSolver(nn.Module):
         self._init_near_spectral_jacobi()
 
     def _init_near_spectral_jacobi(self) -> None:
-        """Initialize as a well-calibrated damped Jacobi + gentle smoothed-aggregation V-cycle."""
+        """Initialize as a well-calibrated Phi-gated damped Jacobi + SA-AMG polynomial V-cycle."""
         with torch.no_grad():
-            # Symmetric smoother S_l = I - w L_norm starts at classic optimal damped Jacobi w ~= 0.25!
+            # Symmetric smoother S_l = I - B_hat^T M_e B_hat starts at w ~= 0.30 (optimal 2D/3D smoother)
             nn.init.zeros_(self.edge_mlp[-1].weight)
-            nn.init.constant_(self.edge_mlp[-1].bias, 0.25)  # 0.45 * sigmoid(0.25) ~= 0.253
-            # Spectral split: c_diag0 ~= 0.53, c_smooth0 ~= 0.25, rank-1 small positive
+            nn.init.constant_(self.edge_mlp[-1].bias, 0.70)  # 0.45 * sigmoid(0.70) ~= 0.301
+            # Spectral split on stiff subspace: c_diag0 ~= 0.49, c_smooth0 ~= 0.53, rank-1 small positive
             nn.init.normal_(self.spd_head.weight, std=0.02)
-            self.spd_head.bias.copy_(torch.tensor([-0.35, -1.25, -3.0, -3.0, -3.5, -3.0]))
+            self.spd_head.bias.copy_(torch.tensor([-0.45, -0.35, -3.0, -3.0, -3.5, -3.0]))
             # Momentum starts near zero for clean initial stability
             nn.init.zeros_(self.mom_head.weight)
             nn.init.zeros_(self.mom_head.bias)
