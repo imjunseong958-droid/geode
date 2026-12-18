@@ -568,6 +568,9 @@ def train_geode(
         "sgs_loss": [],
     }
     t0 = time.perf_counter()
+    ema_loss: Optional[float] = None
+    best_ema_loss = float("inf")
+    best_state_dict: Optional[dict[str, Tensor]] = None
 
     for step in range(1, cfg.total_steps + 1):
         frac = step / max(cfg.total_steps, 1)
@@ -647,7 +650,8 @@ def train_geode(
                 hier_precond = hier
                 op_precond = op_k
 
-            loss_energy = loss_energy + (weights[k] / w_sum) * ((E_k - E0_val) / g0_w_sq)
+            de_norm = ((E_k - E0_val) / g0_w_sq).clamp(-20.0, 20.0)
+            loss_energy = loss_energy + (weights[k] / w_sum) * de_norm
 
             step_state = solver.record_applied_step(
                 graph,
@@ -713,11 +717,17 @@ def train_geode(
             + cfg.lambda_sgs * loss_sgs
         )
 
-        if torch.isfinite(loss):
+        if torch.isfinite(loss) and float(rel_res_sq.detach().item()) < 1.0e4:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(solver.parameters(), cfg.grad_clip)
             optimizer.step()
             scheduler.step()
+
+            loss_scalar = float(loss.detach().item())
+            ema_loss = loss_scalar if ema_loss is None else (0.95 * ema_loss + 0.05 * loss_scalar)
+            if cfg.total_steps >= 100 and step >= int(0.55 * cfg.total_steps) and ema_loss < best_ema_loss:
+                best_ema_loss = ema_loss
+                best_state_dict = {k: v.detach().cpu().clone() for k, v in solver.state_dict().items()}
 
             if float(rel_res_sq.detach().item()) < 5.0:
                 pool[idx] = _advance_scene_tick(
@@ -756,6 +766,18 @@ def train_geode(
                     f"p_err={precond_err_val:.3f} | pcg={pcg_val:+.3f} | "
                     f"lr={scheduler.get_last_lr()[0]:.2e} | {elapsed:.1f}s"
                 )
+        else:
+            pool[idx] = _sample_procedural_scene(
+                stage,
+                rng,
+                device,
+                solver.cfg.num_levels,
+                use_6dof_coarse=solver.cfg.use_6dof_coarse,
+                use_true_sheaf=solver.cfg.use_true_sheaf,
+            )
+
+    if best_state_dict is not None:
+        solver.load_state_dict({k: v.to(device) for k, v in best_state_dict.items()})
 
     solver.eval()
     return history
