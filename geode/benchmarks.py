@@ -308,7 +308,7 @@ def run_ablation_study(
 
 
 def format_markdown_table(payload: dict) -> str:
-    """Format benchmark payload as valid GitHub/Colab Markdown (no unescaped pipes in headers!)."""
+    """Format benchmark payload as valid GitHub/Jupyter Markdown (no unescaped pipes in headers!)."""
     lines = [
         "",
         "| Benchmark | Method | Params | FP16 KB | Iters | Time (ms) | E_final | Whitened g_norm | Pens |",
@@ -334,7 +334,7 @@ def format_markdown_table(payload: dict) -> str:
 
 
 def format_ascii_table(payload: dict) -> str:
-    """Format benchmark payload as a crisp fixed-width ASCII table for terminal/Colab stdout."""
+    """Format benchmark payload as a crisp fixed-width ASCII table for terminal/notebook stdout."""
     header = (
         f"{'Benchmark':28s} | {'Method':18s} | {'Params':>7s} | {'KB':>5s} | {'It':>2s} | "
         f"{'Time(ms)':>8s} | {'E_final':>10s} | {'‖g̃‖':>9s} | {'Pen':>3s}"

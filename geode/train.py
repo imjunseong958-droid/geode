@@ -1,4 +1,4 @@
-"""Self-supervised Colab Trainer for GEODE (100% Procedural, Zero External Data).
+"""Self-supervised Trainer for GEODE (100% Procedural, Zero External Data).
 
 Trains GEODE completely unsupervised directly on the variational incremental potential E(q),
 with a 3-stage procedural multiphysics curriculum and Persistent Rollout Pool:
