@@ -56,7 +56,7 @@ def export_geode_to_kmdl(
         raise ValueError(f"Unsupported kmdl dtype '{dtype}', expected 'f16' or 'f32'")
 
     np_dtype = np.float16 if dtype == "f16" else np.float32
-    kmdl_dtype = "F16" if dtype == "f16" else "F32"
+    kmdl_dtype = "f16" if dtype == "f16" else "f32"
 
     slab = bytearray()
     tensor_specs: list[dict[str, Any]] = []
@@ -101,7 +101,7 @@ def export_geode_to_kmdl(
         ],
         dtype=np.float32,
     )
-    append_tensor("geode_hyper", hyper, "F32")
+    append_tensor("geode_hyper", hyper, "f32")
 
     # Pad final slab to 64-byte boundary for clean GPU buffer alignment
     final_len = _align_up(len(slab), KMDL_ALIGNMENT)
@@ -116,16 +116,16 @@ def export_geode_to_kmdl(
         "architecture": "geode_v3",
         "schema": {
             "inputs": [
-                {"name": "g_phys", "dtype": "F32", "dims": [-1, 3]},
-                {"name": "D_phys", "dtype": "F32", "dims": [-1, 3, 3]},
+                {"name": "g_phys", "dtype": "f32", "dims": [-1, 3]},
+                {"name": "D_phys", "dtype": "f32", "dims": [-1, 3, 3]},
             ],
             "outputs": [
-                {"name": "dq_phys", "dtype": "F32", "dims": [-1, 3]},
+                {"name": "dq_phys", "dtype": "f32", "dims": [-1, 3]},
             ],
         },
         "tensors": tensor_specs,
         "estimated_step_us": 80 if cfg.hidden_node <= 64 else 160,
-        "max_storage_buffers": 6,
+        "max_storage_buffers": 5,
         "metadata": {
             "family": "GEODE",
             "params": str(solver.num_parameters()),
@@ -179,13 +179,13 @@ def verify_and_read_kmdl(path: str | Path) -> tuple[dict[str, Any], dict[str, np
 
     manifest = json.loads(manifest_json.decode("utf-8"))
     tensors: dict[str, np.ndarray] = {}
-    dtype_map = {"F16": np.float16, "F32": np.float32, "I32": np.int32, "U32": np.uint32}
+    dtype_map = {"f16": np.float16, "f32": np.float32, "i32": np.int32, "u32": np.uint32}
     for spec in manifest["tensors"]:
         off = int(spec["byte_offset"])
         blen = int(spec["byte_len"])
         if off % KMDL_ALIGNMENT != 0:
             raise ValueError(f"Tensor '{spec['name']}' offset {off} not 64-byte aligned")
-        np_dt = dtype_map[spec["dtype"]]
+        np_dt = dtype_map[str(spec["dtype"]).lower()]
         arr = np.frombuffer(slab[off : off + blen], dtype=np_dt).reshape(spec["shape"]).copy()
         tensors[spec["name"]] = arr
     return manifest, tensors, actual_sha.hex()
