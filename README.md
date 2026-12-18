@@ -26,7 +26,12 @@ GEODE is an ultra-lightweight, differentiable, unified multiphysics neural itera
 
 ### 1. Google Colab (Recommended — 1-Click GPU Training & Benchmarks)
 
-Click the **Open In Colab** badge above (or open `https://colab.research.google.com/github/imjunseong958-droid/geode/blob/main/notebooks/geode_colab_lab.ipynb`), select a GPU runtime (`T4` / `L4` / `A100`), and click **Run all**.
+- **GEODE-Core Research Lab** (full benchmark + VanillaNeDO + ablation):
+  `https://colab.research.google.com/github/imjunseong958-droid/geode/blob/main/notebooks/geode_colab_lab.ipynb`
+- **GEODE-Nano Training Lab** (fast Industrial Kerf public baseline `.kmdl` export):
+  `https://colab.research.google.com/github/imjunseong958-droid/geode/blob/main/notebooks/geode_nano_colab.ipynb`
+
+Select a GPU runtime (`T4` / `L4` / `A100`), add `GITHUB_TOKEN` to Colab Secrets (or enter a read-only PAT when prompted for private repo cloning), and click **Run all**.
 
 ### 2. Local Verification & CPU Smoke Test
 
