@@ -171,11 +171,9 @@ class SheafGraph:
     ) -> tuple[Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
         """Compute exact O(3)-equivariant (D^{1/2}, D^{-1/2}) for all stalks and 6-DOF rigids."""
         D_sqrt, D_inv_sqrt = sym_sqrt_and_inv_sqrt(self.D_phys, eps=eps)
-        is_scalar = self.fiber_kind == FIBER_SCALAR_FIELD
-        if is_scalar.any():
-            P0 = stalk_active_proj(self.fiber_kind, self.free_mask, self.D_phys.dtype)
-            D_sqrt = torch.bmm(P0, torch.bmm(D_sqrt, P0))
-            D_inv_sqrt = torch.bmm(P0, torch.bmm(D_inv_sqrt, P0))
+        P0 = stalk_active_proj(self.fiber_kind, self.free_mask, self.D_phys.dtype)
+        D_sqrt = torch.bmm(P0, torch.bmm(D_sqrt, P0))
+        D_inv_sqrt = torch.bmm(P0, torch.bmm(D_inv_sqrt, P0))
         R6_sqrt = None
         R6_inv_sqrt = None
         if self.rigid_pairs is not None and self.D_rigid6 is not None and self.rigid_pairs.numel() > 0:
@@ -670,6 +668,11 @@ def build_amg_hierarchy(
             D_coarse = torch.zeros((n_coarse, 6, 6), dtype=dtype, device=device)
             D_coarse.index_add_(0, f2c, D_contrib)
             Dc_sqrt, Dc_inv_sqrt, Pc_act = sym_pinv_sqrt(D_coarse, rel_tol=1e-4, abs_eps=eps)
+            if not free_mask_c.all():
+                fm = free_mask_c.to(dtype).view(-1, 1, 1)
+                Dc_sqrt = Dc_sqrt * fm
+                Dc_inv_sqrt = Dc_inv_sqrt * fm
+                Pc_act = Pc_act * fm
 
             D_mass_c: Optional[Tensor] = None
             if prev.D_mass is not None:
@@ -696,9 +699,8 @@ def build_amg_hierarchy(
             D_coarse.index_add_(0, f2c, prev.D_phys)
             Dc_sqrt, Dc_inv_sqrt = sym_sqrt_and_inv_sqrt(D_coarse, eps=eps)
             Pc_act = stalk_active_proj(kind_c, free_mask_c, dtype)
-            if (kind_c == FIBER_SCALAR_FIELD).any():
-                Dc_sqrt = torch.bmm(Pc_act, torch.bmm(Dc_sqrt, Pc_act))
-                Dc_inv_sqrt = torch.bmm(Pc_act, torch.bmm(Dc_inv_sqrt, Pc_act))
+            Dc_sqrt = torch.bmm(Pc_act, torch.bmm(Dc_sqrt, Pc_act))
+            Dc_inv_sqrt = torch.bmm(Pc_act, torch.bmm(Dc_inv_sqrt, Pc_act))
 
             D_mass_c = None
             if prev.D_mass is not None:
@@ -765,7 +767,7 @@ def build_amg_hierarchy(
             ce_iso = ce_iso / w_norm
 
             ce_kind = torch.zeros(n_ce, dtype=torch.long, device=device)
-            ce_kind[inv] = ek_e
+            ce_kind.scatter_reduce_(0, inv, ek_e, reduce="amax", include_self=True)
 
             J_src_c: Optional[Tensor] = None
             J_dst_c: Optional[Tensor] = None
@@ -929,6 +931,11 @@ def refresh_amg_metrics(
             D_coarse = torch.zeros((n_c, 6, 6), dtype=dtype, device=device)
             D_coarse.index_add_(0, f2c, D_contrib)
             Dc_sqrt, Dc_inv_sqrt, Pc_act = sym_pinv_sqrt(D_coarse, rel_tol=1e-4, abs_eps=eps)
+            if old_lvl.free_mask is not None and not old_lvl.free_mask.all():
+                fm = old_lvl.free_mask.to(dtype).view(-1, 1, 1)
+                Dc_sqrt = Dc_sqrt * fm
+                Dc_inv_sqrt = Dc_inv_sqrt * fm
+                Pc_act = Pc_act * fm
 
             D_mass_c: Optional[Tensor] = None
             if prev.D_mass is not None:
@@ -949,7 +956,7 @@ def refresh_amg_metrics(
                 if old_lvl.fiber_kind is not None and old_lvl.free_mask is not None
                 else old_lvl.P_active
             )
-            if old_lvl.fiber_kind is not None and (old_lvl.fiber_kind == FIBER_SCALAR_FIELD).any() and Pc_act is not None:
+            if Pc_act is not None:
                 Dc_sqrt = torch.bmm(Pc_act, torch.bmm(Dc_sqrt, Pc_act))
                 Dc_inv_sqrt = torch.bmm(Pc_act, torch.bmm(Dc_inv_sqrt, Pc_act))
             D_mass_c = None

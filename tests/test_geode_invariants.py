@@ -593,3 +593,88 @@ def test_end_to_end_mini_training_and_4d_benchmark_smoke():
     assert "PCG_CoarseBrick_Fluid_1000x_FSI" in payload["Linear_PCG_Table"]
     assert payload["B7_IFT_Adjoint"]["adjoint_cosine_similarity"] > 0.99
     assert payload["Track6_CoarseFluid_SGS"]["ke_passive"] is True
+
+
+def test_pinned_stalk_masking_and_deterministic_coarse_edge_kind():
+    """Verify pinned stalks are always zeroed in D_sqrt/D_inv_sqrt even without scalar nodes,
+    6-DOF coarse R R^T == P_active holds with pinned clusters, and coarse edge_kind uses amax."""
+    scene, state = make_3d_bending_bar_scene(nx=6, ny=2, nz=2, dtype=torch.float64)
+    # Default bending bar has pinned nodes (free_mask == False) and NO scalar nodes.
+    assert not (scene.fiber_kind == FIBER_SCALAR_FIELD).any()
+    assert not scene.free_mask.all()
+
+    graph = scene.build_sheaf_graph(state)
+    D_sqrt0, D_inv_sqrt0, _, _ = graph.whiten_blocks()
+    pinned = ~graph.free_mask
+    assert torch.allclose(D_sqrt0[pinned], torch.zeros_like(D_sqrt0[pinned]), atol=1e-12)
+    assert torch.allclose(D_inv_sqrt0[pinned], torch.zeros_like(D_inv_sqrt0[pinned]), atol=1e-12)
+
+    hier6 = build_amg_hierarchy(graph, num_levels=3, use_6dof_coarse=True, use_true_sheaf=True)
+    hier3 = build_amg_hierarchy(graph, num_levels=3, use_6dof_coarse=False, use_true_sheaf=True)
+    for hier in (hier6, hier3):
+        for l_idx in range(1, hier.num_levels):
+            lvl = hier.levels[l_idx]
+            assert lvl.free_mask is not None and lvl.D_sqrt is not None and lvl.D_inv_sqrt is not None
+            assert lvl.R_blocks is not None and lvl.fine_to_coarse is not None and lvl.P_active is not None
+            cpin = ~lvl.free_mask
+            if cpin.any():
+                assert torch.allclose(lvl.D_sqrt[cpin], torch.zeros_like(lvl.D_sqrt[cpin]), atol=1e-12)
+                assert torch.allclose(lvl.D_inv_sqrt[cpin], torch.zeros_like(lvl.D_inv_sqrt[cpin]), atol=1e-12)
+                assert torch.allclose(lvl.P_active[cpin], torch.zeros_like(lvl.P_active[cpin]), atol=1e-12)
+            rrt = torch.zeros((lvl.num_nodes, lvl.dof_dim, lvl.dof_dim), dtype=torch.float64)
+            rrt.index_add_(0, lvl.fine_to_coarse, torch.bmm(lvl.R_blocks, lvl.R_blocks.transpose(-1, -2)))
+            assert torch.allclose(rrt, lvl.P_active, atol=1e-9)
+
+    # Verify deterministic edge_kind coalescing (amax independent of edge order).
+    edges = graph.edges
+    rev_perm = torch.arange(edges.num_edges - 1, -1, -1, dtype=torch.long)
+    kind_alt = edges.edge_kind.clone()
+    kind_alt[::2] = 2  # EDGE_CONTACT
+    edges_fwd = SheafEdgeBatch(
+        src=edges.src,
+        dst=edges.dst,
+        stiffness=edges.stiffness,
+        rest_len=edges.rest_len,
+        edge_dir=edges.edge_dir,
+        strain=edges.strain,
+        edge_kind=kind_alt,
+        J_src=edges.J_src,
+        J_dst=edges.J_dst,
+        iso_ratio=edges.iso_ratio,
+    )
+    edges_rev = SheafEdgeBatch(
+        src=edges.src[rev_perm],
+        dst=edges.dst[rev_perm],
+        stiffness=edges.stiffness[rev_perm],
+        rest_len=edges.rest_len[rev_perm],
+        edge_dir=edges.edge_dir[rev_perm],
+        strain=edges.strain[rev_perm],
+        edge_kind=kind_alt[rev_perm],
+        J_src=edges.J_src[rev_perm] if edges.J_src is not None else None,
+        J_dst=edges.J_dst[rev_perm] if edges.J_dst is not None else None,
+        iso_ratio=edges.iso_ratio[rev_perm] if edges.iso_ratio is not None else None,
+    )
+    g_fwd = SheafGraph(
+        num_nodes=graph.num_nodes,
+        fiber_kind=graph.fiber_kind,
+        free_mask=graph.free_mask,
+        D_phys=graph.D_phys,
+        stiff_ratio=graph.stiff_ratio,
+        edges=edges_fwd,
+        D_mass=graph.D_mass,
+        node_pos=graph.node_pos,
+    )
+    g_rev = SheafGraph(
+        num_nodes=graph.num_nodes,
+        fiber_kind=graph.fiber_kind,
+        free_mask=graph.free_mask,
+        D_phys=graph.D_phys,
+        stiff_ratio=graph.stiff_ratio,
+        edges=edges_rev,
+        D_mass=graph.D_mass,
+        node_pos=graph.node_pos,
+    )
+    h_fwd = build_amg_hierarchy(g_fwd, num_levels=2, use_6dof_coarse=True, use_true_sheaf=True)
+    h_rev = build_amg_hierarchy(g_rev, num_levels=2, use_6dof_coarse=True, use_true_sheaf=True)
+    assert torch.equal(h_fwd.levels[1].edges.edge_kind, h_rev.levels[1].edges.edge_kind)
+
