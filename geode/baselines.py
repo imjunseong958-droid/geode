@@ -330,9 +330,19 @@ def solve_geode_plbfgs(
             with torch.no_grad():
                 direction = -op.apply_physical(cur_g) * lane
 
+        trunc_frac = 0.0
         if use_dat:
             with torch.no_grad():
-                direction, _ = scene.planar_dat_filter(st, direction)
+                raw_dir = direction
+                direction, n_proj = scene.planar_dat_filter(st, direction)
+                if n_proj > 0:
+                    raw_n = float(torch.linalg.norm(raw_dir).item())
+                    diff_n = float(torch.linalg.norm(direction - raw_dir).item())
+                    trunc_frac = diff_n / max(raw_n, 1e-12)
+                    if trunc_frac > 0.5:
+                        s_hist.clear()
+                        y_hist.clear()
+                        rho_hist.clear()
 
         alpha = 1.0
         accepted = False
@@ -341,17 +351,18 @@ def solve_geode_plbfgs(
             st_trial = scene.retract(st, alpha * direction)
             E_trial, g_trial = scene.energy_and_grad(st_trial)
             if torch.isfinite(E_trial) and E_trial <= cur_E + 1e-9:
-                s_k = alpha * direction
-                y_k = g_trial - prev_g
-                sy = float((s_k * y_k).sum().item())
-                if sy > 1e-12:
-                    if len(s_hist) == history:
-                        s_hist.pop(0)
-                        y_hist.pop(0)
-                        rho_hist.pop(0)
-                    s_hist.append(s_k.detach())
-                    y_hist.append(y_k.detach())
-                    rho_hist.append(1.0 / sy)
+                if trunc_frac <= 0.15:
+                    s_k = alpha * direction
+                    y_k = g_trial - prev_g
+                    sy = float((s_k * y_k).sum().item())
+                    if sy > 1e-12:
+                        if len(s_hist) == history:
+                            s_hist.pop(0)
+                            y_hist.pop(0)
+                            rho_hist.pop(0)
+                        s_hist.append(s_k.detach())
+                        y_hist.append(y_k.detach())
+                        rho_hist.append(1.0 / sy)
                 st, cur_E, cur_g = st_trial, E_trial, g_trial
                 accepted = True
                 break
@@ -612,9 +623,19 @@ def solve_lbfgs(
             gt = graph.whiten_grad(cur_g, D_inv_sqrt, R6_inv_sqrt)
             direction = -graph.unwhiten_disp(gt, D_inv_sqrt, R6_inv_sqrt)
 
+        trunc_frac = 0.0
         if use_dat:
             with torch.no_grad():
-                direction, _ = scene.planar_dat_filter(st, direction)
+                raw_dir = direction
+                direction, n_proj = scene.planar_dat_filter(st, direction)
+                if n_proj > 0:
+                    raw_n = float(torch.linalg.norm(raw_dir).item())
+                    diff_n = float(torch.linalg.norm(direction - raw_dir).item())
+                    trunc_frac = diff_n / max(raw_n, 1e-12)
+                    if trunc_frac > 0.5:
+                        s_hist.clear()
+                        y_hist.clear()
+                        rho_hist.clear()
 
         alpha = 1.0
         accepted = False
@@ -623,17 +644,18 @@ def solve_lbfgs(
             st_trial = scene.retract(st, alpha * direction)
             E_trial, g_trial = scene.energy_and_grad(st_trial)
             if torch.isfinite(E_trial) and E_trial <= cur_E + 1e-9:
-                s_k = alpha * direction
-                y_k = g_trial - prev_g
-                sy = float((s_k * y_k).sum().item())
-                if sy > 1e-12:
-                    if len(s_hist) == history:
-                        s_hist.pop(0)
-                        y_hist.pop(0)
-                        rho_hist.pop(0)
-                    s_hist.append(s_k.detach())
-                    y_hist.append(y_k.detach())
-                    rho_hist.append(1.0 / sy)
+                if trunc_frac <= 0.15:
+                    s_k = alpha * direction
+                    y_k = g_trial - prev_g
+                    sy = float((s_k * y_k).sum().item())
+                    if sy > 1e-12:
+                        if len(s_hist) == history:
+                            s_hist.pop(0)
+                            y_hist.pop(0)
+                            rho_hist.pop(0)
+                        s_hist.append(s_k.detach())
+                        y_hist.append(y_k.detach())
+                        rho_hist.append(1.0 / sy)
                 st, cur_E, cur_g = st_trial, E_trial, g_trial
                 accepted = True
                 break

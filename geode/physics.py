@@ -2313,12 +2313,18 @@ def make_coarse_brick_fluid_fsi_scene(
             device=device,
             dtype=dtype,
         )
-        # Shift plate to sit at y = (ny // 2) * dx inside the fluid tank
+        # Shift plate to sit at y = (ny // 2) * dx inside the fluid tank and recompute exact rest frames!
         y_mid = (ny // 2) * dx
         plate_x = plate_state.x.clone()
         plate_x[:, 0] *= 0.6 * (nx * dx)
         plate_x[:, 2] *= 0.6 * (nz * dx)
         plate_x[:, 1] = y_mid
+        assert plate_scene.triangles is not None
+        assert plate_scene.base_edges_src is not None and plate_scene.base_edges_dst is not None
+        plate_Dm_inv, plate_area = _compute_tri_rest_frames(plate_x, plate_scene.triangles)
+        plate_rest_len = torch.linalg.norm(
+            plate_x[plate_scene.base_edges_dst] - plate_x[plate_scene.base_edges_src], dim=-1
+        ).clamp_min(1e-6)
         Np = plate_scene.num_nodes
         N = Ns + Np
 
@@ -2380,8 +2386,8 @@ def make_coarse_brick_fluid_fsi_scene(
             dt=dt,
             gravity=gravity,
             triangles=tris,
-            tri_Dm_inv=plate_scene.tri_Dm_inv,
-            tri_area=plate_scene.tri_area,
+            tri_Dm_inv=plate_Dm_inv,
+            tri_area=plate_area,
             tri_mu=plate_scene.tri_mu,
             tri_lam=plate_scene.tri_lam,
             bend_quads=bend_quads,
@@ -2401,7 +2407,7 @@ def make_coarse_brick_fluid_fsi_scene(
             fsi_solid_ref=fsi_ref,
             base_edges_src=b_src,
             base_edges_dst=b_dst,
-            base_edges_rest_len=plate_scene.base_edges_rest_len,
+            base_edges_rest_len=plate_rest_len,
             base_edges_k=plate_scene.base_edges_k,
             base_edges_kind=plate_scene.base_edges_kind,
         )
