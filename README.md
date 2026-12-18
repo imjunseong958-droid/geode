@@ -1,7 +1,5 @@
 # GEODE — Gauge-Equivariant Operator for Deformable & Rigid Equilibrium
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/imjunseong958-droid/geode/blob/main/notebooks/geode_colab_lab.ipynb)
-
 GEODE is an ultra-lightweight, differentiable, unified multiphysics neural iterative solver and SPD preconditioner designed as a research testbed before integrating into [Industrial Kerf](https://github.com/imjunseong958-droid/industrial-kerf).
 
 ## Core Mathematical Design
@@ -24,14 +22,12 @@ GEODE is an ultra-lightweight, differentiable, unified multiphysics neural itera
 
 ## Quick Start
 
-### 1. Google Colab (Recommended — 1-Click GPU Training & Benchmarks)
+### 1. Kaggle Notebooks (Recommended — Free GPU `T4 x2` Training & Benchmarks)
 
-- **GEODE-Core Research Lab** (full benchmark + VanillaNeDO + ablation):
-  `https://colab.research.google.com/github/imjunseong958-droid/geode/blob/main/notebooks/geode_colab_lab.ipynb`
-- **GEODE-Nano Training Lab** (fast Industrial Kerf public baseline `.kmdl` export):
-  `https://colab.research.google.com/github/imjunseong958-droid/geode/blob/main/notebooks/geode_nano_colab.ipynb`
+- **GEODE-Nano Training Lab** (`notebooks/geode_nano_kaggle.ipynb`) — fast Industrial Kerf baseline `.kmdl` export (`geode_nano.kmdl`, `5.89 KB` FP16) + 8-scene torture benchmark.
+- **GEODE-Core Research Lab** (`notebooks/geode_core_kaggle.ipynb`) — full benchmark + `VanillaNeDO` baseline (auto-parallelized across `GPU T4 x2`) + 8-variant ablation + `geode_core.kmdl` export (`17.27 KB` FP16).
 
-Select a GPU runtime (`T4` / `L4` / `A100`), add `GITHUB_TOKEN` to Colab Secrets (or enter a read-only PAT when prompted for private repo cloning), and click **Run all**.
+Import either `.ipynb` into Kaggle, enable **Session options → Accelerator: `GPU T4 x2`** and **Internet: `ON`**, and add a read-only GitHub PAT as **`GITHUB_TOKEN`** in **Add-ons → Secrets** (required for private repo cloning and headless **Save & Run All** background runs). Artifacts (`.kmdl`, `.pt`, `.json`, `.png`) are saved directly to `/kaggle/working` for download from the **Output** pane.
 
 ### 2. Local Verification & CPU Smoke Test
 
