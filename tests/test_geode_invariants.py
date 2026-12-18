@@ -298,7 +298,7 @@ def test_kmdl_v2_export_and_sha256_roundtrip(tmp_path: Path):
     assert info["total_bytes"] < 40_000  # Commercial Core tier comfortably under 40 KB!
     manifest, tensors, sha = verify_and_read_kmdl(out_file)
     assert sha == info["sha256"]
-    assert manifest["architecture"] == "geode_v3"
+    assert manifest["architecture"] == "geode"
     assert "geode_hyper" in tensors
     for name, param in solver.named_parameters():
         assert name in tensors

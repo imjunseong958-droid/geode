@@ -47,8 +47,8 @@ def _compute_kmdl_sha256(manifest_json: bytes, tensor_slab: bytes) -> bytes:
 def export_geode_to_kmdl(
     solver: GeodeSolver,
     out_path: str | Path,
-    model_id: str = "kerf.geode.core.v3",
-    version: str = "0.3.0",
+    model_id: str = "kerf.geode",
+    version: str = "1.0.0",
     dtype: str = "f16",
 ) -> dict[str, Any]:
     """Export trained GEODE weights to a verified, 64-byte-aligned .kmdl v2 binary capsule."""
@@ -113,7 +113,7 @@ def export_geode_to_kmdl(
         "model_id": model_id,
         "version": version,
         "slot": "variational_step",
-        "architecture": "geode_v3",
+        "architecture": "geode",
         "schema": {
             "inputs": [
                 {"name": "g_phys", "dtype": "f32", "dims": [-1, 3]},
