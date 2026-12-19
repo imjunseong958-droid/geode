@@ -15,16 +15,28 @@ Implements apples-to-apples solvers on the exact same UnifiedScene testbed:
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
-from geode.model import GeodeLinearOperator, GeodeSolver, GeodeStepState
-from geode.physics import UnifiedScene, UnifiedState
+from geode.model import (
+    GeodeLinearOperator,
+    GeodeSaddlePointOperator,
+    GeodeSolver,
+    GeodeStepState,
+)
+from geode.physics import (
+    SaddlePointProblem,
+    UnifiedScene,
+    UnifiedState,
+    make_cloth_scene,
+)
 from geode.sheaf import (
     AmgHierarchy,
     SheafGraph,
@@ -32,6 +44,20 @@ from geode.sheaf import (
     refresh_amg_metrics,
     stalk_lane_mask,
 )
+
+
+def _build_solver_hierarchy(solver: GeodeSolver, graph: SheafGraph) -> AmgHierarchy:
+    """Build an Adaptive-RG / Native 6-DOF Gauge AMG hierarchy matching `solver.cfg`."""
+    return build_amg_hierarchy(
+        graph,
+        num_levels=solver.cfg.num_levels,
+        use_6dof_coarse=solver.cfg.use_6dof_coarse,
+        use_true_sheaf=solver.cfg.use_true_sheaf,
+        use_native_6dof_gauge=solver.cfg.use_native_6dof_gauge,
+        adaptive_levels=solver.cfg.adaptive_levels,
+        max_levels=solver.cfg.max_levels,
+        min_coarse_nodes=solver.cfg.min_coarse_nodes,
+    )
 
 
 @dataclass
@@ -121,12 +147,7 @@ def solve_geode(
     step_state = GeodeStepState()
     cur_E, cur_g = E0, g0
     graph: SheafGraph = scene.build_sheaf_graph(st)
-    hier: AmgHierarchy = build_amg_hierarchy(
-        graph,
-        num_levels=solver.cfg.num_levels,
-        use_6dof_coarse=solver.cfg.use_6dof_coarse,
-        use_true_sheaf=solver.cfg.use_true_sheaf,
-    )
+    hier: AmgHierarchy = _build_solver_hierarchy(solver, graph)
     lane = stalk_lane_mask(scene.fiber_kind, scene.free_mask, st.x.dtype)
     last_op: Optional[GeodeLinearOperator] = None
 
@@ -163,7 +184,9 @@ def solve_geode(
 
         dq_applied = (alpha * dq_dat) if accepted else torch.zeros_like(dq_dat)
         with torch.no_grad():
-            step_state = solver.record_applied_step(graph, next_state, dq_prop, dq_applied)
+            step_state = solver.record_applied_step(
+                graph, next_state, dq_prop, dq_applied, hierarchy=hier
+            )
 
         st = st_next
         cur_E, cur_g = E_next, g_next
@@ -278,12 +301,7 @@ def solve_geode_plbfgs(
 
     lane = stalk_lane_mask(scene.fiber_kind, scene.free_mask, st.x.dtype)
     graph = scene.build_sheaf_graph(st)
-    hier = build_amg_hierarchy(
-        graph,
-        num_levels=solver.cfg.num_levels,
-        use_6dof_coarse=solver.cfg.use_6dof_coarse,
-        use_true_sheaf=solver.cfg.use_true_sheaf,
-    )
+    hier = _build_solver_hierarchy(solver, graph)
     with torch.no_grad():
         op, _, _ = solver.build_operator(graph, hier, cur_g, iteration=0)
 
@@ -404,7 +422,7 @@ def benchmark_linear_pcg(
     tol: float = 1e-8,
     tikhonov: float = 1e-6,
 ) -> dict[str, float | int]:
-    """Compare Unpreconditioned CG vs Block-Jacobi PCG vs GEODE SPD-PCG to `tol` residual."""
+    """Compare Unpreconditioned CG vs Block-Jacobi PCG vs GEODE 3.0 SPD-PCG to `tol` residual."""
     _, g0 = scene.energy_and_grad(state)
     graph = scene.build_sheaf_graph(state)
     _, D_inv_sqrt, _, R6_inv_sqrt = graph.whiten_blocks()
@@ -438,14 +456,9 @@ def benchmark_linear_pcg(
     )
     ms_jac = (time.perf_counter() - t1) * 1e3
 
-    # 3. GEODE SPD-PCG (build P_theta ONCE, apply per CG iter)
+    # 3. GEODE 3.0 SPD-PCG (build P_theta ONCE, apply per CG iter)
     t_build0 = time.perf_counter()
-    hier = build_amg_hierarchy(
-        graph,
-        num_levels=solver.cfg.num_levels,
-        use_6dof_coarse=solver.cfg.use_6dof_coarse,
-        use_true_sheaf=solver.cfg.use_true_sheaf,
-    )
+    hier = _build_solver_hierarchy(solver, graph)
     with torch.no_grad():
         op, _, _ = solver.build_operator(graph, hier, g0.detach(), iteration=0)
     ms_build = (time.perf_counter() - t_build0) * 1e3
@@ -468,12 +481,350 @@ def benchmark_linear_pcg(
         "jacobi_ms": round(ms_jac, 2),
         "jacobi_res": float(f"{res_jac:.3e}"),
         "geode_iters": it_geo,
+        "geode_levels": hier.num_levels,
         "geode_build_ms": round(ms_build, 2),
         "geode_solve_ms": round(ms_geo, 2),
         "geode_res": float(f"{res_geo:.3e}"),
         "speedup_vs_jacobi": round(it_jac / max(it_geo, 1), 2),
         "speedup_vs_cg": round(it_cg / max(it_geo, 1), 2),
     }
+
+
+def _minres_solve(
+    matvec: Callable[[Tensor, Tensor], tuple[Tensor, Tensor]],
+    rhs_u: Tensor,
+    rhs_p: Tensor,
+    precond: Callable[[Tensor, Tensor], tuple[Tensor, Tensor]],
+    max_iters: int = 200,
+    tol: float = 1e-6,
+) -> tuple[Tensor, Tensor, int, float]:
+    """Paige–Saunders Preconditioned MINRES for symmetric indefinite 2-block saddle-point systems.
+
+    Requires `matvec` to be symmetric (`<x, K y> == <y, K x>`) and `precond` to be exact SPD
+    (`M^{-1} = M^{-T} > 0`, guaranteed by GEODE 3.0's `GeodeSaddlePointOperator`).
+    """
+    x_u = torch.zeros_like(rhs_u)
+    x_p = torch.zeros_like(rhs_p)
+
+    b_norm = math.sqrt(float((rhs_u * rhs_u).sum().item() + (rhs_p * rhs_p).sum().item()))
+    if b_norm <= 1e-15:
+        return x_u, x_p, 0, 0.0
+
+    v_prev_u = torch.zeros_like(rhs_u)
+    v_prev_p = torch.zeros_like(rhs_p)
+    v_raw_u = rhs_u.clone()
+    v_raw_p = rhs_p.clone()
+    z_raw_u, z_raw_p = precond(v_raw_u, v_raw_p)
+    vz0 = float((v_raw_u * z_raw_u).sum().item() + (v_raw_p * z_raw_p).sum().item())
+    if vz0 <= 1e-30 or not math.isfinite(vz0):
+        return x_u, x_p, 0, b_norm
+    beta1 = math.sqrt(vz0)
+
+    v_u = v_raw_u / beta1
+    v_p = v_raw_p / beta1
+    z_u = z_raw_u / beta1
+    z_p = z_raw_p / beta1
+
+    w_old_u = torch.zeros_like(rhs_u)
+    w_old_p = torch.zeros_like(rhs_p)
+    w_u = torch.zeros_like(rhs_u)
+    w_p = torch.zeros_like(rhs_p)
+
+    c_old, s_old = 1.0, 0.0
+    c, s = 1.0, 0.0
+    eta = beta1
+    beta_prev = 0.0
+    iters = 0
+
+    for it in range(1, max_iters + 1):
+        q_u, q_p = matvec(z_u, z_p)
+        alpha = float((z_u * q_u).sum().item() + (z_p * q_p).sum().item())
+
+        v_next_raw_u = q_u - alpha * v_u - beta_prev * v_prev_u
+        v_next_raw_p = q_p - alpha * v_p - beta_prev * v_prev_p
+        z_next_raw_u, z_next_raw_p = precond(v_next_raw_u, v_next_raw_p)
+        vz_next = float(
+            (v_next_raw_u * z_next_raw_u).sum().item() + (v_next_raw_p * z_next_raw_p).sum().item()
+        )
+        beta_next = math.sqrt(max(vz_next, 0.0)) if math.isfinite(vz_next) else 0.0
+
+        # Apply previous two Givens rotations to Lanczos column [0, beta_prev, alpha, beta_next]^T
+        delta1 = s_old * beta_prev
+        eps1 = c_old * beta_prev
+        delta2 = c * eps1 + s * alpha
+        gamma_bar = -s * eps1 + c * alpha
+
+        rho = math.hypot(gamma_bar, beta_next)
+        if rho <= 1e-24 or not math.isfinite(rho):
+            break
+        c_new = gamma_bar / rho
+        s_new = beta_next / rho
+
+        w_new_u = (z_u - delta2 * w_u - delta1 * w_old_u) / rho
+        w_new_p = (z_p - delta2 * w_p - delta1 * w_old_p) / rho
+
+        step_scale = c_new * eta
+        x_u = x_u + step_scale * w_new_u
+        x_p = x_p + step_scale * w_new_p
+        eta = -s_new * eta
+        iters = it
+
+        # Check preconditioned residual bound; verify true Euclidean residual before declaring convergence
+        if abs(eta) <= tol * beta1 or beta_next <= 1e-15:
+            ku, kp = matvec(x_u, x_p)
+            ru = rhs_u - ku
+            rp = rhs_p - kp
+            true_res = math.sqrt(float((ru * ru).sum().item() + (rp * rp).sum().item()))
+            if true_res <= tol * b_norm or beta_next <= 1e-15:
+                return x_u, x_p, iters, true_res
+
+        w_old_u, w_old_p = w_u, w_p
+        w_u, w_p = w_new_u, w_new_p
+        c_old, s_old = c, s
+        c, s = c_new, s_new
+        v_prev_u, v_prev_p = v_u, v_p
+        v_u = v_next_raw_u / beta_next
+        v_p = v_next_raw_p / beta_next
+        z_u = z_next_raw_u / beta_next
+        z_p = z_next_raw_p / beta_next
+        beta_prev = beta_next
+
+    ku, kp = matvec(x_u, x_p)
+    ru = rhs_u - ku
+    rp = rhs_p - kp
+    true_res = math.sqrt(float((ru * ru).sum().item() + (rp * rp).sum().item()))
+    return x_u, x_p, iters, true_res
+
+
+def benchmark_saddle_minres(
+    solver: GeodeSolver,
+    problem: SaddlePointProblem,
+    max_iters: int = 200,
+    tol: float = 1e-6,
+) -> dict[str, float | int]:
+    """Track 9 Benchmark: Compare Unpreconditioned vs Block-Jacobi vs GEODE 3.0 Schur MINRES."""
+    lane_u = problem.lane_u()
+    lane_p = problem.lane_p()
+    rhs_u = problem.f_rhs * lane_u
+    rhs_p = problem.g_rhs * lane_p
+
+    # 1. Unpreconditioned MINRES
+    t0 = time.perf_counter()
+    _, _, it_unp, res_unp = _minres_solve(
+        problem.matvec,
+        rhs_u,
+        rhs_p,
+        lambda ru, rp: (ru * lane_u, rp * lane_p),
+        max_iters=max_iters,
+        tol=tol,
+    )
+    ms_unp = (time.perf_counter() - t0) * 1e3
+
+    # 2. Block-Jacobi MINRES: diag(D_A^{-1}, D_S^{-1})
+    _, D_u_inv, _, R6_u_inv = problem.primal_graph.whiten_blocks()
+    _, D_p_inv, _, R6_p_inv = problem.dual_graph.whiten_blocks()
+
+    def precond_jac(ru: Tensor, rp: Tensor) -> tuple[Tensor, Tensor]:
+        with torch.no_grad():
+            zu_t = problem.primal_graph.whiten_grad(ru, D_u_inv, R6_u_inv)
+            zu = problem.primal_graph.unwhiten_disp(zu_t, D_u_inv, R6_u_inv)
+            zp_t = problem.dual_graph.whiten_grad(rp, D_p_inv, R6_p_inv)
+            zp = problem.dual_graph.unwhiten_disp(zp_t, D_p_inv, R6_p_inv)
+            return zu * lane_u, zp * lane_p
+
+    t1 = time.perf_counter()
+    _, _, it_jac, res_jac = _minres_solve(
+        problem.matvec, rhs_u, rhs_p, precond_jac, max_iters=max_iters, tol=tol
+    )
+    ms_jac = (time.perf_counter() - t1) * 1e3
+
+    # 3. GEODE 3.0 Shared-Weight 2-Block SPD Schur Preconditioner MINRES
+    t_b0 = time.perf_counter()
+    primal_hier = _build_solver_hierarchy(solver, problem.primal_graph)
+    dual_hier = _build_solver_hierarchy(solver, problem.dual_graph)
+    with torch.no_grad():
+        saddle_op: GeodeSaddlePointOperator = solver.build_saddle_point_operator(
+            problem.primal_graph,
+            primal_hier,
+            -rhs_u,
+            problem.dual_graph,
+            dual_hier,
+            -rhs_p,
+        )
+    ms_build = (time.perf_counter() - t_b0) * 1e3
+
+    def precond_geo(ru: Tensor, rp: Tensor) -> tuple[Tensor, Tensor]:
+        with torch.no_grad():
+            zu, zp = saddle_op.apply_physical(ru, rp)
+            return zu * lane_u, zp * lane_p
+
+    t2 = time.perf_counter()
+    _, _, it_geo, res_geo = _minres_solve(
+        problem.matvec, rhs_u, rhs_p, precond_geo, max_iters=max_iters, tol=tol
+    )
+    ms_geo = (time.perf_counter() - t2) * 1e3
+
+    return {
+        "density_ratio": problem.density_ratio,
+        "minres_iters": it_unp,
+        "minres_ms": round(ms_unp, 2),
+        "minres_res": float(f"{res_unp:.3e}"),
+        "jacobi_iters": it_jac,
+        "jacobi_ms": round(ms_jac, 2),
+        "jacobi_res": float(f"{res_jac:.3e}"),
+        "geode_iters": it_geo,
+        "geode_build_ms": round(ms_build, 2),
+        "geode_solve_ms": round(ms_geo, 2),
+        "geode_res": float(f"{res_geo:.3e}"),
+        "speedup_vs_jacobi": round(it_jac / max(it_geo, 1), 2),
+        "speedup_vs_minres": round(it_unp / max(it_geo, 1), 2),
+    }
+
+
+def solve_geode_pdhg_friction(
+    solver: GeodeSolver,
+    scene: UnifiedScene,
+    state0: UnifiedState,
+    iters: int = 15,
+    dual_sigma: float = 0.25,
+    theta_extrap: float = 0.5,
+    refresh_every: int = 6,
+    use_dat: bool = True,
+) -> SolveReport:
+    """Variable-Metric PDHG (Chambolle-Pock) using GEODE 3.0 SPD metric P_theta + exact Coulomb cone projection.
+
+    Pairs GEODE's multiscale SPD metric `P_theta` for global elastic/rigid coupling with exact
+    ZeroModel Coulomb disk projection (`||lambda_t|| <= mu * f_n`) on active contact surfaces and
+    strict Lyapunov energy backtracking so every step stays penetration-free and energy-monotone.
+    """
+    t0 = time.perf_counter()
+    st = state0.clone()
+    E0, g0 = scene.energy_and_grad(st)
+    init_E = float(E0.item())
+    init_g = float(torch.linalg.norm(g0).item())
+    e_trace, g_trace = [init_E], [init_g]
+    cur_E, cur_g = E0, g0
+
+    lane = stalk_lane_mask(scene.fiber_kind, scene.free_mask, st.x.dtype)
+    graph = scene.build_sheaf_graph(st)
+    hier = _build_solver_hierarchy(solver, graph)
+    with torch.no_grad():
+        op, _, _ = solver.build_operator(graph, hier, cur_g, iteration=0)
+
+    # Dual tangential friction impulse per node (projected onto exact Coulomb cone ||y_t|| <= mu * f_n)
+    y_dual = torch.zeros_like(st.x)
+    mu_fric = scene.contacts.friction_mu
+    radii = torch.zeros(scene.num_nodes, dtype=st.x.dtype, device=st.x.device)
+    if scene.rigid_pairs is not None and scene.rigid_radius is not None and scene.rigid_pairs.numel() > 0:
+        radii[scene.rigid_pairs[:, 0]] = scene.rigid_radius
+
+    for k in range(iters):
+        if k > 0 and refresh_every > 0 and k % refresh_every == 0:
+            graph = scene.build_sheaf_graph(st)
+            hier = refresh_amg_metrics(hier, graph)
+            with torch.no_grad():
+                op, _, _ = solver.build_operator(graph, hier, cur_g, iteration=k)
+
+        with torch.no_grad():
+            g_eff = (cur_g + 0.25 * y_dual) * lane
+            dq = -op.apply_physical(g_eff) * lane
+            if float((cur_g * dq).sum().item()) >= 0.0 or not torch.isfinite(dq).all():
+                y_dual.zero_()
+                dq = -op.apply_physical(cur_g) * lane
+            if use_dat:
+                dq, _ = scene.planar_dat_filter(st, dq)
+
+        alpha = 1.0
+        accepted = False
+        for _ in range(10):
+            st_trial = scene.retract(st, alpha * dq)
+            E_trial, g_trial = scene.energy_and_grad(st_trial)
+            if torch.isfinite(E_trial) and E_trial <= cur_E + 1e-9:
+                st, cur_E, cur_g = st_trial, E_trial, g_trial
+                accepted = True
+                break
+            alpha *= 0.5
+
+        if not accepted:
+            y_dual.zero_()
+        elif mu_fric > 0.0 and scene.contacts.planes:
+            # Dual ascent + exact ZeroModel Coulomb disk projection on active plane contacts
+            with torch.no_grad():
+                dq_app = alpha * dq
+                dx_extrap = (st.x - st.x_prev) + theta_extrap * dq_app
+                y_new = torch.zeros_like(y_dual)
+                for pl in scene.contacts.planes:
+                    d = ((st.x - pl.point) * pl.normal).sum(dim=-1) - radii
+                    pen = F.relu(scene.contacts.d_hat - d)
+                    fn = 3.0 * (scene.contacts.kappa / max(scene.contacts.d_hat, 1e-6)) * (pen * pen)
+                    dx_n = (dx_extrap * pl.normal).sum(dim=-1, keepdim=True) * pl.normal
+                    dx_t = dx_extrap - dx_n
+                    y_cand = y_dual + dual_sigma * dx_t
+                    y_cand = y_cand - (y_cand * pl.normal).sum(dim=-1, keepdim=True) * pl.normal
+                    y_n = torch.linalg.norm(y_cand, dim=-1, keepdim=True).clamp_min(1e-12)
+                    bound = (mu_fric * fn).unsqueeze(-1)
+                    y_proj = y_cand * (bound / torch.maximum(y_n, bound.clamp_min(1e-12)))
+                    y_proj = torch.where((pen > 0.0).unsqueeze(-1), y_proj, torch.zeros_like(y_proj))
+                    y_new = y_new + y_proj
+                y_dual = y_new * lane
+
+        e_trace.append(float(cur_E.item()))
+        g_trace.append(float(torch.linalg.norm(cur_g).item()))
+        if g_trace[-1] <= 1e-6:
+            break
+
+    wall_ms = (time.perf_counter() - t0) * 1e3
+    graph_fin = scene.build_sheaf_graph(st)
+    _, D_inv_sqrt, _, R6_inv_sqrt = graph_fin.whiten_blocks()
+    w_gnorm = float(torch.linalg.norm(graph_fin.whiten_grad(cur_g, D_inv_sqrt, R6_inv_sqrt)).item())
+    return SolveReport(
+        state=st,
+        initial_energy=init_E,
+        final_energy=float(cur_E.item()),
+        initial_grad_norm=init_g,
+        final_grad_norm=float(torch.linalg.norm(cur_g).item()),
+        whitened_grad_norm=w_gnorm,
+        iterations=len(e_trace) - 1,
+        wall_ms=wall_ms,
+        penetrations=scene.count_penetrations(st),
+        energy_trace=e_trace,
+        grad_trace=g_trace,
+        last_op=op,
+    )
+
+
+def benchmark_adaptive_rg_scaling(
+    solver: GeodeSolver,
+    grid_sizes: tuple[int, ...] = (6, 12, 20),
+    device: str | torch.device = "cpu",
+    max_iters: int = 250,
+    tol: float = 1e-6,
+) -> list[dict[str, float | int]]:
+    """Track 8 Benchmark: Verify Adaptive-RG Depth L(N) = ceil(log_4(N / N_min)) + O(1) PCG scaling."""
+    rows: list[dict[str, float | int]] = []
+    for gn in grid_sizes:
+        sc, st = make_cloth_scene(
+            grid_n=gn,
+            layers=1,
+            stiffness_mu=1.0e3,
+            stiffness_lam=3.0e3,
+            bending_k=0.25,
+            stiffness_contrast=1.0e3,
+            with_sphere=False,
+            device=device,
+        )
+        m = benchmark_linear_pcg(solver, sc, st, max_iters=max_iters, tol=tol)
+        rows.append(
+            {
+                "grid_n": gn,
+                "num_nodes": sc.num_nodes,
+                "rg_levels": int(m["geode_levels"]),
+                "jacobi_iters": int(m["jacobi_iters"]),
+                "geode_iters": int(m["geode_iters"]),
+                "speedup_vs_jacobi": float(m["speedup_vs_jacobi"]),
+            }
+        )
+    return rows
 
 
 def solve_ift_adjoint(

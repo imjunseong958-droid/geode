@@ -1,4 +1,4 @@
-"""Commercial-Grade 12-Benchmark 4D Torture Suite, Linear PCG Acceptance Table, & Paper Ablation Runner."""
+"""Commercial-Grade 14-Benchmark 4D Torture Suite, Linear PCG / Saddle MINRES / RG Scaling & Ablation Runner."""
 
 from __future__ import annotations
 
@@ -13,7 +13,9 @@ import torch
 from geode.baselines import (
     SolveReport,
     VanillaNedoBaseline,
+    benchmark_adaptive_rg_scaling,
     benchmark_linear_pcg,
+    benchmark_saddle_minres,
     solve_block_jacobi_vbd,
     solve_geode,
     solve_geode_plbfgs,
@@ -27,11 +29,14 @@ from geode.physics import (
     make_3d_bending_bar_scene,
     make_cloth_scene,
     make_coarse_brick_fluid_fsi_scene,
-    make_coarse_fluid_velocity_graph,
     make_cosserat_rod_scene,
     make_coupled_multiphysics_scene,
     make_fluid_buoyancy_scene,
     make_kirchhoff_bending_shell_scene,
+    make_metriplectic_fluid_graph,
+    make_monolithic_fsi_saddle_scene,
+    make_mpm_elastoplastic_grid_scene,
+    make_multiphase_variable_density_scene,
     make_rigid_stack_and_fracture_scene,
     make_tet_softbody_scene,
     make_vibro_acoustic_scene,
@@ -74,11 +79,12 @@ def build_commercial_suite(
     device: str | torch.device = "cpu",
     scale: str = "fast",
 ) -> list[tuple[str, tuple]]:
-    """Construct the 11 forward 4D multiphysics torture benchmarks (+ B7 IFT + Linear PCG + SGS).
+    """Construct the 14 forward 4D multiphysics torture benchmarks (+ B7 IFT + PCG + MINRES + RG + SGS).
 
-    Covers Cloth, Volumetric Tet FEM, 4x4x16 3D Bending Bar, Kirchhoff-Love Shell, SE(3) Rigid+Fracture,
-    Rigid<->Cloth Dirac Ports, Cosserat Rods, Implicit SPH Fluid+Buoyancy, 8^3 Coarse-Brick Rubble+1000:1
-    Multiphase Fluid+FSI, and 4D Vibro-Acoustic Cavity!
+    Covers Cloth, Volumetric Tet FEM, 4x4x16 3D Bending Bar, Kirchhoff-Love Shell, Native 6-DOF
+    SE(3) Rigid+Fracture, Rigid<->Cloth Dirac Ports, Cosserat Rods, Implicit SPH Fluid+Buoyancy,
+    8^3 Coarse-Brick Rubble+1000:1 Fluid+FSI, 4D Vibro-Acoustic Cavity, 3D Curved 1000:1
+    Variable-Density Multiphase + CSF (Phase B), and Implicit MPM Elasto-Plastic Grid (Phase B)!
     """
     cloth_n = 8 if scale == "fast" else 24
     hi_n = 12 if scale == "fast" else 48
@@ -205,6 +211,28 @@ def build_commercial_suite(
                 device=device,
             ),
         ),
+        (
+            "B13_Multiphase_1000x_CSF",
+            make_multiphase_variable_density_scene(
+                nx=brick_n,
+                ny=brick_n,
+                nz=brick_n,
+                rho_heavy=1000.0,
+                rho_light=1.0,
+                open_top=False,
+                device=device,
+            ),
+        ),
+        (
+            "B14_iMPM_Elastoplastic_1e4",
+            make_mpm_elastoplastic_grid_scene(
+                nx=4 if scale == "fast" else 6,
+                ny=3 if scale == "fast" else 4,
+                nz=3 if scale == "fast" else 4,
+                contrast=1.0e4,
+                device=device,
+            ),
+        ),
     ]
 
 
@@ -216,8 +244,8 @@ def run_benchmark_suite(
     iters: int = 10,
     out_json: Optional[str | Path] = None,
 ) -> dict:
-    """Run all 4D benchmarks: Nonlinear (VBD, L-BFGS, Newton-PCG, GEODE Stage1, Hybrid P-LBFGS),
-    Linear PCG Acceptance Table (1e-8), B7 IFT Adjoint, and Track 6 GENERIC SGS Conservation."""
+    """Run all GEODE 3.0 benchmarks: 14 Forward Nonlinear Suites, Linear PCG, Track 9 Saddle MINRES,
+    Track 8 Adaptive RG Scaling, B7 IFT Adjoint, and Track 10 Metriplectic SGS."""
     geode_solver.to(device).eval()
     if nedo_baseline is not None:
         nedo_baseline.to(device).eval()
@@ -241,7 +269,7 @@ def run_benchmark_suite(
         rows.append(
             _row(
                 name,
-                "GEODE2(Stage1)",
+                "GEODE3(Stage1)",
                 geode_solver.num_parameters(),
                 solve_geode(geode_solver, scene, state0, iters=iters, polish_newton_pcg_steps=0),
             )
@@ -249,13 +277,13 @@ def run_benchmark_suite(
         rows.append(
             _row(
                 name,
-                "GEODE2(P-LBFGS)",
+                "GEODE3(P-LBFGS)",
                 geode_solver.num_parameters(),
                 solve_geode_plbfgs(geode_solver, scene, state0, iters=iters, refresh_every=max(iters, 12)),
             )
         )
 
-    # Linear PCG Acceptance Table (matches GEODE 4 Research Prompt Table 1 + Coarse-Brick Fluid FSI!)
+    # Linear PCG Acceptance Table (Solids + 6-DOF Rigid + Fluid + Multiphase + iMPM)
     pcg_tol = 1e-6 if scale == "fast" else 1e-8
     pcg_max = 120 if scale == "fast" else 250
     sc_het, st_het = make_cloth_scene(
@@ -267,7 +295,6 @@ def run_benchmark_suite(
         with_sphere=False,
         device=device,
     )
-    # Apply combined in-plane + out-of-plane load so 10^5x membrane contrast & bending both activate
     het_load = torch.tensor([4.0, -9.81, 3.0], dtype=st_het.x.dtype, device=device)
     sc_het.x_tilde = st_het.x + (sc_het.dt * sc_het.dt) * het_load * sc_het.free_mask.unsqueeze(-1).to(
         st_het.x.dtype
@@ -326,10 +353,48 @@ def run_benchmark_suite(
                 device=device,
             ),
         ),
+        (
+            "PCG_Multiphase_1000x_Curved",
+            make_multiphase_variable_density_scene(
+                nx=8 if scale == "paper" else 5,
+                ny=8 if scale == "paper" else 5,
+                nz=8 if scale == "paper" else 5,
+                rho_heavy=1000.0,
+                rho_light=1.0,
+                open_top=False,
+                device=device,
+            ),
+        ),
+        (
+            "PCG_iMPM_Elastoplastic_1e4",
+            make_mpm_elastoplastic_grid_scene(
+                nx=6 if scale == "paper" else 4,
+                ny=4 if scale == "paper" else 3,
+                nz=4 if scale == "paper" else 3,
+                contrast=1.0e4,
+                device=device,
+            ),
+        ),
     ]
     pcg_table: dict[str, dict] = {}
     for pname, (psc, pst) in pcg_cases:
         pcg_table[pname] = benchmark_linear_pcg(geode_solver, psc, pst, max_iters=pcg_max, tol=pcg_tol)
+
+    # Track 9: Monolithic Added-Mass FSI Saddle-Point MINRES Table
+    sad_n = 6 if scale == "paper" else 4
+    sad_max = 220 if scale == "paper" else 140
+    saddle_table: dict[str, dict] = {}
+    for label, ratio in (("Saddle_FSI_AddedMass_10x", 10.0), ("Saddle_FSI_AddedMass_100x", 100.0)):
+        prob = make_monolithic_fsi_saddle_scene(
+            nx=sad_n, ny=sad_n, nz=sad_n, plate_n=3, rho_fluid=ratio, rho_solid=1.0, device=device
+        )
+        saddle_table[label] = benchmark_saddle_minres(geode_solver, prob, max_iters=sad_max, tol=pcg_tol)
+
+    # Track 8: Adaptive-RG O(N) Multiscale Depth Scaling Table
+    rg_grids = (8, 16, 24) if scale == "paper" else (6, 10, 14)
+    rg_scaling = benchmark_adaptive_rg_scaling(
+        geode_solver, grid_sizes=rg_grids, device=device, max_iters=pcg_max, tol=pcg_tol
+    )
 
     # Bench 7: Differentiability / IFT Adjoint Backward-Pass Acceleration
     scene_ift, st0_ift = make_coupled_multiphysics_scene(
@@ -368,14 +433,16 @@ def run_benchmark_suite(
         "adjoint_cosine_similarity": round(cos_sim, 6),
     }
 
-    # Track 6 GENERIC SGS Coarse-Fluid Probe (8x coarsened 128^3 -> 16^3 = 4096 bricks)
+    # Track 10: Metriplectic (L, M, e_sgs) Coarse-Fluid SGS Probe
     sgs_n = 8 if scale == "paper" else 6
-    u0_sgs, edges_sgs, u_ref_sgs = make_coarse_fluid_velocity_graph(
-        nx=sgs_n, ny=sgs_n, nz=sgs_n, voxel_size=0.20, seed=123, device=device
+    u0_sgs, edges_sgs, e0_sgs, u_ref_sgs, _ = make_metriplectic_fluid_graph(
+        nx=sgs_n, ny=sgs_n, nz=sgs_n, voxel_size=0.20, dt=1.0 / 60.0, seed=123, device=device
     )
     t_sgs = time.perf_counter()
     with torch.no_grad():
-        u_pred_sgs, sgs_stats = geode_solver.apply_sgs_flux(u0_sgs, edges_sgs, dt=1.0 / 60.0, voxel_size=0.20)
+        u_pred_sgs, e_pred_sgs, sgs_stats = geode_solver.apply_metriplectic_sgs(
+            u0_sgs, edges_sgs, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e0_sgs
+        )
     sgs_ms = (time.perf_counter() - t_sgs) * 1e3
     sgs_rel_err = float(
         (torch.linalg.norm(u_pred_sgs - u_ref_sgs) / torch.linalg.norm(u_ref_sgs - u0_sgs).clamp_min(1e-8)).item()
@@ -385,7 +452,10 @@ def run_benchmark_suite(
         "equiv_fine_voxels": (sgs_n * 8) ** 3,
         "wall_ms": round(sgs_ms, 3),
         "momentum_drift": float(f"{sgs_stats['momentum_drift']:.3e}"),
-        "ke_passive": sgs_stats["ke_after"] <= sgs_stats["ke_before"] + 1e-9,
+        "e_tot_passive": sgs_stats["e_tot_after"] <= sgs_stats["e_tot_before"] + 1e-9,
+        "e_sgs_nonneg": bool((e_pred_sgs >= -1e-12).all().item()),
+        "rev_flux_norm": float(f"{sgs_stats['rev_flux_norm']:.3e}"),
+        "backscatter_ke": float(f"{sgs_stats['backscatter_ke']:.3e}"),
         "rel_flux_err": round(sgs_rel_err, 4),
     }
 
@@ -396,8 +466,10 @@ def run_benchmark_suite(
         "geode_fp16_kb": round(geode_solver.footprint_bytes_fp16() / 1024.0, 2),
         "rows": [asdict(r) for r in rows],
         "Linear_PCG_Table": pcg_table,
+        "Saddle_MINRES_Table": saddle_table,
+        "Adaptive_RG_Scaling": rg_scaling,
         "B7_IFT_Adjoint": ift_report,
-        "Track6_CoarseFluid_SGS": sgs_report,
+        "Track10_Metriplectic_SGS": sgs_report,
     }
     if out_json is not None:
         Path(out_json).parent.mkdir(parents=True, exist_ok=True)
@@ -410,16 +482,18 @@ def run_ablation_study(
     device: str = "cpu",
     eval_iters: int = 10,
 ) -> list[dict]:
-    """Run the controlled GEODE 2.0 ablation study isolating Tracks 1–6."""
+    """Run the controlled GEODE 3.0 ablation study isolating Tracks 1–10."""
     variants = [
-        ("GEODE 2.0 Core (Full)", GeodeConfig.core()),
-        ("GEODE 2.0 SPD-Core (Track 5)", GeodeConfig.spd_core()),
-        ("w/o 6-DOF Coarse (Track 1)", GeodeConfig(use_6dof_coarse=False)),
-        ("w/o True Sheaf (Track 2)", GeodeConfig(use_true_sheaf=False)),
-        ("w/o Gamblet Prol (Track 3)", GeodeConfig(use_smoothed_prolongation=False)),
+        ("GEODE 3.0 Core (Full)", GeodeConfig.core()),
+        ("GEODE 3.0 SPD-Core (T5)", GeodeConfig.spd_core()),
+        ("w/o Native 6-DOF Gauge (T7A)", GeodeConfig(use_native_6dof_gauge=False)),
+        ("w/o Aniso w_rot (T7B)", GeodeConfig(use_anisotropic_rot_weight=False)),
+        ("w/o Adaptive RG Depth/MLP (T8)", GeodeConfig(adaptive_levels=False, use_continuous_rg_gain=False)),
+        ("w/o Metriplectic SGS (T10)", GeodeConfig(use_metriplectic_sgs=False)),
+        ("w/o 6-DOF Coarse (T1)", GeodeConfig(use_6dof_coarse=False, use_native_6dof_gauge=False)),
+        ("w/o True Sheaf (T2)", GeodeConfig(use_true_sheaf=False)),
+        ("w/o Gamblet Prol (T3)", GeodeConfig(use_smoothed_prolongation=False)),
         ("w/o Multigrid AMG", GeodeConfig(use_multigrid=False)),
-        ("w/o Phi Stiffness Gate", GeodeConfig(use_phi_gating=False)),
-        ("w/o Anisotropic Edge", GeodeConfig(use_anisotropic_edge=False)),
     ]
     eval_scenes = build_commercial_suite(device=device, scale="fast")
     bar_sc, bar_st = make_3d_bending_bar_scene(nx=8, ny=2, nz=2, device=device)
@@ -455,10 +529,10 @@ def run_ablation_study(
 
 
 def format_markdown_table(payload: dict) -> str:
-    """Format benchmark payload (Nonlinear + Linear PCG + IFT + SGS) as valid GitHub Markdown."""
+    """Format GEODE 3.0 benchmark payload as valid GitHub Markdown."""
     lines = [
         "",
-        "### Forward 4D Multiphysics Benchmark",
+        "### Forward 4D Multiphysics Benchmark (GEODE 3.0)",
         "| Benchmark | Method | Params | FP16 KB | Iters | Time (ms) | E_final | Whitened g_norm | Pens |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
@@ -472,16 +546,46 @@ def format_markdown_table(payload: dict) -> str:
         lines.extend(
             [
                 "",
-                "### Linear SPD-PCG Acceptance Table (CG vs Block-Jacobi vs GEODE 2.0)",
-                "| Problem | CG Iters | Jacobi Iters | GEODE 2.0 Iters | vs Jacobi | vs CG | Build (ms) | Solve (ms) |",
-                "|---|---:|---:|---:|---:|---:|---:|---:|",
+                "### Linear SPD-PCG Acceptance Table (CG vs Block-Jacobi vs GEODE 3.0)",
+                "| Problem | CG Iters | Jacobi Iters | GEODE 3.0 Iters | Lvls | vs Jacobi | vs CG | Build (ms) | Solve (ms) |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for pname, m in payload["Linear_PCG_Table"].items():
             lines.append(
                 f"| {pname} | {m['cg_iters']} | {m['jacobi_iters']} | **{m['geode_iters']}** | "
-                f"**{m['speedup_vs_jacobi']:.2f}x** | {m['speedup_vs_cg']:.2f}x | "
+                f"{m.get('geode_levels', 3)} | **{m['speedup_vs_jacobi']:.2f}x** | {m['speedup_vs_cg']:.2f}x | "
                 f"{m['geode_build_ms']:.2f} | {m['geode_solve_ms']:.2f} |"
+            )
+
+    if "Saddle_MINRES_Table" in payload:
+        lines.extend(
+            [
+                "",
+                "### Track 9: Monolithic Added-Mass FSI Saddle-Point MINRES (Shared-Weight 2-Block Schur)",
+                "| Problem | rho_f/rho_s | MINRES | Block-Jacobi | GEODE 3.0 Schur | vs Jacobi | vs MINRES |",
+                "|---|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for sname, m in payload["Saddle_MINRES_Table"].items():
+            lines.append(
+                f"| {sname} | {m['density_ratio']:.0f}x | {m['minres_iters']} | {m['jacobi_iters']} | "
+                f"**{m['geode_iters']}** | **{m['speedup_vs_jacobi']:.2f}x** | {m['speedup_vs_minres']:.2f}x |"
+            )
+
+    if "Adaptive_RG_Scaling" in payload:
+        lines.extend(
+            [
+                "",
+                "### Track 8: Adaptive-RG Depth L(N) Mesh Scaling",
+                "| Grid | Nodes | RG Depth L | Jacobi PCG | GEODE 3.0 PCG | vs Jacobi |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for rg in payload["Adaptive_RG_Scaling"]:
+            lines.append(
+                f"| {rg['grid_n']}x{rg['grid_n']} | {rg['num_nodes']} | {rg['rg_levels']} | "
+                f"{rg['jacobi_iters']} | **{rg['geode_iters']}** | **{rg['speedup_vs_jacobi']:.2f}x** |"
             )
 
     ift = payload["B7_IFT_Adjoint"]
@@ -489,23 +593,24 @@ def format_markdown_table(payload: dict) -> str:
     lines.append("")
     lines.append(
         f"**B7 IFT Adjoint Backward Pass**: Jacobi-PCG = `{ift['jacobi_cg_iters']}` iters "
-        f"({ift['jacobi_ms']:.2f} ms) vs **GEODE 2.0 SPD-PCG** = `{ift['geode_spd_cg_iters']}` iters "
+        f"({ift['jacobi_ms']:.2f} ms) vs **GEODE 3.0 SPD-PCG** = `{ift['geode_spd_cg_iters']}` iters "
         f"({ift['geode_spd_ms']:.2f} ms, **{speedup:.2f}x fewer CG iters**) | "
         f"cosine sim = `{ift['adjoint_cosine_similarity']}`"
     )
-    if "Track6_CoarseFluid_SGS" in payload:
-        sgs = payload["Track6_CoarseFluid_SGS"]
+    if "Track10_Metriplectic_SGS" in payload:
+        sgs = payload["Track10_Metriplectic_SGS"]
         lines.append(
-            f"**Track 6 GENERIC Coarse-Fluid SGS** (`{sgs['coarse_bricks']}` bricks = `{sgs['equiv_fine_voxels']:,}` equiv voxels): "
+            f"**Track 10 Metriplectic SGS** (`{sgs['coarse_bricks']}` bricks = `{sgs['equiv_fine_voxels']:,}` equiv voxels): "
             f"`{sgs['wall_ms']:.3f} ms` | momentum_drift = `{sgs['momentum_drift']}` | "
-            f"ke_passive = `{sgs['ke_passive']}` | rel_flux_err = `{sgs['rel_flux_err']}`"
+            f"e_tot_passive = `{sgs['e_tot_passive']}` | rev_flux = `{sgs['rev_flux_norm']}` | "
+            f"backscatter_ke = `{sgs['backscatter_ke']}` | rel_flux_err = `{sgs['rel_flux_err']}`"
         )
     lines.append("")
     return "\n".join(lines)
 
 
 def format_ascii_table(payload: dict) -> str:
-    """Format benchmark payload as a crisp fixed-width ASCII table for terminal/notebook stdout."""
+    """Format GEODE 3.0 benchmark payload as a crisp fixed-width ASCII table for stdout."""
     header = (
         f"{'Benchmark':28s} | {'Method':18s} | {'Params':>7s} | {'KB':>5s} | {'It':>2s} | "
         f"{'Time(ms)':>8s} | {'E_final':>10s} | {'||g~||':>9s} | {'Pen':>3s}"
@@ -525,19 +630,41 @@ def format_ascii_table(payload: dict) -> str:
     if "Linear_PCG_Table" in payload:
         lines.append(sep)
         lines.append(
-            f"{'Linear PCG Problem':32s} | {'CG':>4s} | {'Jac':>4s} | {'GEO2':>4s} | {'vsJac':>6s} | {'Build':>7s} | {'Solve':>7s}"
+            f"{'Linear PCG Problem':32s} | {'CG':>4s} | {'Jac':>4s} | {'GEO3':>4s} | {'Lv':>2s} | {'vsJac':>6s} | {'Build':>7s} | {'Solve':>7s}"
         )
         for pname, m in payload["Linear_PCG_Table"].items():
             lines.append(
                 f"{pname:32s} | {m['cg_iters']:4d} | {m['jacobi_iters']:4d} | {m['geode_iters']:4d} | "
-                f"{m['speedup_vs_jacobi']:5.2f}x | {m['geode_build_ms']:6.2f} | {m['geode_solve_ms']:6.2f}"
+                f"{m.get('geode_levels', 3):2d} | {m['speedup_vs_jacobi']:5.2f}x | "
+                f"{m['geode_build_ms']:6.2f} | {m['geode_solve_ms']:6.2f}"
+            )
+    if "Saddle_MINRES_Table" in payload:
+        lines.append(sep)
+        lines.append(
+            f"{'Track 9 Saddle MINRES':32s} | {'Unp':>4s} | {'Jac':>4s} | {'GEO3':>4s} | {'vsJac':>6s} | {'vsUnp':>6s}"
+        )
+        for sname, m in payload["Saddle_MINRES_Table"].items():
+            lines.append(
+                f"{sname:32s} | {m['minres_iters']:4d} | {m['jacobi_iters']:4d} | {m['geode_iters']:4d} | "
+                f"{m['speedup_vs_jacobi']:5.2f}x | {m['speedup_vs_minres']:5.2f}x"
+            )
+    if "Adaptive_RG_Scaling" in payload:
+        lines.append(sep)
+        lines.append(
+            f"{'Track 8 Adaptive RG Grid':24s} | {'Nodes':>6s} | {'Depth':>5s} | {'Jac':>4s} | {'GEO3':>4s} | {'vsJac':>6s}"
+        )
+        for rg in payload["Adaptive_RG_Scaling"]:
+            g_lbl = f"{rg['grid_n']}x{rg['grid_n']}"
+            lines.append(
+                f"{g_lbl:24s} | {rg['num_nodes']:6d} | {rg['rg_levels']:5d} | "
+                f"{rg['jacobi_iters']:4d} | {rg['geode_iters']:4d} | {rg['speedup_vs_jacobi']:5.2f}x"
             )
     ift = payload["B7_IFT_Adjoint"]
     speedup = ift.get("cg_iter_speedup", round(ift["jacobi_cg_iters"] / max(ift["geode_spd_cg_iters"], 1), 2))
     lines.append(sep)
     lines.append(
         f"B7 IFT Adjoint: Jacobi-PCG = {ift['jacobi_cg_iters']} iters ({ift['jacobi_ms']:.2f} ms) vs "
-        f"GEODE 2.0 SPD-PCG = {ift['geode_spd_cg_iters']} iters ({ift['geode_spd_ms']:.2f} ms, "
+        f"GEODE 3.0 SPD-PCG = {ift['geode_spd_cg_iters']} iters ({ift['geode_spd_ms']:.2f} ms, "
         f"{speedup:.2f}x fewer CG iters) | cos_sim = {ift['adjoint_cosine_similarity']}"
     )
     return "\n".join(lines)
