@@ -17,6 +17,8 @@ Key mathematical properties:
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 from torch import Tensor
 
@@ -298,6 +300,75 @@ def safe_unit(v: Tensor, eps: float | Tensor = 1e-8) -> tuple[Tensor, Tensor]:
     norm2 = (v * v).sum(dim=-1, keepdim=True)
     norm = torch.sqrt(norm2 + eps * eps)
     return v / norm, norm
+
+
+def sym_psd_sqrt(A: Tensor, rel_tol: float = 1e-12) -> Tensor:
+    """Exact O(d)-equivariant, degree-1/2 homogeneous symmetric PSD square root A^{1/2}.
+
+    Evaluated in float64 via `_safe_sym_eigh` so ill-conditioned anisotropic blocks
+    (up to 10^{10}x contrast) never suffer FP32 truncation or cuSOLVER failures.
+    """
+    orig_dtype = A.dtype
+    eigvals, Q = _safe_sym_eigh(A)
+    lam_max = eigvals[..., -1:].clamp_min(0.0)
+    thresh = rel_tol * lam_max
+    active = (eigvals > thresh) & (eigvals > 0.0)
+    s = torch.where(active, torch.sqrt(eigvals.clamp_min(0.0)), torch.zeros_like(eigvals))
+    A_sqrt = (Q * s.unsqueeze(-2)) @ Q.transpose(-1, -2)
+    A_sqrt = 0.5 * (A_sqrt + A_sqrt.transpose(-1, -2))
+    return A_sqrt.to(orig_dtype)
+
+
+def anderson_duffin_parallel_sum(
+    A: Tensor,
+    B: Tensor,
+    rel_tol: float = 1e-12,
+    is_A_scalar_eye: Optional[Tensor] = None,
+    A_scalar: Optional[Tensor] = None,
+) -> Tensor:
+    """Exact O(d)-equivariant Anderson-Duffin matrix parallel sum `A : B^+` for PSD `A, B`.
+
+    Computes:
+        A : B^+ = B^{+1/2} f(B^{1/2} A B^{1/2}) B^{+1/2},   f(x) = x / (1 + x)
+    on `range(B)` (eigenvalues > `rel_tol * lam_max(B)`) and 0 on `ker(B)`.
+
+    Properties (evaluated in FP64 via `_safe_sym_eigh`):
+      - Exact Loewner upper bounds: `0 <= A : B^+ <= A` and `0 <= A : B^+ <= B^+`.
+      - Exact O(d)-equivariance: `(R A R^T) : (R B R^T)^+ = R (A : B^+) R^T`.
+      - Exact scale homogeneity: `(c A) : (c^{-1} B)^+ = c (A : B^+)` for any `c > 0`.
+      - Automatically caps anisotropic membrane/bending tensors and yields exact harmonic
+        series conductance across 10^5x material jumps without spectral collapse.
+    """
+    orig_dtype = A.dtype
+    eig_b, Ub = _safe_sym_eigh(B)
+    b_max = eig_b[..., -1:].clamp_min(0.0)
+    b_act = (eig_b > rel_tol * b_max) & (eig_b > 0.0)
+    b_safe = torch.where(b_act, eig_b.clamp_min(1e-300), torch.ones_like(eig_b))
+    b_sqrt = torch.where(b_act, torch.sqrt(b_safe), torch.zeros_like(eig_b))
+    b_inv_sqrt = torch.where(b_act, 1.0 / torch.sqrt(b_safe), torch.zeros_like(eig_b))
+    Ub_t = Ub.transpose(-1, -2)
+
+    # Fast exact commuting path when all edges have A = w * I_d (e.g. isotropic FEM / fluid)
+    if is_A_scalar_eye is not None and A_scalar is not None and bool(is_A_scalar_eye.all().item()):
+        w64 = A_scalar.to(torch.float64).clamp_min(0.0).unsqueeze(-1)
+        w_eff = torch.where(b_act, w64 / (1.0 + w64 * eig_b.clamp_min(0.0)), torch.zeros_like(eig_b))
+        out = (Ub * w_eff.unsqueeze(-2)) @ Ub_t
+        out = 0.5 * (out + out.transpose(-1, -2))
+        return out.to(orig_dtype)
+
+    B_sqrt = (Ub * b_sqrt.unsqueeze(-2)) @ Ub_t
+    B_inv_sqrt = (Ub * b_inv_sqrt.unsqueeze(-2)) @ Ub_t
+    A64 = 0.5 * (A.to(torch.float64) + A.to(torch.float64).transpose(-1, -2))
+    X = B_sqrt @ A64 @ B_sqrt
+    X = 0.5 * (X + X.transpose(-1, -2))
+
+    sig, Vx = _safe_sym_eigh(X)
+    sig_pos = sig.clamp_min(0.0)
+    f_sig = sig_pos / (1.0 + sig_pos)
+    Y = (Vx * f_sig.unsqueeze(-2)) @ Vx.transpose(-1, -2)
+    out = B_inv_sqrt @ Y @ B_inv_sqrt
+    out = 0.5 * (out + out.transpose(-1, -2))
+    return out.to(orig_dtype)
 
 
 def robust_scale(x_norm: Tensor, eps: float = 1e-8) -> Tensor:

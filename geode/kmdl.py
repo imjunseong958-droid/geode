@@ -27,12 +27,21 @@ from typing import Any
 
 import numpy as np
 
-from geode.model import GEODE_EDGE_SCALARS, GEODE_NODE_SCALARS, GeodeSolver
+from geode.model import GeodeSolver
+from geode.spec import (
+    GEODE_EDGE_SCALARS,
+    GEODE_HYPER_LEN,
+    GEODE_MODEL_GENERATION,
+    GEODE_MODEL_VERSION,
+    GEODE_MOM_SCALARS,
+    GEODE_NODE_SCALARS,
+    GEODE_NONCOMMERCIAL_LICENSE,
+    GEODE_SGS_SCALARS,
+)
 
 KMDL_MAGIC = b"KMDL\x02\x00\x00\x00"
 KMDL_ALIGNMENT = 64
 HEADER_BYTES = 48
-GEODE_NONCOMMERCIAL_LICENSE = "PolyForm-Noncommercial-1.0.0"
 
 
 def _align_up(value: int, align: int = KMDL_ALIGNMENT) -> int:
@@ -54,10 +63,10 @@ def export_geode_to_kmdl(
     solver: GeodeSolver,
     out_path: str | Path,
     model_id: str = "kerf.geode",
-    version: str = "3.0.0",
+    version: str = GEODE_MODEL_VERSION,
     dtype: str = "f16",
 ) -> dict[str, Any]:
-    """Export trained GEODE 3.0 weights to a verified, 64-byte-aligned .kmdl v2 binary capsule."""
+    """Export trained GEODE 4.0 weights to a verified, 64-byte-aligned .kmdl v2 binary capsule."""
     if dtype not in ("f16", "f32"):
         raise ValueError(f"Unsupported kmdl dtype '{dtype}', expected 'f16' or 'f32'")
 
@@ -89,8 +98,8 @@ def export_geode_to_kmdl(
             raise ValueError(f"Parameter '{name}' contains non-finite values")
         append_tensor(name, arr, kmdl_dtype)
 
-    # Pack full GEODE 3.0 architectural hyperparameters into a compact f32 tensor (prefix-compatible
-    # with GEODE 1.x [0..10] and GEODE 2.0 [10..18], extended with GEODE 3.0 Tracks 7-10 [18..26]).
+    # Pack full GEODE 4.0 architectural hyperparameters into a compact 32-float f32 tensor
+    # (prefix-compatible with GEODE 1.x [0..10], 2.0 [10..18], 3.0 [18..26], + GEODE 4.0 Tracks 11-14 [26..32]).
     cfg = solver.cfg
     hyper = np.array(
         [
@@ -122,9 +131,17 @@ def export_geode_to_kmdl(
             float(cfg.max_levels),
             float(cfg.min_coarse_nodes),
             float(cfg.sgs_rev_max_angle),
+            # GEODE 4.0 extensions [26..32] (Tracks 11-14)
+            float(cfg.omega_max),
+            1.0 if cfg.use_aniso_tensor_sheaf else 0.0,
+            1.0 if cfg.use_galerkin_coarse else 0.0,
+            1.0 if cfg.use_multiplicative_vcycle else 0.0,
+            1.0 if cfg.use_coarsest_direct_solve else 0.0,
+            1.0 if cfg.use_residual_free_spd else 0.0,
         ],
         dtype=np.float32,
     )
+    assert int(hyper.shape[0]) == GEODE_HYPER_LEN
     append_tensor("geode_hyper", hyper, "f32")
 
     final_len = _align_up(len(slab), KMDL_ALIGNMENT)
@@ -149,20 +166,26 @@ def export_geode_to_kmdl(
             ],
         },
         "tensors": tensor_specs,
-        "estimated_step_us": 65 if cfg.hidden_node <= 48 else (95 if cfg.hidden_node <= 64 else 165),
+        "estimated_step_us": 55 if cfg.hidden_node <= 48 else (85 if cfg.hidden_node <= 64 else 150),
         "max_storage_buffers": 6,
         "metadata": {
             "family": "GEODE",
-            "generation": "3",
+            "generation": str(GEODE_MODEL_GENERATION),
             "license": GEODE_NONCOMMERCIAL_LICENSE,
             "domain_partition": "2-domain (ZeroModel + GEODE)",
             "params": str(solver.num_parameters()),
             "weight_dtype": dtype,
-            "equivariance": "Parity-Graded O(3)/SE(3)-Gauge-Cl(3,0)-Hodge-Sheaf-Metriplectic-SPD",
+            "node_scalars": str(GEODE_NODE_SCALARS),
+            "edge_scalars": str(GEODE_EDGE_SCALARS),
+            "mom_scalars": str(GEODE_MOM_SCALARS),
+            "sgs_scalars": str(GEODE_SGS_SCALARS),
+            "equivariance": "Residual-Free Parity-Graded O(3)/SE(3)-AndersonDuffin-Galerkin-VCycle-Metriplectic-SPD",
             "features": (
-                f"native6dof={int(cfg.use_native_6dof_gauge)},wrot={int(cfg.use_anisotropic_rot_weight)},"
-                f"rg={int(cfg.adaptive_levels)},rgmlp={int(cfg.use_continuous_rg_gain)},"
-                f"schur=1,metriplectic={int(cfg.use_metriplectic_sgs)},"
+                f"aniso_sheaf={int(cfg.use_aniso_tensor_sheaf)},galerkin={int(cfg.use_galerkin_coarse)},"
+                f"vcycle={int(cfg.use_multiplicative_vcycle)},coarsest_chol={int(cfg.use_coarsest_direct_solve)},"
+                f"res_free={int(cfg.use_residual_free_spd)},native6dof={int(cfg.use_native_6dof_gauge)},"
+                f"wrot={int(cfg.use_anisotropic_rot_weight)},rg={int(cfg.adaptive_levels)},"
+                f"rgmlp={int(cfg.use_continuous_rg_gain)},schur=1,metriplectic={int(cfg.use_metriplectic_sgs)},"
                 f"gamblet={int(cfg.use_smoothed_prolongation)},sgs={int(cfg.use_sgs_flux_head)}"
             ),
         },

@@ -261,9 +261,9 @@ class UnifiedScene:
             J = torch.sqrt((cross_f * cross_f).sum(dim=-1) + 1e-12)
             mu = self.tri_mu
             lam = self.tri_lam
-            # Stable Neo-Hookean without log(J): smooth even when J -> 0 (flattened cloth!)
-            alpha = 1.0 + mu / lam.clamp_min(1e-8)
-            psi = 0.5 * mu * (I2 - 2.0) + 0.5 * lam * (J - alpha) ** 2 - 0.5 * lam * (1.0 - alpha) ** 2
+            # Cancellation-free Stable Neo-Hookean (exact algebraic identity to alpha=1+mu/lam form,
+            # avoiding catastrophic FP32 subtraction of 0.5*lam*(1-alpha)^2 at high stiffness_contrast):
+            psi = 0.5 * mu * (I2 - 2.0 * J) + 0.5 * lam * (J - 1.0) ** 2
             total = total + (self.tri_area * psi).sum()
 
         # 1b. Nonlinear Discrete Hinge Bending (SO(3)-invariant dihedral angle energy)
@@ -302,8 +302,7 @@ class UnifiedScene:
             J = torch.linalg.det(F3)
             mu = self.tet_mu
             lam = self.tet_lam
-            alpha = 1.0 + mu / lam.clamp_min(1e-8)
-            psi = 0.5 * mu * (I2 - 3.0) + 0.5 * lam * (J - alpha) ** 2 - 0.5 * lam * (1.0 - alpha) ** 2
+            psi = 0.5 * mu * (I2 - 2.0 * J - 1.0) + 0.5 * lam * (J - 1.0) ** 2
             total = total + (self.tet_vol * psi).sum()
 
         # 3. 1D Cosserat Elastic Rod (Stretch/Shear + Darboux Bend/Twist)
@@ -608,6 +607,7 @@ class UnifiedScene:
             D_mass[ang_ids] = I_w
 
         D_stiff = torch.zeros((N, 3, 3), dtype=dtype, device=device)
+        D_ext = torch.zeros((N, 3, 3), dtype=dtype, device=device)
 
         # Edge stiffness contributions to D_stiff (anisotropic along edge direction e_hat e_hat^T!)
         src_list: list[Tensor] = []
@@ -759,7 +759,9 @@ class UnifiedScene:
             K_lin = k_s[:, None, None] * eye3
             D_stiff.index_add_(0, self.rod_segs[:, 0], K_lin)
             D_stiff.index_add_(0, self.rod_segs[:, 1], K_lin)
-            D_stiff.index_add_(0, self.rod_segs[:, 2], (self.rod_k_stretch * self.rod_rest_len)[:, None, None] * eye3)
+            K_rod_frame = (self.rod_k_stretch * self.rod_rest_len)[:, None, None] * eye3
+            D_stiff.index_add_(0, self.rod_segs[:, 2], K_rod_frame)
+            D_ext.index_add_(0, self.rod_segs[:, 2], K_rod_frame)
 
         if self.rod_darboux_pairs is not None and self.rod_darboux_pairs.numel() > 0:
             assert self.rod_k_bend_twist is not None
@@ -905,10 +907,12 @@ class UnifiedScene:
             j_src_list.append(None)
             j_dst_list.append(None)
 
-        # Soft pins add isotropic stiffness to diagonal metric
+        # Soft pins add isotropic stiffness to diagonal metric and external nodal grounding D_ext
         if self.pin_idx is not None and self.pin_idx.numel() > 0:
             assert self.pin_k is not None
-            D_stiff.index_add_(0, self.pin_idx, self.pin_k[:, None, None] * eye3)
+            K_pin = self.pin_k[:, None, None] * eye3
+            D_stiff.index_add_(0, self.pin_idx, K_pin)
+            D_ext.index_add_(0, self.pin_idx, K_pin)
 
         # Active contact normal stiffness Hessian contribution (anisotropic along contact normal n n^T!)
         radii = torch.zeros(N, dtype=dtype, device=device)
@@ -933,6 +937,7 @@ class UnifiedScene:
                     k_t = self.contacts.friction_mu * fn / u_n
                     K_c = K_c + k_t[:, None, None] * (eye3.unsqueeze(0) - nn_t)
                 D_stiff[active] = D_stiff[active] + K_c
+                D_ext[active] = D_ext[active] + K_c
                 if D_rigid6 is not None and lin_to_rigid is not None:
                     ridx = lin_to_rigid[active]
                     rv_mask = ridx >= 0
@@ -959,6 +964,7 @@ class UnifiedScene:
                     k_t = self.contacts.friction_mu * fn / u_n
                     K_c = K_c + k_t[:, None, None] * (eye3.unsqueeze(0) - nn_t)
                 D_stiff[active] = D_stiff[active] + K_c
+                D_ext[active] = D_ext[active] + K_c
 
         # Vertex-Triangle active multi-layer/self contact normal Hessian & contact edges
         if self.contacts.vt_pairs is not None and self.contacts.vt_pairs.numel() > 0:
@@ -1230,6 +1236,7 @@ class UnifiedScene:
         if pinned.any():
             D_phys[pinned] = eye3
             D_mass[pinned] = eye3
+            D_ext[pinned] = 0.0
 
         # Build world-space node positions for 6-DOF rigid-body near-nullspace SA-AMG
         node_pos = state.x.clone()
@@ -1322,6 +1329,7 @@ class UnifiedScene:
             rigid_pairs=self.rigid_pairs,
             D_rigid6=D_rigid6,
             D_mass=D_mass,
+            D_ext=D_ext,
             node_pos=node_pos,
             nullspace_zero_mean=null_zm,
         )

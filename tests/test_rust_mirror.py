@@ -9,12 +9,15 @@ from geode.export_rust_mirror import export_rust_mirror, render_rust_schema, ren
 from geode.spec import (
     GEODE_EDGE_OUT_CHANNELS,
     GEODE_EDGE_SCALARS,
+    GEODE_HYPER_LEN,
     GEODE_MODEL_GENERATION,
     GEODE_MODEL_VERSION,
+    GEODE_MOM_SCALARS,
     GEODE_NODE_SCALARS,
     GEODE_RG_GAIN_SCALARS,
     GEODE_SGS_OUT_CHANNELS,
     GEODE_SGS_SCALARS,
+    GEODE_SPD_OUT_CHANNELS,
     GPU_TENSOR_SLOTS,
     GeodeConfig,
 )
@@ -23,12 +26,18 @@ from geode.spec import (
 def test_spec_presets_and_manifest_dict() -> None:
     for cfg in (GeodeConfig.nano(), GeodeConfig.spd_core(), GeodeConfig.core(), GeodeConfig.pro()):
         d = cfg.to_manifest_dict()
-        assert d["generation"] == GEODE_MODEL_GENERATION
-        assert d["node_scalars"] == GEODE_NODE_SCALARS
-        assert d["edge_scalars"] == GEODE_EDGE_SCALARS
-        assert d["rg_gain_scalars"] == GEODE_RG_GAIN_SCALARS
-        assert d["sgs_scalars"] == GEODE_SGS_SCALARS
+        assert d["generation"] == GEODE_MODEL_GENERATION == 4
+        assert d["node_scalars"] == GEODE_NODE_SCALARS == 15
+        assert d["edge_scalars"] == GEODE_EDGE_SCALARS == 15
+        assert d["mom_scalars"] == GEODE_MOM_SCALARS == 18
+        assert d["rg_gain_scalars"] == GEODE_RG_GAIN_SCALARS == 4
+        assert d["sgs_scalars"] == GEODE_SGS_SCALARS == 8
         assert d["max_levels"] == 8
+        assert d["use_aniso_tensor_sheaf"] is True
+        assert d["use_galerkin_coarse"] is True
+        assert d["use_multiplicative_vcycle"] is True
+        assert d["use_coarsest_direct_solve"] is True
+        assert d["use_residual_free_spd"] is True
     assert GeodeConfig.spd_core().mem_dim == 0
     assert not GeodeConfig.spd_core().use_momentum_head
 
@@ -43,8 +52,13 @@ def test_rust_schema_and_wgsl_mirror_consistency(tmp_path: Path) -> None:
     assert f'GEODE_MODEL_VERSION: &str = "{GEODE_MODEL_VERSION}"' in schema
     assert f"GEODE_NODE_SCALARS: usize = {GEODE_NODE_SCALARS};" in schema
     assert f"GEODE_EDGE_SCALARS: usize = {GEODE_EDGE_SCALARS};" in schema
+    assert f"GEODE_MOM_SCALARS: usize = {GEODE_MOM_SCALARS};" in schema
     assert f"GEODE_SGS_SCALARS: usize = {GEODE_SGS_SCALARS};" in schema
+    assert f"GEODE_SPD_OUT_CHANNELS: usize = {GEODE_SPD_OUT_CHANNELS};" in schema
+    assert f"GEODE_HYPER_LEN: usize = {GEODE_HYPER_LEN};" in schema
     assert f"GPU_TENSOR_SLOT_COUNT: usize = {len(GPU_TENSOR_SLOTS)};" in schema
+    assert "pub fn from_geode4_hyper_tensor(" in schema
+    assert "pub fn to_geode4_hyper_tensor(&self) -> [f32; GEODE_HYPER_LEN]" in schema
 
     # Every GPU slot index emitted in Rust must match its tensor name & WGSL offsets_buf usage.
     for idx, (const_name, tensor_name, _opt) in enumerate(GPU_TENSOR_SLOTS):
@@ -52,7 +66,7 @@ def test_rust_schema_and_wgsl_mirror_consistency(tmp_path: Path) -> None:
         assert f"// [{idx}] {const_name}" in schema
         assert f"offsets_buf[{idx}u]" in wgsl
 
-    # Verify all 7 GEODE 3.0 compute entry points and 4-ch edge / 3-ch SGS output strides exist.
+    # Verify all 8 GEODE 4.0 compute entry points, <= 5 storage buffers, and output strides exist.
     for ep in (
         "fn geode_edge_l1",
         "fn geode_edge_l2",
@@ -60,10 +74,13 @@ def test_rust_schema_and_wgsl_mirror_consistency(tmp_path: Path) -> None:
         "fn geode_node_l1",
         "fn geode_node_l2",
         "fn geode_node_heads",
+        "fn geode_mom_heads",
         "fn geode_sgs_edge_coeffs",
     ):
         assert ep in wgsl
+    assert wgsl.count("var<storage,") == 5
     assert f"e * {GEODE_EDGE_OUT_CHANNELS}u" in wgsl
+    assert f"v * {GEODE_SPD_OUT_CHANNELS}u" in wgsl
     assert f"e * {GEODE_SGS_OUT_CHANNELS}u" in wgsl
     # Verify torch was not pulled in by spec/export_rust_mirror when absent
     assert importlib.util.find_spec("geode.spec") is not None
