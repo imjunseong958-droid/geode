@@ -1,4 +1,4 @@
-"""Rigorous mathematical invariant, 6-DOF/Sheaf/Grade-0/SGS, falsification, and smoke tests for GEODE 2.0."""
+"""Rigorous mathematical invariant, 6-DOF Gauge/Adaptive-RG/Schur/Metriplectic, falsification, and smoke tests for GEODE 3.0."""
 
 from __future__ import annotations
 
@@ -10,8 +10,11 @@ import torch
 
 from geode.baselines import (
     VanillaNedoBaseline,
+    benchmark_adaptive_rg_scaling,
     benchmark_linear_pcg,
+    benchmark_saddle_minres,
     solve_geode,
+    solve_geode_pdhg_friction,
     solve_geode_plbfgs,
     solve_ift_adjoint,
 )
@@ -28,11 +31,17 @@ from geode.physics import (
     make_coupled_multiphysics_scene,
     make_fluid_buoyancy_scene,
     make_kirchhoff_bending_shell_scene,
+    make_metriplectic_fluid_graph,
+    make_monolithic_fsi_saddle_scene,
+    make_mpm_elastoplastic_grid_scene,
+    make_multiphase_variable_density_scene,
     make_rigid_stack_and_fracture_scene,
     make_tet_softbody_scene,
     make_vibro_acoustic_scene,
 )
 from geode.sheaf import (
+    EDGE_TIMOSHENKO_6DOF,
+    FIBER_RIGID_6DOF,
     FIBER_RIGID_ANG,
     FIBER_ROD_FRAME,
     FIBER_SCALAR_FIELD,
@@ -92,7 +101,6 @@ def _rotate_graph_parity_graded(
         return torch.bmm(U, torch.bmm(M, U.transpose(-1, -2)))
 
     # Rotate edge restriction maps: J_src' = U_edge @ J_src @ U_src^T
-    # Note: scalar/FSI edge fiber lives in lane 0 (invariant under O(3)), spatial polar edges rotate by R!
     edges = graph.edges
     J_src_rot = None
     J_dst_rot = None
@@ -104,7 +112,6 @@ def _rotate_graph_parity_graded(
             if ek in (4, 5):  # EDGE_SCALAR_FLUX, EDGE_FSI_COUPLE -> scalar lane 0 invariant
                 U_edge[e] = eye3
             else:
-                # Same-parity spatial edge
                 ku = int(fk[edges.src[e]].item())
                 U_edge[e] = R_ax if ku in (FIBER_RIGID_ANG, FIBER_ROD_FRAME) else R
         J_src_rot = torch.bmm(U_edge, torch.bmm(edges.J_src, U[edges.src].transpose(-1, -2)))
@@ -121,6 +128,9 @@ def _rotate_graph_parity_graded(
         J_src=J_src_rot,
         J_dst=J_dst_rot,
         iso_ratio=edges.iso_ratio,
+        stiffness_rot=edges.stiffness_rot,
+        edge_aniso=edges.edge_aniso,
+        edge_mid=(edges.edge_mid @ R.T) if edges.edge_mid is not None else None,
     )
 
     D_r6_rot = None
@@ -143,6 +153,8 @@ def _rotate_graph_parity_graded(
         D_mass=rot_node_mat(graph.D_mass) if graph.D_mass is not None else None,
         node_pos=(graph.node_pos @ R.T) if graph.node_pos is not None else None,
         nullspace_zero_mean=graph.nullspace_zero_mean,
+        node_radius=graph.node_radius,
+        lane_free_mask=graph.lane_free_mask,
     )
     return rot_graph, rot_node_vec
 
@@ -232,7 +244,15 @@ def test_6dof_coarse_amg_exact_adjoint_and_rigid_body_nullspace():
     op, _, _ = solver.build_operator(graph, hier, g_phys, iteration=1)
     c1 = op.caches[1]
     sv = _apply_symmetric_sheaf_filter(
-        v_rigid_w, lvl1, c1.edge_w_par, c1.edge_w_perp, c1.edge_k_norm, c1.inv_sqrt_deg, True, True
+        v_rigid_w,
+        lvl1,
+        c1.edge_w_par,
+        c1.edge_w_perp,
+        c1.edge_w_rot,
+        c1.edge_k_norm,
+        c1.inv_sqrt_deg,
+        True,
+        True,
     )
     assert torch.allclose(sv, v_rigid_w, rtol=1e-9, atol=1e-10), (
         f"Coarse 6-DOF rigid-body nullspace drift: {(sv - v_rigid_w).abs().max().item()}"
@@ -246,11 +266,14 @@ def test_6dof_coarse_amg_exact_adjoint_and_rigid_body_nullspace():
         lambda: make_3d_bending_bar_scene(nx=6, ny=2, nz=2, dtype=torch.float64),
         lambda: make_coarse_brick_fluid_fsi_scene(nx=4, ny=4, nz=4, with_fsi_solid=True, dtype=torch.float64),
         lambda: make_vibro_acoustic_scene(nx=4, ny=4, nz=4, dtype=torch.float64),
+        lambda: make_multiphase_variable_density_scene(nx=4, ny=4, nz=4, dtype=torch.float64),
+        lambda: make_mpm_elastoplastic_grid_scene(nx=3, ny=3, nz=3, dtype=torch.float64),
+        lambda: make_rigid_stack_and_fracture_scene(num_blocks=4, glued=True, dtype=torch.float64),
     ],
 )
-def test_geode2_exact_global_spd_for_random_weights_all_domains(builder):
-    """Theorem check: P_theta = P_theta^T > 0 across ALL 4D domains (solids, 6-DOF bars, FSI fluid, acoustics)
-    for ANY wild random weights!"""
+def test_geode3_exact_global_spd_for_random_weights_all_domains(builder):
+    """Theorem check: P_theta = P_theta^T > 0 across ALL 4D domains (solids, native 6-DOF rigid,
+    FSI fluid, acoustics, curved 1000:1 multiphase, iMPM) for ANY wild random weights!"""
     torch.manual_seed(3)
     scene, state = builder()
     graph = scene.build_sheaf_graph(state)
@@ -279,7 +302,7 @@ def test_geode2_exact_global_spd_for_random_weights_all_domains(builder):
 
 def test_parity_graded_o3_reflection_and_scale_homogeneity_mixed_4d():
     """Verify exact parity-graded O(3) equivariance (including improper reflection det(R) = -1!),
-    energy-scale homogeneity (E -> 1337 E), spatial-scale homogeneity (x -> 7.5 x),
+    energy-scale homogeneity (E -> 1337 E), exact physical length-unit homogeneity (x -> 7.5 x),
     strict descent <g, dq> < 0, and zero fixed-point g=0 => dq=0 on coupled 4D FSI + Rigid + Cloth!"""
     torch.manual_seed(4)
     for builder in (
@@ -320,6 +343,9 @@ def test_parity_graded_o3_reflection_and_scale_homogeneity_mixed_4d():
             J_src=graph.edges.J_src,
             J_dst=graph.edges.J_dst,
             iso_ratio=graph.edges.iso_ratio,
+            stiffness_rot=(graph.edges.stiffness_rot * lam) if graph.edges.stiffness_rot is not None else None,
+            edge_aniso=graph.edges.edge_aniso,
+            edge_mid=graph.edges.edge_mid,
         )
         scaled_graph = SheafGraph(
             num_nodes=graph.num_nodes,
@@ -333,6 +359,8 @@ def test_parity_graded_o3_reflection_and_scale_homogeneity_mixed_4d():
             D_mass=(graph.D_mass * lam) if graph.D_mass is not None else None,
             node_pos=graph.node_pos,
             nullspace_zero_mean=graph.nullspace_zero_mean,
+            node_radius=graph.node_radius,
+            lane_free_mask=graph.lane_free_mask,
         )
         scaled_hier = build_amg_hierarchy(scaled_graph, num_levels=3, use_6dof_coarse=True, use_true_sheaf=True)
         dq_scaled, _, _ = solver.propose_step(scaled_graph, scaled_hier, g * lam, iteration=2, use_momentum=True)
@@ -340,25 +368,60 @@ def test_parity_graded_o3_reflection_and_scale_homogeneity_mixed_4d():
             f"Energy scale err: {(dq_scaled - dq_orig).abs().max().item()}"
         )
 
-        # 3. Exact spatial-scale homogeneity: node_pos -> alpha * node_pos => dimensionless 6-DOF B_i invariant!
+        # 3. Exact spatial length-unit homogeneity: L -> alpha * L (including physical I -> alpha^2 I,
+        #    lever -> alpha * lever, k_rot -> alpha^2 * k_rot, torque -> alpha * torque on 6-DOF rigid stalks!)
         alpha_x = 7.5
+        sp_edges = SheafEdgeBatch(
+            src=graph.edges.src,
+            dst=graph.edges.dst,
+            stiffness=graph.edges.stiffness,
+            rest_len=graph.edges.rest_len * alpha_x,
+            edge_dir=graph.edges.edge_dir,
+            strain=graph.edges.strain,
+            edge_kind=graph.edges.edge_kind,
+            J_src=graph.edges.J_src,
+            J_dst=graph.edges.J_dst,
+            iso_ratio=graph.edges.iso_ratio,
+            stiffness_rot=(graph.edges.stiffness_rot * (alpha_x * alpha_x))
+            if graph.edges.stiffness_rot is not None
+            else None,
+            edge_aniso=graph.edges.edge_aniso,
+            edge_mid=(graph.edges.edge_mid * alpha_x) if graph.edges.edge_mid is not None else None,
+        )
+        sp_D_phys = graph.D_phys.clone()
+        sp_D_mass = graph.D_mass.clone() if graph.D_mass is not None else None
+        sp_D_r6 = graph.D_rigid6.clone() if graph.D_rigid6 is not None else None
+        g_sp = g.clone()
+        expected_dq_sp = dq_orig.clone()
+        if graph.rigid_pairs is not None and sp_D_r6 is not None and graph.rigid_pairs.numel() > 0:
+            ang_ids = graph.rigid_pairs[:, 1]
+            sp_D_phys[ang_ids] *= alpha_x * alpha_x
+            if sp_D_mass is not None:
+                sp_D_mass[ang_ids] *= alpha_x * alpha_x
+            sp_D_r6[:, :3, 3:] *= alpha_x
+            sp_D_r6[:, 3:, :3] *= alpha_x
+            sp_D_r6[:, 3:, 3:] *= alpha_x * alpha_x
+            g_sp[ang_ids] *= alpha_x
+            expected_dq_sp[ang_ids] /= alpha_x
         sp_graph = SheafGraph(
             num_nodes=graph.num_nodes,
             fiber_kind=graph.fiber_kind,
             free_mask=graph.free_mask,
-            D_phys=graph.D_phys,
+            D_phys=sp_D_phys,
             stiff_ratio=graph.stiff_ratio,
-            edges=graph.edges,
+            edges=sp_edges,
             rigid_pairs=graph.rigid_pairs,
-            D_rigid6=graph.D_rigid6,
-            D_mass=graph.D_mass,
+            D_rigid6=sp_D_r6,
+            D_mass=sp_D_mass,
             node_pos=(graph.node_pos * alpha_x) if graph.node_pos is not None else None,
             nullspace_zero_mean=graph.nullspace_zero_mean,
+            node_radius=(graph.node_radius * alpha_x) if graph.node_radius is not None else None,
+            lane_free_mask=graph.lane_free_mask,
         )
         sp_hier = build_amg_hierarchy(sp_graph, num_levels=3, use_6dof_coarse=True, use_true_sheaf=True)
-        dq_sp, _, _ = solver.propose_step(sp_graph, sp_hier, g, iteration=2, use_momentum=True)
-        assert torch.allclose(dq_sp, dq_orig, rtol=1e-5, atol=1e-7), (
-            f"Spatial scale err: {(dq_sp - dq_orig).abs().max().item()}"
+        dq_sp, _, _ = solver.propose_step(sp_graph, sp_hier, g_sp, iteration=2, use_momentum=True)
+        assert torch.allclose(dq_sp, expected_dq_sp, rtol=1e-5, atol=1e-7), (
+            f"Spatial scale err: {(dq_sp - expected_dq_sp).abs().max().item()}"
         )
 
         # 4. Strict descent & zero fixed-point
@@ -438,10 +501,12 @@ def test_generic_sgs_flux_conservation_passivity_and_o3():
         lambda: make_fluid_buoyancy_scene(nx=2, ny=2, nz=2, dtype=torch.float64),
         lambda: make_coarse_brick_fluid_fsi_scene(nx=3, ny=3, nz=3, with_fsi_solid=True, dtype=torch.float64),
         lambda: make_vibro_acoustic_scene(nx=3, ny=3, nz=3, dtype=torch.float64),
+        lambda: make_multiphase_variable_density_scene(nx=3, ny=3, nz=3, dtype=torch.float64),
+        lambda: make_mpm_elastoplastic_grid_scene(nx=2, ny=2, nz=2, dtype=torch.float64),
     ],
 )
 def test_all_physics_energies_match_central_finite_differences(builder):
-    """Verify exact Riemannian tangent gradients across ALL 10 4D physics builders vs central FD."""
+    """Verify exact Riemannian tangent gradients across ALL 12 4D physics builders vs central FD."""
     scene, state = builder()
     _, g_ana = scene.energy_and_grad(state)
     eps = 1e-6
@@ -465,12 +530,11 @@ def test_all_physics_energies_match_central_finite_differences(builder):
 
 def test_falsification_adversarial_extreme_regimes(tmp_path: Path):
     """Falsification tests: 10^8 contrast, rank-deficient zero-stiffness islands,
-    exploding IPC barrier (d -> 1e-7), and FP32 -> FP16 quantization robustness (< 1% degradation)."""
+    exploding IPC barrier (d -> 1e-7), and FP32 -> FP16 .kmdl v3.0.0 quantization robustness."""
     solver = GeodeSolver(GeodeConfig.core())
 
     # 1. Extreme 10^8 stiffness contrast + zero-stiffness isolated island
     sc_ext, st_ext = make_cloth_scene(grid_n=4, stiffness_contrast=1.0e8, with_sphere=False)
-    # Disconnect one node completely to create a zero-stiffness island
     sc_ext.base_edges_k = sc_ext.base_edges_k.clone()
     sc_ext.base_edges_k[sc_ext.base_edges_src == 12] = 0.0
     sc_ext.base_edges_k[sc_ext.base_edges_dst == 12] = 0.0
@@ -484,7 +548,7 @@ def test_falsification_adversarial_extreme_regimes(tmp_path: Path):
     # 2. Exploding IPC log-barrier (d -> 1e-7)
     sc_ipc, st_ipc = make_cloth_scene(grid_n=4, with_sphere=False)
     sc_ipc.contacts.use_ipc_log_barrier = True
-    st_ipc.x[:, 1] = 1.0e-6  # right on top of y=0 floor plane!
+    st_ipc.x[:, 1] = 1.0e-6
     st_ipc.x_prev.copy_(st_ipc.x)
     g_ipc = sc_ipc.build_sheaf_graph(st_ipc)
     h_ipc = build_amg_hierarchy(g_ipc, num_levels=3, use_6dof_coarse=True, use_true_sheaf=True)
@@ -492,17 +556,19 @@ def test_falsification_adversarial_extreme_regimes(tmp_path: Path):
     dq_ipc, _, _ = solver.propose_step(g_ipc, h_ipc, grad_ipc)
     assert torch.isfinite(dq_ipc).all()
 
-    # 3. FP32 -> FP16 .kmdl export roundtrip & quantization stability
-    out_file = tmp_path / "geode2_core.kmdl"
+    # 3. FP32 -> FP16 .kmdl v3.0.0 export roundtrip & quantization stability
+    out_file = tmp_path / "geode3_core.kmdl"
     info = export_geode_to_kmdl(solver, out_file, dtype="f16")
     assert info["total_bytes"] < 48_000  # strictly < 48 KB (and well under 64 KB limit!)
     manifest, tensors, sha = verify_and_read_kmdl(out_file)
     assert sha == info["sha256"]
     assert manifest["architecture"] == "geode"
-    assert manifest["version"] == "2.0.0"
+    assert manifest["version"] == "3.0.0"
+    assert manifest["metadata"]["generation"] == "3"
     assert manifest["max_storage_buffers"] <= 8
+    assert tensors["geode_hyper"].shape == (26,)
 
-    # Reload FP16 weights back into a fresh solver and verify < 1% PCG degradation
+    # Reload FP16 weights back into a fresh solver and verify < 2% PCG degradation
     solver_f16 = GeodeSolver(GeodeConfig.core())
     with torch.no_grad():
         for name, param in solver_f16.named_parameters():
@@ -514,7 +580,9 @@ def test_falsification_adversarial_extreme_regimes(tmp_path: Path):
 
 
 def test_ift_adjoint_and_geode_spd_core_presets():
-    """Verify IFT Adjoint, Hybrid P-LBFGS, and all 4 model tiers stay strictly under 64 KB FP16."""
+    """Verify IFT Adjoint, Hybrid P-LBFGS, and all 4 GEODE 3.0 model tiers stay strictly under 64 KB FP16."""
+    nano = GeodeSolver(GeodeConfig.nano())
+    assert nano.footprint_bytes_fp16() < 10 * 1024
     for cfg in (GeodeConfig.nano(), GeodeConfig.spd_core(), GeodeConfig.core(), GeodeConfig.pro()):
         m = GeodeSolver(cfg)
         assert m.footprint_bytes_fp16() < 64 * 1024
@@ -566,14 +634,316 @@ def test_refresh_amg_metrics_exact_adjoint_and_smoother_spectral_bounds():
             if v_sq <= 1e-12:
                 continue
             sv = _apply_symmetric_sheaf_filter(
-                v, lvl, c_lvl.edge_w_par, c_lvl.edge_w_perp, c_lvl.edge_k_norm, c_lvl.inv_sqrt_deg, True, True
+                v,
+                lvl,
+                c_lvl.edge_w_par,
+                c_lvl.edge_w_perp,
+                c_lvl.edge_w_rot,
+                c_lvl.edge_k_norm,
+                c_lvl.inv_sqrt_deg,
+                True,
+                True,
             )
             rq = (v * sv).sum().item() / v_sq
             assert 0.10 - 1e-6 <= rq <= 1.00 + 1e-6, f"Level {l_idx} S_l Rayleigh quotient out of [0.1, 1.0]: {rq}"
 
 
+def test_track7_native_6dof_gauge_spd_nullspace_unit_invariance_and_wrot():
+    """Track 7A/7B theorem proof:
+      1. Native Level-0 FIBER_RIGID_6DOF fusion unites rigid lin/ang DOFs into ONE 6-DOF AMG tree
+         and promotes coupled glue bonds to EDGE_TIMOSHENKO_6DOF.
+      2. Exact Level-0 ker(delta) = se(3) nullspace preservation (S_0(D_0^{1/2} u_rigid) == D_0^{1/2} u_rigid).
+      3. Exact Steiner length-unit invariance across 1000x scale (1mm screw <-> 1m boulder).
+      4. Independent rotational weight channel w_rot actively modulates rotational smoothing!"""
+    torch.manual_seed(71)
+    scene, state = make_rigid_stack_and_fracture_scene(num_blocks=4, glued=True, dtype=torch.float64)
+    graph = scene.build_sheaf_graph(state)
+    hier = build_amg_hierarchy(
+        graph, num_levels=3, use_6dof_coarse=True, use_true_sheaf=True, use_native_6dof_gauge=True
+    )
+    assert hier.gauge_map is not None
+    lvl0 = hier.levels[0]
+    assert lvl0.dof_dim == 6
+    assert lvl0.fiber_kind is not None and (lvl0.fiber_kind == FIBER_RIGID_6DOF).all()
+    assert (lvl0.edges.edge_kind == EDGE_TIMOSHENKO_6DOF).any()
+
+    # Exact Level-0 se(3) rigid-body nullspace on Steiner-scaled coordinates (u, r_gyr * w0)
+    assert lvl0.node_pos is not None and lvl0.coarse_radius is not None and lvl0.D_sqrt is not None
+    t0 = torch.tensor([-0.4, 0.9, 0.2], dtype=torch.float64)
+    w0 = torch.tensor([0.3, -0.6, 0.5], dtype=torch.float64)
+    u_pol = t0.unsqueeze(0) + torch.linalg.cross(w0.unsqueeze(0).expand_as(lvl0.node_pos), lvl0.node_pos, dim=-1)
+    u_ax = lvl0.coarse_radius.unsqueeze(-1) * w0.unsqueeze(0)
+    u_rigid6 = torch.cat([u_pol, u_ax], dim=-1)
+    v_rigid_w = torch.bmm(lvl0.D_sqrt, u_rigid6.unsqueeze(-1)).squeeze(-1)
+
+    solver = GeodeSolver(GeodeConfig.core()).double()
+    with torch.no_grad():
+        for p in solver.parameters():
+            p.normal_(0.0, 0.5)
+    _, g_phys = scene.energy_and_grad(state)
+    op, _, _ = solver.build_operator(graph, hier, g_phys, iteration=1)
+    c0 = op.caches[0]
+    sv0 = _apply_symmetric_sheaf_filter(
+        v_rigid_w,
+        lvl0,
+        c0.edge_w_par,
+        c0.edge_w_perp,
+        c0.edge_w_rot,
+        c0.edge_k_norm,
+        c0.inv_sqrt_deg,
+        True,
+        True,
+    )
+    assert torch.allclose(sv0, v_rigid_w, rtol=1e-9, atol=1e-10), (
+        f"Level-0 Native 6-DOF se(3) nullspace drift: {(sv0 - v_rigid_w).abs().max().item()}"
+    )
+
+    # Exact 1000x Steiner length-unit invariance (1mm screw <-> 1m boulder!)
+    alpha = 1000.0
+    dq_orig, _, _ = solver.propose_step(graph, hier, g_phys, iteration=1, use_momentum=False)
+    is_ang_node = graph.fiber_kind == FIBER_RIGID_ANG
+    both_ang_e = is_ang_node[graph.edges.src] & is_ang_node[graph.edges.dst]
+    sp_k = torch.where(both_ang_e, graph.edges.stiffness * (alpha * alpha), graph.edges.stiffness)
+    sp_edges = SheafEdgeBatch(
+        src=graph.edges.src,
+        dst=graph.edges.dst,
+        stiffness=sp_k,
+        rest_len=graph.edges.rest_len * alpha,
+        edge_dir=graph.edges.edge_dir,
+        strain=graph.edges.strain,
+        edge_kind=graph.edges.edge_kind,
+        J_src=graph.edges.J_src,
+        J_dst=graph.edges.J_dst,
+        iso_ratio=graph.edges.iso_ratio,
+        stiffness_rot=graph.edges.stiffness_rot * (alpha * alpha),
+        edge_aniso=graph.edges.edge_aniso,
+        edge_mid=graph.edges.edge_mid * alpha if graph.edges.edge_mid is not None else None,
+    )
+    ang_ids = graph.rigid_pairs[:, 1]
+    sp_Dp = graph.D_phys.clone()
+    sp_Dp[ang_ids] *= alpha * alpha
+    sp_Dm = graph.D_mass.clone()
+    sp_Dm[ang_ids] *= alpha * alpha
+    sp_Dr6 = graph.D_rigid6.clone()
+    sp_Dr6[:, :3, 3:] *= alpha
+    sp_Dr6[:, 3:, :3] *= alpha
+    sp_Dr6[:, 3:, 3:] *= alpha * alpha
+    g_sp = g_phys.clone()
+    g_sp[ang_ids] *= alpha
+    sp_graph = SheafGraph(
+        num_nodes=graph.num_nodes,
+        fiber_kind=graph.fiber_kind,
+        free_mask=graph.free_mask,
+        D_phys=sp_Dp,
+        stiff_ratio=graph.stiff_ratio,
+        edges=sp_edges,
+        rigid_pairs=graph.rigid_pairs,
+        D_rigid6=sp_Dr6,
+        D_mass=sp_Dm,
+        node_pos=graph.node_pos * alpha,
+    )
+    sp_hier = build_amg_hierarchy(
+        sp_graph, num_levels=3, use_6dof_coarse=True, use_true_sheaf=True, use_native_6dof_gauge=True
+    )
+    dq_sp, _, _ = solver.propose_step(sp_graph, sp_hier, g_sp, iteration=1, use_momentum=False)
+    exp_dq = dq_orig.clone()
+    exp_dq[ang_ids] /= alpha
+    assert torch.allclose(dq_sp, exp_dq, rtol=1e-5, atol=1e-7), (
+        f"1000x Steiner unit-invariance drift: {(dq_sp - exp_dq).abs().max().item()}"
+    )
+
+    # Independent w_rot channel modulation check
+    dq_before = op.apply_physical(g_phys)
+    with torch.no_grad():
+        solver.edge_mlp[-1].bias[2] += 3.0
+    op_rot, _, _ = solver.build_operator(graph, hier, g_phys, iteration=1)
+    dq_after = op_rot.apply_physical(g_phys)
+    assert torch.linalg.norm(dq_after - dq_before).item() > 1e-6
+
+
+def test_track8_adaptive_rg_depth_and_parallel_gpu_aggregation_o3():
+    """Track 8 theorem proof: Adaptive RG depth scales automatically with N (reaching >= 4 levels),
+    continuous rg_gain_mlp produces exact SPD at arbitrary depth, and vectorized GPU heavy-edge
+    aggregation preserves exact adjointness and improper reflection O(3) equivariance."""
+    torch.manual_seed(81)
+    sc_sm, st_sm = make_cloth_scene(grid_n=5, with_sphere=False, dtype=torch.float64)
+    sc_lg, st_lg = make_cloth_scene(grid_n=18, with_sphere=False, dtype=torch.float64)
+    g_sm = sc_sm.build_sheaf_graph(st_sm)
+    g_lg = sc_lg.build_sheaf_graph(st_lg)
+
+    h_sm = build_amg_hierarchy(g_sm, adaptive_levels=True, max_levels=8, min_coarse_nodes=12)
+    h_lg = build_amg_hierarchy(g_lg, adaptive_levels=True, max_levels=8, min_coarse_nodes=12)
+    assert h_lg.num_levels > h_sm.num_levels
+    assert h_lg.num_levels >= 4
+
+    solver = GeodeSolver(GeodeConfig.core()).double()
+    with torch.no_grad():
+        for p in solver.parameters():
+            p.normal_(0.0, 0.5)
+
+    # Exact SPD at Adaptive RG depth >= 4
+    _, grad_lg = sc_lg.energy_and_grad(st_lg)
+    op_lg, _, _ = solver.build_operator(g_lg, h_lg, grad_lg, iteration=1)
+    lane_lg = stalk_lane_mask(g_lg.fiber_kind, g_lg.free_mask, torch.float64)
+    u = torch.randn_like(grad_lg) * lane_lg
+    v = torch.randn_like(grad_lg) * lane_lg
+    assert torch.allclose((u * op_lg.apply_physical(v)).sum(), (v * op_lg.apply_physical(u)).sum(), rtol=1e-9, atol=1e-10)
+    assert (u * op_lg.apply_physical(u)).sum().item() > 0.0
+
+    # Parallel GPU heavy-edge aggregation: exact adjoint + improper reflection O(3) equivariance!
+    sc_bar, st_bar = make_3d_bending_bar_scene(nx=6, ny=2, nz=2, dtype=torch.float64)
+    g_bar = sc_bar.build_sheaf_graph(st_bar)
+    _, grad_bar = sc_bar.energy_and_grad(st_bar)
+    h_par = build_amg_hierarchy(g_bar, adaptive_levels=True, parallel_agg=True)
+    assert h_par.num_levels >= 2
+    dq_par, _, _ = solver.propose_step(g_bar, h_par, grad_bar, iteration=1, use_momentum=True)
+
+    R_imp = _random_orthogonal(83, proper=False, dtype=torch.float64)
+    g_bar_rot, rot_vec = _rotate_graph_parity_graded(g_bar, R_imp)
+    h_par_rot = build_amg_hierarchy(g_bar_rot, adaptive_levels=True, parallel_agg=True)
+    dq_par_rot, _, _ = solver.propose_step(g_bar_rot, h_par_rot, rot_vec(grad_bar), iteration=1, use_momentum=True)
+    assert torch.allclose(dq_par_rot, rot_vec(dq_par), rtol=1e-5, atol=1e-6), (
+        f"Parallel agg O(3) reflection err: {(dq_par_rot - rot_vec(dq_par)).abs().max().item()}"
+    )
+
+    # Regression: parallel_agg=True on uniform N > 256 grids must coarsen >= 4 RG levels (no chain starvation!)
+    h_lg_par = build_amg_hierarchy(g_lg, adaptive_levels=True, max_levels=8, min_coarse_nodes=12, parallel_agg=True)
+    assert h_lg_par.num_levels >= 4, f"Parallel agg stalled on 18x18 uniform grid: {[l.num_nodes for l in h_lg_par.levels]}"
+    for lv in range(1, h_lg_par.num_levels):
+        f2c = h_lg_par.levels[lv].fine_to_coarse
+        assert f2c is not None
+        counts = torch.bincount(f2c)
+        assert int(counts.max().item()) <= 6, f"Cluster exceeded max_cluster_size=6: {counts.max().item()}"
+
+    sc_bar_lg, st_bar_lg = make_3d_bending_bar_scene(nx=16, ny=4, nz=4)
+    h_bar_par = build_amg_hierarchy(
+        sc_bar_lg.build_sheaf_graph(st_bar_lg),
+        adaptive_levels=True,
+        max_levels=8,
+        min_coarse_nodes=12,
+        parallel_agg=True,
+    )
+    assert h_bar_par.num_levels >= 4, f"Parallel agg stalled on 4x4x16 bar: {[l.num_nodes for l in h_bar_par.levels]}"
+
+    # Adaptive RG scaling benchmark helper smoke check
+    rg_rows = benchmark_adaptive_rg_scaling(GeodeSolver(GeodeConfig.nano()), grid_sizes=(6, 12), max_iters=80, tol=1e-5)
+    assert len(rg_rows) == 2 and rg_rows[1]["rg_levels"] >= rg_rows[0]["rg_levels"]
+
+
+def test_track9_saddle_point_block_spd_and_minres_monolithic_fsi():
+    """Track 9 theorem proof:
+      1. Monolithic added-mass FSI operator K = [[A, B^T], [B, -C]] is exact symmetric indefinite.
+      2. Shared-weight 2-block preconditioner GeodeSaddlePointOperator = diag(P_A, P_S) is exact SPD
+         for ANY wild random weights.
+      3. Preconditioned MINRES converges to < 1e-6 true Euclidean residual at rho_f/rho_s = 100x!"""
+    torch.manual_seed(91)
+    prob = make_monolithic_fsi_saddle_scene(
+        nx=4, ny=4, nz=4, plate_n=3, rho_fluid=100.0, rho_solid=1.0, dtype=torch.float64
+    )
+    lu, lp = prob.lane_u(), prob.lane_p()
+    u1 = torch.randn_like(prob.f_rhs) * lu
+    p1 = torch.randn_like(prob.g_rhs) * lp
+    u2 = torch.randn_like(prob.f_rhs) * lu
+    p2 = torch.randn_like(prob.g_rhs) * lp
+
+    # Exact symmetry of K and exact transpose pair (B, B^T)
+    assert torch.allclose((prob.apply_B(u1) * p2).sum(), (u1 * prob.apply_Bt(p2)).sum(), rtol=1e-10, atol=1e-11)
+    ku2, kp2 = prob.matvec(u2, p2)
+    ku1, kp1 = prob.matvec(u1, p1)
+    lhs = (u1 * ku2).sum() + (p1 * kp2).sum()
+    rhs = (u2 * ku1).sum() + (p2 * kp1).sum()
+    assert torch.allclose(lhs, rhs, rtol=1e-9, atol=1e-10)
+    # Confirm indefiniteness (positive on primal u, negative on dual p)
+    ku_pos, _ = prob.matvec(u1, torch.zeros_like(p1))
+    _, kp_neg = prob.matvec(torch.zeros_like(u1), p1)
+    assert (u1 * ku_pos).sum().item() > 0.0
+    assert (p1 * kp_neg).sum().item() < 0.0
+
+    # Exact 2-block SPD for wild random GEODE 3.0 weights
+    solver = GeodeSolver(GeodeConfig.core()).double()
+    with torch.no_grad():
+        for param in solver.parameters():
+            param.normal_(0.0, 1.2)
+    h_u = build_amg_hierarchy(prob.primal_graph, adaptive_levels=True)
+    h_p = build_amg_hierarchy(prob.dual_graph, adaptive_levels=True)
+    sad_op = solver.build_saddle_point_operator(
+        prob.primal_graph, h_u, -prob.f_rhs, prob.dual_graph, h_p, -prob.g_rhs
+    )
+    zu2, zp2 = sad_op.apply_physical(u2, p2)
+    zu1, zp1 = sad_op.apply_physical(u1, p1)
+    assert torch.allclose(
+        (u1 * zu2).sum() + (p1 * zp2).sum(),
+        (u2 * zu1).sum() + (p2 * zp1).sum(),
+        rtol=1e-9,
+        atol=1e-10,
+    )
+    assert ((u1 * zu1).sum() + (p1 * zp1).sum()).item() > 0.0
+
+    # Preconditioned MINRES convergence benchmark on added-mass 100x FSI
+    solver_init = GeodeSolver(GeodeConfig.core()).double()
+    res = benchmark_saddle_minres(solver_init, prob, max_iters=180, tol=1e-6)
+    b_norm = math.sqrt(float((prob.f_rhs * prob.f_rhs).sum().item() + (prob.g_rhs * prob.g_rhs).sum().item()))
+    assert res["geode_res"] <= 2e-6 * b_norm
+    assert res["geode_iters"] <= res["minres_iters"]
+
+
+def test_track10_metriplectic_sgs_conservation_total_energy_backscatter_and_o3():
+    """Track 10 theorem proof: Metriplectic (L=-L^T, M>=0, e_sgs>=0) SGS guarantees:
+      1. Exact linear momentum conservation (< 1e-12) for wild random weights.
+      2. Exact total energy passivity E_tot^{n+1} <= E_tot^n and e_sgs >= 0.
+      3. Nonzero reversible gyroscopic vortex-tilting flux AND nonzero energy-budgeted backscatter.
+      4. Exact improper reflection O(3) equivariance (det(R) = -1) for both u and e_sgs!"""
+    torch.manual_seed(101)
+    u0, edges, e_sgs0, _, _ = make_metriplectic_fluid_graph(nx=4, ny=4, nz=4, dtype=torch.float64)
+    solver = GeodeSolver(GeodeConfig.core()).double()
+    with torch.no_grad():
+        for p in solver.parameters():
+            p.normal_(0.0, 1.8)
+        # Ensure strong nonzero reversible + backscatter channels under wild weights
+        assert solver.sgs_flux_head is not None
+        solver.sgs_flux_head[-1].bias.copy_(torch.tensor([0.5, 1.2, 1.5], dtype=torch.float64))
+
+    u_new, e_new, stats = solver.apply_metriplectic_sgs(
+        u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0
+    )
+    assert stats["momentum_drift"] < 1e-12, f"Momentum drift: {stats['momentum_drift']}"
+    assert stats["e_tot_after"] <= stats["e_tot_before"] + 1e-12, (
+        f"Total energy passivity violated: {stats['e_tot_after']} > {stats['e_tot_before']}"
+    )
+    assert (e_new >= -1e-12).all()
+    assert stats["rev_flux_norm"] > 1e-6, "Expected nonzero reversible gyroscopic flux L=-L^T"
+    assert stats["backscatter_ke"] > 0.0, "Expected nonzero energy-budgeted backscatter from e_sgs"
+
+    # Improper reflection O(3) equivariance (det(R) = -1) for BOTH vector u_new and scalar e_new!
+    R_imp = _random_orthogonal(107, proper=False, dtype=torch.float64)
+    rot_edges = SheafEdgeBatch(
+        src=edges.src,
+        dst=edges.dst,
+        stiffness=edges.stiffness,
+        rest_len=edges.rest_len,
+        edge_dir=edges.edge_dir @ R_imp.T,
+        strain=edges.strain,
+        edge_kind=edges.edge_kind,
+        iso_ratio=edges.iso_ratio,
+    )
+    u_rot_new, e_rot_new, _ = solver.apply_metriplectic_sgs(
+        u0 @ R_imp.T, rot_edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0
+    )
+    assert torch.allclose(u_rot_new, u_new @ R_imp.T, rtol=1e-8, atol=1e-9)
+    assert torch.allclose(e_rot_new, e_new, rtol=1e-8, atol=1e-9)
+
+
+def test_pdhg_variable_metric_friction_solver():
+    """Verify Variable-Metric PDHG (GEODE 3.0 SPD metric + ZeroModel Coulomb disk projection)."""
+    scene, state0 = make_rigid_stack_and_fracture_scene(num_blocks=4, glued=True, dtype=torch.float64)
+    solver = GeodeSolver(GeodeConfig.core()).double()
+    rep = solve_geode_pdhg_friction(solver, scene, state0, iters=10)
+    assert rep.final_energy <= rep.initial_energy + 1e-9
+    assert rep.penetrations == 0
+
+
 def test_end_to_end_mini_training_and_4d_benchmark_smoke():
-    """Smoke test: 20-step GEODE 2.0 Operator-Fusion training (with Unrolled PCG + SGS) + full 4D suite."""
+    """Smoke test: 20-step GEODE 3.0 Operator-Fusion training (Unrolled PCG + Saddle Schur + Metriplectic SGS) + full 14-bench suite."""
     solver = GeodeSolver(GeodeConfig.nano())
     hist = train_geode(
         solver,
@@ -582,24 +952,27 @@ def test_end_to_end_mini_training_and_4d_benchmark_smoke():
     assert len(hist["loss"]) >= 12
     assert all(math.isfinite(x) for x in hist["loss"])
     assert len(hist["pcg_log_ratio"]) == len(hist["loss"])
+    assert len(hist["saddle_loss"]) == len(hist["loss"])
 
     nedo = VanillaNedoBaseline(hidden=64)
     payload = run_benchmark_suite(solver, nedo_baseline=nedo, scale="fast", iters=5)
     md = format_markdown_table(payload)
     ascii_tbl = format_ascii_table(payload)
     assert "B9_3D_Bending_Bar_6DOF" in md
-    assert "B11_CoarseBrick_Fluid_FSI" in md
-    assert "B12_4D_VibroAcoustic_Cavity" in ascii_tbl
-    assert "PCG_CoarseBrick_Fluid_1000x_FSI" in payload["Linear_PCG_Table"]
+    assert "B13_Multiphase_1000x_CSF" in md
+    assert "B14_iMPM_Elastoplastic_1e4" in ascii_tbl
+    assert "PCG_Multiphase_1000x_Curved" in payload["Linear_PCG_Table"]
+    assert "Saddle_FSI_AddedMass_100x" in payload["Saddle_MINRES_Table"]
+    assert len(payload["Adaptive_RG_Scaling"]) == 3
     assert payload["B7_IFT_Adjoint"]["adjoint_cosine_similarity"] > 0.99
-    assert payload["Track6_CoarseFluid_SGS"]["ke_passive"] is True
+    assert payload["Track10_Metriplectic_SGS"]["e_tot_passive"] is True
+    assert payload["Track10_Metriplectic_SGS"]["e_sgs_nonneg"] is True
 
 
 def test_pinned_stalk_masking_and_deterministic_coarse_edge_kind():
     """Verify pinned stalks are always zeroed in D_sqrt/D_inv_sqrt even without scalar nodes,
     6-DOF coarse R R^T == P_active holds with pinned clusters, and coarse edge_kind uses amax."""
     scene, state = make_3d_bending_bar_scene(nx=6, ny=2, nz=2, dtype=torch.float64)
-    # Default bending bar has pinned nodes (free_mask == False) and NO scalar nodes.
     assert not (scene.fiber_kind == FIBER_SCALAR_FIELD).any()
     assert not scene.free_mask.all()
 
@@ -625,7 +998,6 @@ def test_pinned_stalk_masking_and_deterministic_coarse_edge_kind():
             rrt.index_add_(0, lvl.fine_to_coarse, torch.bmm(lvl.R_blocks, lvl.R_blocks.transpose(-1, -2)))
             assert torch.allclose(rrt, lvl.P_active, atol=1e-9)
 
-    # Verify deterministic edge_kind coalescing (amax independent of edge order).
     edges = graph.edges
     rev_perm = torch.arange(edges.num_edges - 1, -1, -1, dtype=torch.long)
     kind_alt = edges.edge_kind.clone()
@@ -677,4 +1049,97 @@ def test_pinned_stalk_masking_and_deterministic_coarse_edge_kind():
     h_fwd = build_amg_hierarchy(g_fwd, num_levels=2, use_6dof_coarse=True, use_true_sheaf=True)
     h_rev = build_amg_hierarchy(g_rev, num_levels=2, use_6dof_coarse=True, use_true_sheaf=True)
     assert torch.equal(h_fwd.levels[1].edges.edge_kind, h_rev.levels[1].edges.edge_kind)
+
+
+def test_schatten_spectral_bound_and_safe_eigh_cusolver_resilience(monkeypatch):
+    """Verify eigensolver-free Schatten-64 spectral radius bound and _safe_sym_eigh resilience
+    against CUDA cuSOLVER `syevjBatched` non-convergence (`error code: 1`) on repeated or
+    ill-conditioned 6x6 blocks."""
+    from geode.math_utils import _safe_sym_eigh, sym_psd_spectral_radius_bound
+
+    torch.manual_seed(109)
+    # Random improper orthogonal matrix R in O(6) with det(R) = -1
+    Q_rand, _ = torch.linalg.qr(torch.randn(6, 6, dtype=torch.float64))
+    Q_rand[:, 0] = -Q_rand[:, 0] if torch.linalg.det(Q_rand) > 0 else Q_rand[:, 0]
+    assert torch.linalg.det(Q_rand).item() < 0
+
+    spectra = torch.tensor(
+        [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  # zero block (pinned)
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1200.0],  # Grade-0 rank-1 (5 repeated zeros)
+            [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],  # 6 repeated eigenvalues
+            [3.56e-12, 0.040162, 0.040167, 0.16207, 1.20741, 1.20748],  # clustered + 3e11 spread
+            [8.61e-11, 0.68036, 0.68075, 0.68135, 2.45423, 3.63047],  # 3 clustered + 4e10 spread
+            [-1e-6, 0.0, 2.961, 8.427, 142717.6, 142717.6],  # negative roundoff + huge repeated max
+        ],
+        dtype=torch.float64,
+    )
+    B64 = torch.stack([Q_rand @ torch.diag(s) @ Q_rand.T for s in spectra], dim=0)
+    B32 = B64.float()
+
+    # 1. Exact Schatten-64 bounds: ||B||_2 <= rho(B) <= 6^{1/64} ||B||_2 * (1 + pad)
+    max_factor = 6.0 ** (1.0 / 64.0)
+    for dt, B in ((torch.float64, B64), (torch.float32, B32)):
+        rho = sym_psd_spectral_radius_bound(B, squarings=5)
+        assert torch.isfinite(rho).all()
+        assert rho[0].item() == 0.0
+        true_lmax = spectra[1:].abs().amax(dim=-1).to(dt)
+        pad = 1e-12 if dt == torch.float64 else 1e-5
+        assert (rho[1:] >= true_lmax * (1.0 - 1e-6)).all(), (rho[1:], true_lmax)
+        assert (rho[1:] <= true_lmax * max_factor * (1.0 + 2.0 * pad)).all(), (rho[1:], true_lmax)
+
+        # Improper O(6) invariance
+        R2, _ = torch.linalg.qr(torch.randn(6, 6, dtype=dt))
+        R2[:, 0] = -R2[:, 0] if torch.linalg.det(R2) > 0 else R2[:, 0]
+        B_rot = R2.unsqueeze(0) @ B @ R2.T.unsqueeze(0)
+        rho_rot = sym_psd_spectral_radius_bound(B_rot, squarings=5)
+        tol = 1e-12 if dt == torch.float64 else 1e-5
+        assert torch.allclose(rho_rot, rho, rtol=tol, atol=tol)
+
+    # Overflow/underflow-proof scale homogeneity across 1e-20 .. 1e+20 in FP32
+    for alpha in (1e-20, 1e3, 1e20):
+        rho_s = sym_psd_spectral_radius_bound(B32 * alpha, squarings=5)
+        rho_base = sym_psd_spectral_radius_bound(B32, squarings=5)
+        assert torch.isfinite(rho_s).all()
+        assert torch.allclose(rho_s, rho_base * alpha, rtol=1e-5, atol=0.0)
+
+    # 2. _safe_sym_eigh + sym_pinv_sqrt accuracy & simulated cuSOLVER error code 1 fallback
+    psd_spectra = spectra.clamp_min(0.0)
+    A_psd = torch.stack([Q_rand @ torch.diag(s) @ Q_rand.T for s in psd_spectra], dim=0).float()
+    A_sq, A_pinv, P_act = sym_pinv_sqrt(A_psd, rel_tol=1e-6, abs_eps=1e-10)
+    assert torch.isfinite(A_sq).all() and torch.isfinite(A_pinv).all() and torch.isfinite(P_act).all()
+    assert torch.allclose(A_sq @ A_pinv, P_act, rtol=1e-4, atol=1e-4)
+
+    real_eigh = torch.linalg.eigh
+    calls = {"n": 0}
+
+    def flaky_cusolver_eigh(mat):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError(
+                "linalg.eigh: (Batch element 7): The algorithm failed to converge "
+                "because the input matrix is ill-conditioned or has too many repeated eigenvalues (error code: 1)."
+            )
+        return real_eigh(mat)
+
+    monkeypatch.setattr(torch.linalg, "eigh", flaky_cusolver_eigh)
+    ev_fb, Q_fb = _safe_sym_eigh(A_psd)
+    assert calls["n"] == 2
+    assert torch.isfinite(ev_fb).all() and torch.isfinite(Q_fb).all()
+    A_psd_sym64 = 0.5 * (A_psd.double() + A_psd.double().transpose(-1, -2))
+    ev_ref, _ = real_eigh(A_psd_sym64)
+    mat_scale = A_psd_sym64.abs().amax(dim=(-2, -1)).clamp_min(1.0)
+    assert torch.allclose(ev_fb / mat_scale.unsqueeze(-1), ev_ref / mat_scale.unsqueeze(-1), atol=1e-12)
+    recon = (Q_fb * ev_fb.unsqueeze(-2)) @ Q_fb.transpose(-1, -2)
+    assert torch.allclose(
+        recon / mat_scale.unsqueeze(-1).unsqueeze(-1),
+        A_psd_sym64 / mat_scale.unsqueeze(-1).unsqueeze(-1),
+        atol=1e-12,
+    )
+
+    A_psd64 = torch.stack([Q_rand @ torch.diag(s) @ Q_rand.T for s in psd_spectra], dim=0)
+    ev64, _ = _safe_sym_eigh(A_psd64)
+    scale64 = A_psd64.abs().amax(dim=(-2, -1)).clamp_min(1.0)
+    assert torch.allclose(ev64 / scale64.unsqueeze(-1), psd_spectra / scale64.unsqueeze(-1), atol=1e-12)
+
 

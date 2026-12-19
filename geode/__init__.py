@@ -1,6 +1,16 @@
-"""GEODE: Gauge-Equivariant Operator for Deformable, Rigid, Fluid & 4D Field Equilibrium."""
+"""GEODE 3.0: Gauge-Equivariant Adaptive-RG Metriplectic Unified 4D Multiphysics Operator."""
 
-from geode.model import GEODE_EDGE_SCALARS, GEODE_NODE_SCALARS, GeodeConfig, GeodeSolver, GeodeStepState
+from geode.model import (
+    GEODE_EDGE_SCALARS,
+    GEODE_NODE_SCALARS,
+    GEODE_RG_GAIN_SCALARS,
+    GEODE_SGS_SCALARS,
+    GeodeConfig,
+    GeodeLinearOperator,
+    GeodeSaddlePointOperator,
+    GeodeSolver,
+    GeodeStepState,
+)
 from geode.sheaf import (
     EDGE_BENDING,
     EDGE_CONTACT,
@@ -8,14 +18,20 @@ from geode.sheaf import (
     EDGE_ELASTIC,
     EDGE_FSI_COUPLE,
     EDGE_SCALAR_FLUX,
+    EDGE_TIMOSHENKO_6DOF,
     FIBER_DEFORMABLE,
+    FIBER_RIGID_6DOF,
     FIBER_RIGID_ANG,
     FIBER_RIGID_LIN,
     FIBER_ROD_FRAME,
     FIBER_SCALAR_FIELD,
     AmgHierarchy,
     SheafEdgeBatch,
+    SheafGaugeMap,
     SheafGraph,
+    build_amg_hierarchy,
+    fuse_rigid_pairs_to_6dof_gauge,
+    refresh_amg_metrics,
 )
 
 __all__ = [
@@ -26,16 +42,26 @@ __all__ = [
     "EDGE_ELASTIC",
     "EDGE_FSI_COUPLE",
     "EDGE_SCALAR_FLUX",
+    "EDGE_TIMOSHENKO_6DOF",
     "FIBER_DEFORMABLE",
+    "FIBER_RIGID_6DOF",
     "FIBER_RIGID_ANG",
     "FIBER_RIGID_LIN",
     "FIBER_ROD_FRAME",
     "FIBER_SCALAR_FIELD",
     "GEODE_EDGE_SCALARS",
     "GEODE_NODE_SCALARS",
+    "GEODE_RG_GAIN_SCALARS",
+    "GEODE_SGS_SCALARS",
     "GeodeConfig",
+    "GeodeLinearOperator",
+    "GeodeSaddlePointOperator",
     "GeodeSolver",
     "GeodeStepState",
     "SheafEdgeBatch",
+    "SheafGaugeMap",
     "SheafGraph",
+    "build_amg_hierarchy",
+    "fuse_rigid_pairs_to_6dof_gauge",
+    "refresh_amg_metrics",
 ]

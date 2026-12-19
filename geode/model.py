@@ -1,31 +1,38 @@
-"""GEODE 2.0 (GEODE 4 Unified): Graded Hodge-Sheaf 6-DOF SA-AMG & GENERIC Flux Neural Operator.
+"""GEODE 3.0 — Gauge-Equivariant Adaptive-RG Metriplectic Unified 4D Multiphysics Operator.
 
-Unifies Industrial Kerf's non-analytical 4D multiphysics (cloth, volumetric FEM, 1D Cosserat rods,
-6-DOF rigid/fracture equilibrium, coupled PHS Dirac ports, iMPM, Grade-0 8^3 coarse fluid/thermal/
-4D-acoustic bricks, Cross-Grade FSI & vibro-acoustics, and coarse-grained GENERIC SGS turbulence)
-inside ONE ultra-compact (<= 64 KB FP16) structurally invariant .kmdl capsule:
+Unifies Industrial Kerf's entire non-analytical 4D multiphysics surface (cloth, 3D Tet FEM,
+Kirchhoff-Love thin shells, 1D Cosserat rods, 6-DOF SE(3) rigid/Timoshenko fracture equilibrium,
+two-way Dirac ports, implicit MPM elastoplasticity, 1000:1 variable-density multiphase CSF fluid,
+monolithic added-mass saddle-point FSI, 4D vibro-acoustics, multi-step IFT adjoints, and coarse-
+grained Metriplectic turbulence closure) inside ONE ultra-compact (<= 64 KB FP16) structurally
+invariant `.kmdl` v3.0.0 capsule:
 
-    1. Track 1 — 6-DOF Rigid-Body Near-Nullspace SA-AMG:
-       Coarse aggregates (l >= 1) carry dimensionless translation + scaled-rotation stalks
-       B_i = [I_3, -(1/L_c)[p_i - p_c]_x] with independent translational/rotational SPD heads,
-       eliminating (L/h)^2..(L/h)^4 locking on 3D beams, thin shells, and fracture towers.
-    2. Track 2 — Parity-Graded O(3) / Cl_{3,0} Equivariance & True Cellular Sheaf Laplacian:
-       Exact nullspace-preserving normalized Sheaf smoother S_l = P_act - D^{+1/2} delta^T K_tilde M delta D^{+1/2}
-       with universal spectral contraction [0.10, 1.00] on ANY mixed-grade (1/3/6-DOF) Sheaf
-       and exact parity separation under improper reflections det(R) = -1.
-    3. Track 3 — Operator-Adapted Gamblet Smoothed Prolongation:
-       Learned edge-adaptive symmetric smoothed prolongator P_tilde_l = S_{prol,l}(theta) R_l^T
-       preserving exact global SPD (P_tilde_l P_{l+1} P_tilde_l^T >= 0) and O(|E|) sparsity
-       across 10^6x material contrasts and active IPC contact boundaries.
-    4. Track 4 — Operator-Fusion Conditioning:
-       Edge isotropy ratio rho_{perp/par} in [0, 1] bridges isotropic DEC membranes, 1D axial
-       cables, and scalar fluxes seamlessly inside P-LBFGS / PCG / IFT Adjoint solvers.
-    5. Track 5 — Compute-Budget Slimming (`GeodeConfig.spd_core()`):
-       Optional Head-2 momentum & GRU memory bypass for ultra-fast operator-only P-LBFGS/PCG.
-    6. Track 6 — Grade-0 Scalar Fields, Cross-Grade FSI/Vibro-Acoustics & GENERIC SGS Flux Head:
-       Exact Neumann zero-mean projection for closed fluid domains, Cross-Grade normal-flux
-       restriction J_solid = e_0 n^T, and strictly momentum-conserving, discrete-time energy-
-       passive (lambda_max(L_c) <= 2) conservative flux closure for 100x-1000x coarse fluids.
+    Tracks 1–6 (GEODE 2.0 foundation, fully preserved):
+      1. 6-DOF Rigid-Body Near-Nullspace SA-AMG
+      2. Parity-Graded O(3) / Cl_{3,0} True Cellular Sheaf Smoother
+      3. Gamblet Learned Smoothed Prolongation (P_tilde = S_prol R^T)
+      4. Operator-Fusion Conditioning (P-LBFGS / PCG / IFT Adjoint + Unrolled PCG)
+      5. Compute-Budget Slimming (`GeodeConfig.spd_core()`, ~10 KB FP16)
+      6. Grade-0 Scalar Fields, Neumann Zero-Mean Projection & Cross-Grade FSI
+    Tracks 7–10 (GEODE 3.0 architectural leap):
+      7. Native Level-0 6-DOF SE(3) Gauge Bundle + 4-Channel Anisotropic EdgeMLP (Track 7):
+         Fuses rigid (lin, ang) pairs into unified Level-0 `FIBER_RIGID_6DOF` stalks with exact
+         6x6 `D_rigid6` whitening, exact lever-arm SE(3) restriction maps, and an independent
+         rotational smoother channel `w_rot` alongside `(w_par, w_perp, w_prol)`.
+      8. Adaptive Wilsonian RG Depth & Continuous RG Gain Head (Track 8):
+         Replaces fixed 3-level `coarse_gain_logits` with a 41-param scale-invariant `rg_gain_mlp`
+         driving recursive coarsening up to `max_levels=8`, achieving O(N) mesh-independence from
+         N = 10^2 to N = 10^6 with zero retraining.
+      9. Exact 2-Block SPD Schur-Complement Saddle-Point Operator (Track 9):
+         `GeodeSaddlePointOperator` shares ONE weight set theta across primal velocity/solid and
+         dual pressure/Lagrange-multiplier Schur-complement graphs (`P = diag(P_A, P_S) > 0`),
+         giving exact SPD preconditioning for Preconditioned MINRES on monolithic added-mass FSI
+         and near-incompressible mixed FEM without breaking SPD guarantees.
+     10. Full Metriplectic / GENERIC (L, M, e_sgs) Wave-Packet SGS Closure (Track 10):
+         Combines an exact momentum-conserving, Jensen energy-passive gyroscopic vortex-tilting
+         Poisson bracket L = -L^T (SO(3) relative-velocity rotation), dissipative cascade M >= 0
+         into subgrid turbulent energy e_sgs >= 0, and energy-budgeted shear backscatter guaranteeing
+         exact linear momentum conservation and total-energy passivity E_tot^{n+1} <= E_tot^n!
 
 Model-Centric Evolution Policy:
     GEODE is the architectural source of truth. Never freeze or compromise this model's
@@ -36,6 +43,7 @@ Model-Centric Evolution Policy:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -44,7 +52,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from geode.math_utils import robust_scale, safe_unit
+from geode.math_utils import robust_scale, safe_unit, so3_exp, sym_psd_spectral_radius_bound
 from geode.sheaf import (
     EDGE_BENDING,
     EDGE_CONTACT,
@@ -52,7 +60,9 @@ from geode.sheaf import (
     EDGE_ELASTIC,
     EDGE_FSI_COUPLE,
     EDGE_SCALAR_FLUX,
+    EDGE_TIMOSHENKO_6DOF,
     FIBER_DEFORMABLE,
+    FIBER_RIGID_6DOF,
     FIBER_RIGID_ANG,
     FIBER_RIGID_LIN,
     FIBER_ROD_FRAME,
@@ -60,32 +70,38 @@ from geode.sheaf import (
     AmgHierarchy,
     AmgLevel,
     SheafEdgeBatch,
+    SheafGaugeMap,
     SheafGraph,
     prolongate_vec,
     restrict_vec,
     stalk_lane_mask,
 )
 
-# Exact parity-graded O(3)-invariant scalar feature dimensions for GEODE 2.0.
-GEODE_NODE_SCALARS = 24
-GEODE_EDGE_SCALARS = 14
+# Exact parity-graded O(3)-invariant scalar feature dimensions for GEODE 3.0.
+GEODE_NODE_SCALARS = 26
+GEODE_EDGE_SCALARS = 17
+GEODE_RG_GAIN_SCALARS = 3
+GEODE_SGS_SCALARS = 6
 
 
 @dataclass
 class GeodeConfig:
-    """Configuration for the scalable GEODE 2.0 family (Nano / SPD-Core / Core / Pro) + ablations."""
+    """Configuration for the scalable GEODE 3.0 family (Nano / SPD-Core / Core / Pro) + ablations."""
 
     hidden_node: int = 64  # Nano=32, SPD-Core=48, Core=64, Pro=96
     hidden_edge: int = 24  # Nano=16, SPD-Core=20, Core=24, Pro=32
     mem_dim: int = 8  # Nano=4, SPD-Core=0, Core=8, Pro=16 (pure O(3)-invariant scalar GRU memory)
-    num_levels: int = 3  # Nano/SPD-Core/Core=3, Pro=4
-    coarse_poly_order: int = 5  # Coarsest-level symmetric Horner SPD order (N <= 16)
+    num_levels: int = 3  # Fixed fallback depth when adaptive_levels=False
+    max_levels: int = 8  # Track 8: Adaptive RG maximum hierarchy depth (covers N up to 10^6+)
+    min_coarse_nodes: int = 12  # Track 8: Adaptive coarsening stop threshold
+    coarse_poly_order: int = 5  # Coarsest-level symmetric Horner SPD polynomial order
     spd_floor: float = 0.05  # Strict minimum eigenvalue eps_min > 0 of P_theta
     edge_gain_max: float = 0.45  # Spectral stability bound keeping S_l in [0.10, 1.00]
     prol_gain_max: float = 0.35  # Spectral stability bound keeping S_{prol,l} in [0.30, 1.00]
     momentum_max_ratio: float = 0.75  # Guarantees <g, dq> <= -(1 - eta) <g, P_theta g> < 0
+    sgs_rev_max_angle: float = 0.35  # Track 10: Max reversible gyroscopic rotation angle (rad)
 
-    # Paper & research ablation switches (all True for full GEODE 2.0 Core/Pro/Nano)
+    # Research & paper ablation switches (all True for full GEODE 3.0 Core/Pro/Nano)
     use_multigrid: bool = True
     use_6dof_coarse: bool = True  # Track 1: 6-DOF rigid-body near-nullspace SA-AMG
     use_true_sheaf: bool = True  # Track 2: Exact nullspace-preserving Cellular Sheaf Laplacian
@@ -96,42 +112,49 @@ class GeodeConfig:
     use_scalar_memory: bool = True
     use_momentum_head: bool = True
     use_rank_spd_basis: bool = True
-    use_sgs_flux_head: bool = True  # Track 6: GENERIC conservative flux SGS closure head
+    use_sgs_flux_head: bool = True  # Track 6/10: Metriplectic conservative-flux SGS closure head
+    # GEODE 3.0 architectural leap switches (Tracks 7–10)
+    use_native_6dof_gauge: bool = True  # Track 7A: Level-0 native 6-DOF SE(3) gauge bundle fusion
+    use_anisotropic_rot_weight: bool = True  # Track 7B: Independent rotational smoother weight w_rot
+    adaptive_levels: bool = True  # Track 8: Recursive Wilsonian RG depth up to max_levels
+    use_continuous_rg_gain: bool = True  # Track 8: Continuous RG gain MLP (3 -> 8 -> 1)
+    use_metriplectic_sgs: bool = True  # Track 10: Reversible Poisson bracket L + e_sgs backscatter
 
     @classmethod
     def nano(cls) -> "GeodeConfig":
-        return cls(hidden_node=32, hidden_edge=16, mem_dim=4, num_levels=3)
+        return cls(hidden_node=32, hidden_edge=16, mem_dim=4, num_levels=3, max_levels=8)
 
     @classmethod
     def spd_core(cls) -> "GeodeConfig":
-        """Track 5 slim operator-only preset for ultra-fast Hybrid P-LBFGS / PCG / IFT Adjoint."""
+        """Track 5 slim operator-only preset for ultra-fast Hybrid P-LBFGS / PCG / MINRES / IFT."""
         return cls(
             hidden_node=48,
             hidden_edge=20,
             mem_dim=0,
             num_levels=3,
+            max_levels=8,
             use_scalar_memory=False,
             use_momentum_head=False,
         )
 
     @classmethod
     def core(cls) -> "GeodeConfig":
-        return cls(hidden_node=64, hidden_edge=24, mem_dim=8, num_levels=3)
+        return cls(hidden_node=64, hidden_edge=24, mem_dim=8, num_levels=3, max_levels=8)
 
     @classmethod
     def pro(cls) -> "GeodeConfig":
-        return cls(hidden_node=96, hidden_edge=32, mem_dim=16, num_levels=4)
+        return cls(hidden_node=96, hidden_edge=32, mem_dim=16, num_levels=4, max_levels=8)
 
 
 @dataclass
 class GeodeStepState:
     """Per-iteration rolling optimization state carried across solver iterations."""
 
-    prev_g_tilde: Optional[Tensor] = None  # (N, 3) whitened gradient at k-1
-    prev_s1_tilde: Optional[Tensor] = None  # (N, 3) applied whitened step at k-1
-    prev_s2_tilde: Optional[Tensor] = None  # (N, 3) applied whitened step at k-2
-    prev_r_trunc_tilde: Optional[Tensor] = None  # (N, 3) whitened DAT/CCD rejected step at k-1
-    prev_trunc_ratio: Optional[Tensor] = None  # (N,) fraction of step removed by DAT/CCD
+    prev_g_tilde: Optional[Tensor] = None  # (N_0, d_0) whitened gradient at k-1 (in gauge/level0 layout)
+    prev_s1_tilde: Optional[Tensor] = None  # (N_0, d_0) applied whitened step at k-1
+    prev_s2_tilde: Optional[Tensor] = None  # (N_0, d_0) applied whitened step at k-2
+    prev_r_trunc_tilde: Optional[Tensor] = None  # (N_0, d_0) whitened DAT/CCD rejected step at k-1
+    prev_trunc_ratio: Optional[Tensor] = None  # (N_0,) fraction of step removed by DAT/CCD
     mem_levels: list[Optional[Tensor]] = field(default_factory=list)  # per-level scalar h_l
 
 
@@ -140,30 +163,30 @@ class _LevelOperatorCache:
     """Frozen linear operator coefficients at level l for exact global SPD application."""
 
     level: AmgLevel
-    # Symmetric anisotropic smoothing filter S_l & Gamblet prolongation smoother S_{prol,l}
     edge_w_par: Tensor  # (E,)
     edge_w_perp: Tensor  # (E,)
+    edge_w_rot: Tensor  # (E,) Track 7B independent rotational weight on 6-DOF edges
     edge_w_prol: Tensor  # (E,)
-    edge_k_norm: Tensor  # (E,) normalized edge stiffness k_tilde_e (true sheaf) or raw k_e (legacy)
+    edge_k_norm: Tensor  # (E,) normalized edge stiffness k_tilde_e (true sheaf) or raw k_e
     edge_norm_scale: Tensor  # (E,) dimensionless feature scale
-    inv_sqrt_deg: Tensor  # (N_l,) legacy scalar d_i^{-1/2} (used only when use_true_sheaf=False)
+    inv_sqrt_deg: Tensor  # (N_l,) legacy scalar d_i^{-1/2}
     # Spectral-Split local SPD weights:
     c_diag0_pol: Tensor  # (N_l,) > 0 (polar / scalar / fine 3-DOF)
-    c_diag0_rot: Tensor  # (N_l,) > 0 (rotational block on 6-DOF coarse levels)
+    c_diag0_rot: Tensor  # (N_l,) > 0 (rotational block on 6-DOF levels)
     c_smooth0: Tensor  # (N_l,) >= 0
     c_rank: Tensor  # (N_l, 4) >= 0
     u_basis: Tensor  # (N_l, 4, d_l) unit vectors
     coarse_gain: Tensor  # learned positive scalar tensor gamma_{l+1} > 0
-    # Head-2 momentum vector at level 0
-    d_mom: Optional[Tensor] = None  # (N_l, 3)
+    d_mom: Optional[Tensor] = None  # (N_l, d_l) Head-2 momentum vector at level 0
 
 
 def _fiber_parity_group(fiber_kind: Tensor) -> Tensor:
-    """Map fiber_kind -> parity group: 0=scalar (Grade 0), 1=polar (Grade 1), 2=axial (Grade 2)."""
+    """Map fiber_kind -> parity group: 0=scalar, 1=polar, 2=axial, 3=native 6-DOF (polar+axial)."""
     out = torch.ones_like(fiber_kind)
     out = torch.where(fiber_kind == FIBER_SCALAR_FIELD, torch.zeros_like(out), out)
     is_ax = (fiber_kind == FIBER_RIGID_ANG) | (fiber_kind == FIBER_ROD_FRAME)
     out = torch.where(is_ax, torch.full_like(out, 2), out)
+    out = torch.where(fiber_kind == FIBER_RIGID_6DOF, torch.full_like(out, 3), out)
     return out
 
 
@@ -189,19 +212,7 @@ def _compute_sheaf_edge_normalization(
     dtype: torch.dtype,
     device: torch.device,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Compute (edge_k_norm, edge_norm_scale, inv_sqrt_deg) for exact spectral bound lambda <= 2.
-
-    When `use_true_sheaf=True`:
-        K_{F,v} = sum_{e ni v} k_e J_{v<=e}^T J_{v<=e}
-        B_v     = D_v^{+1/2} K_{F,v} D_v^{+1/2}
-        rho_v   = lambda_max(B_v)
-        k_tilde_e = k_e / max(rho_src, rho_dst, 1e-12)
-    Guarantees BOTH:
-      1. Exact universal spectral bound: 0 <= D^{+1/2} delta^T K_tilde delta D^{+1/2} <= 2 I
-         on ANY mixed-grade (1/3/6-DOF) Sheaf graph with arbitrary 10^8x stiffness contrast.
-      2. Exact physical nullspace preservation: u in ker(delta) => S(D^{1/2} u) = D^{1/2} u
-         (exact rigid-body & constant-pressure mode preservation with eigenvalue 1.0!).
-    """
+    """Compute (edge_k_norm, edge_norm_scale, inv_sqrt_deg) for exact spectral bound lambda <= 2."""
     edges = level.edges
     N = level.num_nodes
     d = level.dof_dim
@@ -219,7 +230,6 @@ def _compute_sheaf_edge_normalization(
     if not use_true_sheaf or level.D_inv_sqrt is None:
         return w, edge_norm_scale, inv_sqrt_deg
 
-    # Assemble exact physical Sheaf degree blocks K_{F,v} = sum k_e J_v^T J_v (N, d, d)
     K_deg = torch.zeros((N, d, d), dtype=dtype, device=device)
     if edges.J_src is not None:
         jtj_s = torch.bmm(edges.J_src.transpose(-1, -2), edges.J_src) * w[:, None, None]
@@ -242,7 +252,7 @@ def _compute_sheaf_edge_normalization(
     D_inv = level.D_inv_sqrt
     B_v = torch.bmm(D_inv, torch.bmm(K_deg, D_inv))
     B_v = 0.5 * (B_v + B_v.transpose(-1, -2))
-    rho = torch.linalg.eigvalsh(B_v)[..., -1].clamp_min(1e-12)  # exact spectral radius lambda_max(B_v)
+    rho = sym_psd_spectral_radius_bound(B_v, squarings=5).clamp_min(1e-12)
     rho_edge = torch.maximum(rho[edges.src], rho[edges.dst]).clamp_min(1e-12)
     edge_k_norm = w / rho_edge
     return edge_k_norm, edge_norm_scale, inv_sqrt_deg
@@ -289,7 +299,6 @@ def _anisotropic_neighbor_summary(
     if use_anisotropic and is_spatial.any():
         diff_par = torch.zeros_like(diff)
         diff_perp = torch.zeros_like(diff)
-        # Spatial edges: split polar top-3 along edge_dir; keep axial bottom-3 (if d_e==6) transverse
         d_pol = diff[:, :3]
         proj_pol = (d_pol * e_hat).sum(dim=-1, keepdim=True) * e_hat
         sp_mask = is_spatial.unsqueeze(-1).to(v.dtype)
@@ -322,6 +331,7 @@ def _apply_symmetric_sheaf_filter(
     level: AmgLevel,
     w_par: Tensor,
     w_perp: Tensor,
+    w_rot: Tensor,
     edge_k_norm: Tensor,
     inv_sqrt_deg: Tensor,
     use_anisotropic: bool,
@@ -329,7 +339,7 @@ def _apply_symmetric_sheaf_filter(
 ) -> Tensor:
     """Apply exact symmetric normalized Cellular Sheaf smoother S_l = P_act - L_F.
 
-    Because 0 <= w_par, w_perp <= w_max < 0.5 and 0 <= L_hat <= 2 P_act, S_l is strictly
+    Because 0 <= w_par, w_perp, w_rot <= w_max < 0.5 and 0 <= L_hat <= 2 P_act, S_l is strictly
     symmetric positive definite on the active subspace with eigenvalues in [1 - 2*w_max, 1.0]
     on ANY mixed-grade (1/3/6-DOF) Sheaf graph and preserves exact rigid-body / constant nullspaces!
     """
@@ -368,19 +378,23 @@ def _apply_symmetric_sheaf_filter(
         sp_m = is_spatial.unsqueeze(-1).to(v.dtype)
         wp = w_par.unsqueeze(-1)
         wt = w_perp.unsqueeze(-1)
+        wr = w_rot.unsqueeze(-1)
         b_pol = b_v[:, :3]
         b_par = (b_pol * e_hat).sum(dim=-1, keepdim=True) * e_hat
         b_perp = b_pol - b_par
         mb_pol_aniso = wp * b_par + wt * b_perp
         mb_pol = sp_m * mb_pol_aniso + (1.0 - sp_m) * (wp * b_pol)
         if d_e > 3:
-            # Rotational block of 6D coarse edge uses symmetric isotropic weight
-            mb_rot = (sp_m * wt + (1.0 - sp_m) * wp) * b_v[:, 3:]
+            # Track 7B: Independent rotational channel w_rot on 6-DOF edges!
+            mb_rot = wr * b_v[:, 3:]
             mb = torch.cat([mb_pol, mb_rot], dim=-1)
         else:
             mb = mb_pol
     else:
-        mb = w_par.unsqueeze(-1) * b_v
+        if d_e > 3:
+            mb = torch.cat([w_par.unsqueeze(-1) * b_v[:, :3], w_rot.unsqueeze(-1) * b_v[:, 3:]], dim=-1)
+        else:
+            mb = w_par.unsqueeze(-1) * b_v
 
     w_mb = k_scale * mb
     lap_raw = _apply_jt_scatter(edges.J_src, w_mb, edges.src, N, d) - _apply_jt_scatter(
@@ -427,15 +441,12 @@ def _apply_local_spd(
 
 
 class GeodeLinearOperator:
-    """Frozen, exact global Symmetric Positive-Definite (SPD) Graded SA-AMG operator.
+    """Frozen, exact global Symmetric Positive-Definite (SPD) Adaptive-RG SE(3)-Gauge SA-AMG operator.
 
-    At every level l:
-        P_l(v) = eps * P_act v + (1 - eps) M_l v
-               + Phi_l [ P_{diag,l}(Phi_l v)
-                       + S_l ( P_{smooth,l}(S_l Phi_l v)
-                             + gamma_{l+1} S_{prol,l} R_l^T P_{l+1}(R_l S_{prol,l} S_l Phi_l v) ) ]
-    Strictly symmetric (<u, P v> == <v, P u>) and strictly positive definite (<v, P v> > 0 on
-    active free subspace) for EVERY finite weight tensor theta!
+    Transparently wraps both native 3-DOF/6-DOF graphs and split-rigid graphs fused via an
+    exact orthogonal `SheafGaugeMap` (`P_ext = E^T D^{-1/2} P_gauge D^{-1/2} E`), guaranteeing
+    exact global symmetry (<u, P v> == <v, P u>) and strict positivity (<v, P v> > 0) for EVERY
+    finite weight tensor theta and ANY adaptive hierarchy depth L!
     """
 
     def __init__(
@@ -445,14 +456,22 @@ class GeodeLinearOperator:
         D_inv_sqrt: Tensor,
         R6_inv_sqrt: Optional[Tensor],
         caches: list[_LevelOperatorCache],
+        gauge_map: Optional[SheafGaugeMap] = None,
     ) -> None:
         self.solver = solver
         self.graph = graph
         self.D_inv_sqrt = D_inv_sqrt
         self.R6_inv_sqrt = R6_inv_sqrt
         self.caches = caches
+        self.gauge_map = gauge_map
 
     def apply_whitened(self, v_tilde: Tensor) -> Tensor:
+        if (
+            self.gauge_map is not None
+            and v_tilde.shape[-1] == 3
+            and v_tilde.shape[0] == self.gauge_map.num_ext_nodes
+        ):
+            return self.gauge_map.unpack(self._apply_level(0, self.gauge_map.pack(v_tilde)))
         return self._apply_level(0, v_tilde)
 
     @staticmethod
@@ -523,6 +542,7 @@ class GeodeLinearOperator:
                     lvl,
                     cache.edge_w_par,
                     cache.edge_w_perp,
+                    cache.edge_w_rot,
                     cache.edge_k_norm,
                     cache.inv_sqrt_deg,
                     cfg.use_anisotropic_edge,
@@ -547,6 +567,7 @@ class GeodeLinearOperator:
                     lvl,
                     cache.edge_w_par,
                     cache.edge_w_perp,
+                    cache.edge_w_rot,
                     cache.edge_k_norm,
                     cache.inv_sqrt_deg,
                     cfg.use_anisotropic_edge,
@@ -559,6 +580,7 @@ class GeodeLinearOperator:
                 lvl,
                 cache.edge_w_par,
                 cache.edge_w_perp,
+                cache.edge_w_rot,
                 cache.edge_k_norm,
                 cache.inv_sqrt_deg,
                 cfg.use_anisotropic_edge,
@@ -577,11 +599,11 @@ class GeodeLinearOperator:
             )
             if cfg.use_multigrid and lvl_idx + 1 < len(self.caches):
                 next_lvl = self.caches[lvl_idx + 1].level
-                # Track 3: Gamblet learned smoothed prolongation P_tilde = S_prol R^T, R_tilde = R S_prol
                 if cfg.use_smoothed_prolongation and lvl.edges.num_edges > 0:
                     sv_prol = _apply_symmetric_sheaf_filter(
                         sv,
                         lvl,
+                        cache.edge_w_prol,
                         cache.edge_w_prol,
                         cache.edge_w_prol,
                         cache.edge_k_norm,
@@ -595,6 +617,7 @@ class GeodeLinearOperator:
                     u_prol = _apply_symmetric_sheaf_filter(
                         u_tent,
                         lvl,
+                        cache.edge_w_prol,
                         cache.edge_w_prol,
                         cache.edge_w_prol,
                         cache.edge_k_norm,
@@ -612,6 +635,7 @@ class GeodeLinearOperator:
                 lvl,
                 cache.edge_w_par,
                 cache.edge_w_perp,
+                cache.edge_w_rot,
                 cache.edge_k_norm,
                 cache.inv_sqrt_deg,
                 cfg.use_anisotropic_edge,
@@ -637,17 +661,61 @@ class GeodeLinearOperator:
         out[active_zm, 0] = out[active_zm, 0] - mean_val
         return out
 
+    def whiten_grad(self, r_phys: Tensor) -> Tensor:
+        """Map physical force `(N_ext, 3)` -> operator whitened gauge space `D_g^{-1/2} E r`."""
+        if self.gauge_map is not None and r_phys.shape[-1] == 3 and r_phys.shape[0] == self.gauge_map.num_ext_nodes:
+            r_g = self.gauge_map.pack_force(r_phys)
+            lvl0 = self.caches[0].level
+            assert lvl0.D_inv_sqrt is not None
+            return self._bmv(lvl0.D_inv_sqrt, r_g)
+        return self.graph.whiten_grad(r_phys, self.D_inv_sqrt, self.R6_inv_sqrt)
+
+    def unwhiten_disp(self, z_tilde: Tensor) -> Tensor:
+        """Exact adjoint map from operator whitened gauge space -> physical displacement `E^T D_g^{-1/2} z`."""
+        if self.gauge_map is not None and z_tilde.shape[-1] == 6 and z_tilde.shape[0] == self.gauge_map.num_gauge_nodes:
+            lvl0 = self.caches[0].level
+            assert lvl0.D_inv_sqrt is not None
+            z_g = self._bmv(lvl0.D_inv_sqrt, z_tilde)
+            return self.gauge_map.unpack_disp(z_g)
+        return self.graph.unwhiten_disp(z_tilde, self.D_inv_sqrt, self.R6_inv_sqrt)
+
     def apply_physical(self, r_phys: Tensor) -> Tensor:
-        """Apply exact physical SPD preconditioner z = Pi_0 D^{-1/2} P_theta(D^{-1/2} Pi_0 r)."""
+        """Apply exact physical SPD preconditioner z = Pi_0 E^T D_g^{-1/2} P_theta(D_g^{-1/2} E Pi_0 r)."""
         r_proj = self._project_zero_mean(r_phys)
-        r_tilde = self.graph.whiten_grad(r_proj, self.D_inv_sqrt, self.R6_inv_sqrt)
-        z_tilde = self.apply_whitened(r_tilde)
-        z_phys = self.graph.unwhiten_disp(z_tilde, self.D_inv_sqrt, self.R6_inv_sqrt)
+        r_tilde = self.whiten_grad(r_proj)
+        z_tilde = self._apply_level(0, r_tilde)
+        z_phys = self.unwhiten_disp(z_tilde)
         return self._project_zero_mean(z_phys)
 
 
+class GeodeSaddlePointOperator:
+    """Track 9 — Exact Elman–Silvester–Wathen / Port-Hamiltonian 2-Block SPD Saddle-Point Preconditioner.
+
+    For coupled indefinite saddle-point systems:
+        [ A    B^T ] [ u ]   [ f ]
+        [ B   -C   ] [ p ] = [ g ]
+    (monolithic added-mass FSI, near-incompressible mixed FEM, closed-loop KKT), shares ONE
+    GEODE parameter set theta across both primal (`P_A ≈ A^{-1}`) and dual Schur-complement
+    (`P_S ≈ (C + B diag(A)^{-1} B^T)^{-1}`) SPD operators:
+        P_theta = diag(P_A(theta), P_S(theta)) = P_theta^T > 0.
+    Strictly SPD on the active product space — guaranteed admissible for Preconditioned MINRES!
+    """
+
+    def __init__(self, op_primal: GeodeLinearOperator, op_dual: GeodeLinearOperator) -> None:
+        self.op_primal = op_primal
+        self.op_dual = op_dual
+        self.op_A = op_primal
+        self.op_S = op_dual
+
+    def apply_block_spd(self, r_primal: Tensor, r_dual: Tensor) -> tuple[Tensor, Tensor]:
+        return self.op_primal.apply_physical(r_primal), self.op_dual.apply_physical(r_dual)
+
+    def apply_physical(self, r_primal: Tensor, r_dual: Tensor) -> tuple[Tensor, Tensor]:
+        return self.apply_block_spd(r_primal, r_dual)
+
+
 class GeodeSolver(nn.Module):
-    """GEODE 2.0 unified 4D multiphysics Graded Hodge-Sheaf SPD operator & GENERIC SGS closure."""
+    """GEODE 3.0 unified 4D Gauge-Equivariant Adaptive-RG Metriplectic Neural Operator."""
 
     def __init__(self, cfg: Optional[GeodeConfig] = None) -> None:
         super().__init__()
@@ -656,16 +724,16 @@ class GeodeSolver(nn.Module):
         he = self.cfg.hidden_edge
         dm = self.cfg.mem_dim if self.cfg.use_scalar_memory else 0
 
-        # Symmetric, parity-graded O(3)-invariant EdgeMLP: outputs (w_par, w_perp, w_prol)
+        # Track 7B: Symmetric, parity-graded O(3)-invariant 4-channel EdgeMLP: (w_par, w_perp, w_rot, w_prol)
         self.edge_mlp = nn.Sequential(
             nn.Linear(GEODE_EDGE_SCALARS, he),
             nn.SiLU(),
             nn.Linear(he, he),
             nn.SiLU(),
-            nn.Linear(he, 3),  # (w_par, w_perp, w_prol)
+            nn.Linear(he, 4),
         )
 
-        # Shared multiscale parity-graded O(3)-invariant NodeMLP (RG weight sharing across levels)
+        # Shared multiscale parity-graded O(3)-invariant NodeMLP (Wilsonian RG weight sharing)
         node_in = GEODE_NODE_SCALARS + dm
         self.node_enc = nn.Sequential(
             nn.Linear(node_in, hn),
@@ -682,29 +750,38 @@ class GeodeSolver(nn.Module):
         else:
             self.mom_head = None
 
-        # Head 3 (Track 6 — GENERIC Conservative Flux SGS closure for 100x-1000x coarse 3D fluids)
-        # Takes 4 O(3)-invariant edge shear/strain scalars -> strictly positive flux diffusivity c_e >= 0
-        if self.cfg.use_sgs_flux_head:
-            self.sgs_flux_head: Optional[nn.Sequential] = nn.Sequential(
-                nn.Linear(4, max(he // 2, 8)),
+        # Track 8: Continuous RG Coarse-Gain MLP (3 -> 8 -> 1, 41 params) supporting ANY adaptive depth L!
+        if self.cfg.use_multigrid and self.cfg.use_continuous_rg_gain:
+            self.rg_gain_mlp: Optional[nn.Sequential] = nn.Sequential(
+                nn.Linear(GEODE_RG_GAIN_SCALARS, 8),
                 nn.SiLU(),
-                nn.Linear(max(he // 2, 8), 1),
+                nn.Linear(8, 1),
+            )
+            self.coarse_gain_logits: Optional[nn.Parameter] = None
+        elif self.cfg.use_multigrid:
+            self.rg_gain_mlp = None
+            n_coarse_gains = max(self.cfg.max_levels - 1, self.cfg.num_levels - 1, 1)
+            self.coarse_gain_logits = nn.Parameter(torch.full((n_coarse_gains,), 0.30))
+        else:
+            self.rg_gain_mlp = None
+            self.coarse_gain_logits = None
+
+        # Track 10: Metriplectic / GENERIC (L, M, e_sgs) Wave-Packet SGS Closure Head
+        # 6 O(3)-invariant edge scalars -> (nu_diss, theta_rev, backscatter_gate)
+        if self.cfg.use_sgs_flux_head:
+            hs = max(he // 2, 8)
+            self.sgs_flux_head: Optional[nn.Sequential] = nn.Sequential(
+                nn.Linear(GEODE_SGS_SCALARS, hs),
+                nn.SiLU(),
+                nn.Linear(hs, 3),
             )
         else:
             self.sgs_flux_head = None
 
-        n_coarse_gains = max(self.cfg.num_levels - 1, 1) if self.cfg.use_multigrid else 0
-        if n_coarse_gains > 0:
-            self.coarse_gain_logits: Optional[nn.Parameter] = nn.Parameter(
-                torch.full((n_coarse_gains,), 0.30)
-            )
-        else:
-            self.coarse_gain_logits = None
-
         n_poly = self.cfg.coarse_poly_order if self.cfg.use_multigrid else 0
         if n_poly > 0:
             self.coarse_poly_logits: Optional[nn.Parameter] = nn.Parameter(
-                torch.full((n_poly,), 0.40)
+                torch.tensor([-0.4 - 0.6 * k for k in range(n_poly)], dtype=torch.float32)
             )
         else:
             self.coarse_poly_logits = None
@@ -719,19 +796,23 @@ class GeodeSolver(nn.Module):
         self._init_near_spectral_jacobi()
 
     def _init_near_spectral_jacobi(self) -> None:
-        """Initialize as a well-calibrated Phi-gated 6-DOF Gamblet SA-AMG V-cycle."""
+        """Initialize as a well-calibrated Phi-gated 6-DOF SE(3)-Gauge Gamblet Adaptive-RG V-cycle."""
         with torch.no_grad():
             nn.init.zeros_(self.edge_mlp[-1].weight)
-            # w_par ~= 0.30, w_perp ~= 0.30, w_prol ~= 0.14 (gentle initial Gamblet smoothing)
-            self.edge_mlp[-1].bias.copy_(torch.tensor([0.70, 0.70, -0.40]))
+            # w_par ~= 0.30, w_perp ~= 0.30, w_rot ~= 0.27, w_prol ~= 0.14
+            self.edge_mlp[-1].bias.copy_(torch.tensor([0.70, 0.70, 0.45, -0.40]))
             nn.init.normal_(self.spd_head.weight, std=0.02)
             self.spd_head.bias.copy_(torch.tensor([-0.45, -0.35, -3.0, -3.0, -3.5, -3.0, -0.45]))
             if self.mom_head is not None:
                 nn.init.zeros_(self.mom_head.weight)
                 nn.init.zeros_(self.mom_head.bias)
+            if self.rg_gain_mlp is not None:
+                nn.init.zeros_(self.rg_gain_mlp[-1].weight)
+                nn.init.constant_(self.rg_gain_mlp[-1].bias, 0.30)
             if self.sgs_flux_head is not None:
                 nn.init.normal_(self.sgs_flux_head[-1].weight, std=0.02)
-                nn.init.constant_(self.sgs_flux_head[-1].bias, -2.5)
+                # [diss_logit=-2.2 (gentle initial viscosity), rev_logit=0.0 (near-0 initial gyro), bs_logit=-2.5]
+                self.sgs_flux_head[-1].bias.copy_(torch.tensor([-2.2, 0.0, -2.5]))
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -745,8 +826,8 @@ class GeodeSolver(nn.Module):
         g_tilde: Tensor,
         s_rob: Tensor,
         lvl_frac: float,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-        """Compute symmetric, parity-graded O(3)-invariant edge weights (w_par, w_perp, w_prol)."""
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Compute symmetric, parity-graded O(3)-invariant edge weights (w_par, w_perp, w_rot, w_prol)."""
         edges = level.edges
         dtype = g_tilde.dtype
         device = g_tilde.device
@@ -755,7 +836,7 @@ class GeodeSolver(nn.Module):
         )
         if edges.num_edges == 0:
             z = torch.empty(0, dtype=dtype, device=device)
-            return z, z, z, edge_k_norm, edge_norm_scale, inv_sqrt_deg
+            return z, z, z, z, edge_k_norm, edge_norm_scale, inv_sqrt_deg
 
         gi = g_tilde[edges.src]
         gj = g_tilde[edges.dst]
@@ -766,9 +847,6 @@ class GeodeSolver(nn.Module):
         li = torch.log((gi_n.squeeze(-1) + 1e-12 * s_rob) / s_rob).clamp(-10.0, 10.0)
         lj = torch.log((gj_n.squeeze(-1) + 1e-12 * s_rob) / s_rob).clamp(-10.0, 10.0)
 
-        # Strictly parity-safe cosine similarity under improper reflections det(R) = -1:
-        #   - On 6-DOF levels: gi_pol.gj_pol + gi_ax.gj_ax is strictly O(3)-invariant!
-        #   - On 3-DOF levels: only dot same-parity endpoints; cross-grade scalar-polar gets 0.
         assert level.fiber_kind is not None
         p_src = _fiber_parity_group(level.fiber_kind[edges.src])
         p_dst = _fiber_parity_group(level.fiber_kind[edges.dst])
@@ -776,6 +854,8 @@ class GeodeSolver(nn.Module):
         either_sc = (p_src == 0) | (p_dst == 0)
         raw_cos = (gi_hat * gj_hat).sum(dim=-1).clamp(-1.0, 1.0)
         if level.dof_dim == 6:
+            # On 6-DOF levels, lanes [0:3] are polar & [3:6] are axial => dot is strictly O(3)-invariant
+            # for ALL non-scalar pairs (polar, axial, 6-DOF)! Only zero cross-grade scalar<->solid.
             cos_g = torch.where(either_sc & (~same_p), torch.zeros_like(raw_cos), raw_cos)
         else:
             cos_g = torch.where(
@@ -784,15 +864,14 @@ class GeodeSolver(nn.Module):
                 torch.where(either_sc, torch.zeros_like(raw_cos), raw_cos.abs()),
             )
 
-        # Strictly O(3)-invariant & endpoint-symmetric axis alignment
         ek = edges.edge_kind
         is_sc_flux = ek == EDGE_SCALAR_FLUX
         is_fsi = ek == EDGE_FSI_COUPLE
+        is_timo = ek == EDGE_TIMOSHENKO_6DOF
         diff_pol = gj[:, :3] - gi[:, :3]
         diff_pol_hat, _ = safe_unit(diff_pol, eps=eps_u)
         align_spatial = (diff_pol_hat * edges.edge_dir).sum(dim=-1).abs().clamp(0.0, 1.0)
         if is_fsi.any():
-            # On Cross-Grade FSI edges, use |g_solid_hat . n_e| (symmetric under src<->dst!)
             src_is_sc = p_src == 0
             g_pol_end = torch.where(src_is_sc.unsqueeze(-1), gj[:, :3], gi[:, :3])
             g_pol_hat, _ = safe_unit(g_pol_end, eps=eps_u)
@@ -806,6 +885,22 @@ class GeodeSolver(nn.Module):
             edges.iso_ratio.clamp(0.0, 1.0)
             if edges.iso_ratio is not None
             else torch.full_like(cos_g, 0.5)
+        )
+
+        # GEODE 3.0 Track 7B: dimensionless rotational stiffness ratio & transverse anisotropy
+        if edges.stiffness_rot is not None:
+            l2 = edges.rest_len.clamp_min(1e-4).pow(2)
+            rot_ratio_raw = (edges.stiffness_rot.clamp_min(0.0) / (edges.stiffness.clamp_min(1e-12) * l2)).clamp(
+                0.0, 1e3
+            )
+            rot_stiff_feat = torch.log1p(rot_ratio_raw) / 7.0
+        else:
+            rot_stiff_feat = torch.zeros_like(cos_g)
+
+        aniso_feat = (
+            edges.edge_aniso.clamp(0.0, 1.0)
+            if edges.edge_aniso is not None
+            else torch.zeros_like(cos_g)
         )
 
         edge_feats = torch.stack(
@@ -824,6 +919,10 @@ class GeodeSolver(nn.Module):
                 (ek == EDGE_COUPLING).to(dtype),
                 is_sc_flux.to(dtype),
                 is_fsi.to(dtype),
+                # GEODE 3.0 extensions [14..17]
+                is_timo.to(dtype),
+                rot_stiff_feat,
+                aniso_feat,
             ],
             dim=-1,
         )
@@ -832,18 +931,51 @@ class GeodeSolver(nn.Module):
         gain = self.cfg.edge_gain_max
         w_par = gain * torch.sigmoid(raw[:, 0])
         w_perp = gain * torch.sigmoid(raw[:, 1])
+        w_rot = (
+            gain * torch.sigmoid(raw[:, 2])
+            if self.cfg.use_anisotropic_rot_weight
+            else w_perp
+        )
         w_prol = (
-            self.cfg.prol_gain_max * torch.sigmoid(raw[:, 2])
+            self.cfg.prol_gain_max * torch.sigmoid(raw[:, 3])
             if self.cfg.use_smoothed_prolongation
             else torch.zeros_like(w_par)
         )
-        return w_par, w_perp, w_prol, edge_k_norm, edge_norm_scale, inv_sqrt_deg
+        return w_par, w_perp, w_rot, w_prol, edge_k_norm, edge_norm_scale, inv_sqrt_deg
+
+    def _compute_coarse_gain(
+        self,
+        lvl_idx: int,
+        lvl_frac: float,
+        n_fine: int,
+        n_coarse: int,
+        mean_stiff: Tensor,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> Tensor:
+        """Track 8 — Continuous scale-invariant RG coarse gain gamma_{l+1} > 0."""
+        if self.rg_gain_mlp is not None:
+            ratio_log = math.log(max(float(n_fine) / float(max(n_coarse, 1)), 1.0)) / 3.0
+            rg_in = torch.stack(
+                [
+                    torch.tensor(lvl_frac, dtype=dtype, device=device),
+                    torch.tensor(ratio_log, dtype=dtype, device=device),
+                    mean_stiff.to(dtype).clamp(0.0, 1.0),
+                ]
+            ).unsqueeze(0)
+            return F.softplus(self.rg_gain_mlp(rg_in).squeeze())
+        if self.coarse_gain_logits is not None and self.coarse_gain_logits.numel() > 0:
+            idx = min(lvl_idx, self.coarse_gain_logits.numel() - 1)
+            return F.softplus(self.coarse_gain_logits[idx])
+        return torch.zeros((), dtype=dtype, device=device)
 
     def _build_level_cache(
         self,
         lvl_idx: int,
         num_levels: int,
+        n_level0: int,
         level: AmgLevel,
+        next_level: Optional[AmgLevel],
         g_tilde: Tensor,
         s1_tilde: Tensor,
         s2_tilde: Tensor,
@@ -854,7 +986,7 @@ class GeodeSolver(nn.Module):
         s_rob: Tensor,
         iteration: int,
     ) -> tuple[_LevelOperatorCache, Optional[Tensor]]:
-        """Compute parity-graded O(3)-invariant node features, SPD basis, and updated memory."""
+        """Compute parity-graded O(3)-invariant node features, SPD basis, RG gain, and memory."""
         N = level.num_nodes
         d = level.dof_dim
         dtype = g_tilde.dtype
@@ -862,7 +994,7 @@ class GeodeSolver(nn.Module):
         lvl_frac = float(lvl_idx) / float(max(num_levels - 1, 1))
         eps_s = 1e-12 * s_rob
 
-        w_par, w_perp, w_prol, edge_k_norm, edge_norm_scale, inv_sqrt_deg = (
+        w_par, w_perp, w_rot, w_prol, edge_k_norm, edge_norm_scale, inv_sqrt_deg = (
             self._extract_level_edge_weights(level, g_tilde, s_rob, lvl_frac)
         )
         g_nbr_par, g_nbr_perp = _anisotropic_neighbor_summary(
@@ -906,7 +1038,6 @@ class GeodeSolver(nn.Module):
         ratio_gp = torch.log1p((gp_n.squeeze(-1) / g_denom).clamp(0.0, 1e4))
         ratio_gt = torch.log1p((gt_n.squeeze(-1) / g_denom).clamp(0.0, 1e4))
 
-        # On 6-DOF levels, dot product splits into polar.polar + axial.axial (strictly O(3)-invariant!)
         cos_g_s1 = (g_hat * s1_hat).sum(dim=-1).clamp(-1.0, 1.0)
         cos_s1_y = (s1_hat * y_hat).sum(dim=-1).clamp(-1.0, 1.0)
         cos_g_y = (g_hat * y_hat).sum(dim=-1).clamp(-1.0, 1.0)
@@ -931,6 +1062,7 @@ class GeodeSolver(nn.Module):
         is_rigid_ang = (fk == FIBER_RIGID_ANG).to(dtype)
         is_rod_frame = (fk == FIBER_ROD_FRAME).to(dtype)
         is_scalar_field = (fk == FIBER_SCALAR_FIELD).to(dtype)
+        is_rigid_6dof = (fk == FIBER_RIGID_6DOF).to(dtype)
 
         if d == 6:
             pol_n = torch.linalg.norm(g_tilde[:, :3], dim=-1)
@@ -938,6 +1070,9 @@ class GeodeSolver(nn.Module):
             rot_ratio = (ax_n / (pol_n + ax_n + eps_s)).clamp(0.0, 1.0)
         else:
             rot_ratio = torch.zeros(N, dtype=dtype, device=device)
+
+        rg_scale_val = math.log(max(float(n_level0) / float(max(N, 1)), 1.0)) / 10.0
+        rg_scale_feat = torch.full((N,), rg_scale_val, dtype=dtype, device=device)
 
         scalars = torch.stack(
             [
@@ -965,6 +1100,9 @@ class GeodeSolver(nn.Module):
                 is_rigid_ang,
                 is_scalar_field,
                 rot_ratio,
+                # GEODE 3.0 extensions [24..26]
+                is_rigid_6dof,
+                rg_scale_feat,
             ],
             dim=-1,
         )
@@ -992,7 +1130,7 @@ class GeodeSolver(nn.Module):
             [c_rank[:, 0], c_rank[:, 1], c_rank[:, 2] * has_trunc, c_rank[:, 3]], dim=-1
         )
 
-        u_basis = torch.stack([s1_hat, y_hat, rt_hat, gp_hat], dim=-2)  # (N, 4, d)
+        u_basis = torch.stack([s1_hat, y_hat, rt_hat, gp_hat], dim=-2)
 
         d_mom = None
         if lvl_idx == 0 and self.cfg.use_momentum_head and self.mom_head is not None:
@@ -1005,8 +1143,11 @@ class GeodeSolver(nn.Module):
             rt_perp = rt_in - (rt_in * g_hat).sum(dim=-1, keepdim=True) * g_hat
             d_mom = active_scale * (b1 * s1_tilde + b2 * s2_tilde + b3 * rt_perp)
 
-        if self.coarse_gain_logits is not None and lvl_idx < self.coarse_gain_logits.numel():
-            c_gain_t = F.softplus(self.coarse_gain_logits[lvl_idx])
+        if next_level is not None and self.cfg.use_multigrid:
+            mean_stiff = level.stiff_ratio.mean()
+            c_gain_t = self._compute_coarse_gain(
+                lvl_idx, lvl_frac, N, next_level.num_nodes, mean_stiff, dtype, device
+            )
         else:
             c_gain_t = torch.zeros((), dtype=dtype, device=device)
 
@@ -1014,6 +1155,7 @@ class GeodeSolver(nn.Module):
             level=level,
             edge_w_par=w_par,
             edge_w_perp=w_perp,
+            edge_w_rot=w_rot,
             edge_w_prol=w_prol,
             edge_k_norm=edge_k_norm,
             edge_norm_scale=edge_norm_scale,
@@ -1036,23 +1178,39 @@ class GeodeSolver(nn.Module):
         state: Optional[GeodeStepState] = None,
         iteration: int = 0,
     ) -> tuple[GeodeLinearOperator, GeodeStepState, Tensor]:
-        """Build the exact global SPD Graded SA-AMG operator P_theta."""
-        D_sqrt, D_inv_sqrt, R6_sqrt, R6_inv_sqrt = graph.whiten_blocks()
-        g_tilde0 = graph.whiten_grad(g_phys, D_inv_sqrt, R6_inv_sqrt)
+        """Build the exact global SPD Adaptive-RG SE(3)-Gauge SA-AMG operator P_theta."""
+        gauge_map = hierarchy.gauge_map
+        lvl0 = hierarchy.levels[0]
+        assert lvl0.D_inv_sqrt is not None
+
+        if gauge_map is not None and g_phys.shape[-1] == 3 and g_phys.shape[0] == gauge_map.num_ext_nodes:
+            g_g = gauge_map.pack(g_phys)
+            g_tilde0 = torch.bmm(lvl0.D_inv_sqrt, g_g.unsqueeze(-1)).squeeze(-1)
+            D_inv_sqrt = lvl0.D_inv_sqrt
+            R6_inv_sqrt = None
+        else:
+            _, D_inv_sqrt, _, R6_inv_sqrt = graph.whiten_blocks()
+            g_tilde0 = graph.whiten_grad(g_phys, D_inv_sqrt, R6_inv_sqrt)
+
         s_rob = robust_scale(torch.linalg.norm(g_tilde0, dim=-1), eps=1e-12)
 
-        N0 = graph.num_nodes
+        N0 = lvl0.num_nodes
         zeros0 = torch.zeros_like(g_tilde0)
         if state is None:
             state = GeodeStepState()
 
-        s1_0 = state.prev_s1_tilde if state.prev_s1_tilde is not None else zeros0
-        s2_0 = state.prev_s2_tilde if state.prev_s2_tilde is not None else zeros0
-        y_0 = (g_tilde0 - state.prev_g_tilde) if state.prev_g_tilde is not None else zeros0
-        rt_0 = state.prev_r_trunc_tilde if state.prev_r_trunc_tilde is not None else zeros0
+        def _fit_hist(t: Optional[Tensor]) -> Tensor:
+            if t is None or t.shape != g_tilde0.shape:
+                return zeros0
+            return t
+
+        s1_0 = _fit_hist(state.prev_s1_tilde)
+        s2_0 = _fit_hist(state.prev_s2_tilde)
+        y_0 = (g_tilde0 - state.prev_g_tilde) if (state.prev_g_tilde is not None and state.prev_g_tilde.shape == g_tilde0.shape) else zeros0
+        rt_0 = _fit_hist(state.prev_r_trunc_tilde)
         tr_0 = (
             state.prev_trunc_ratio
-            if state.prev_trunc_ratio is not None
+            if (state.prev_trunc_ratio is not None and state.prev_trunc_ratio.shape[0] == N0)
             else torch.zeros(N0, dtype=g_tilde0.dtype, device=g_tilde0.device)
         )
 
@@ -1082,10 +1240,13 @@ class GeodeSolver(nn.Module):
         new_mems: list[Optional[Tensor]] = []
         for l_idx in range(n_lvls):
             mem_prev = state.mem_levels[l_idx] if l_idx < len(state.mem_levels) else None
+            next_lvl = hierarchy.levels[l_idx + 1] if (l_idx + 1 < n_lvls) else None
             cache_l, mem_new = self._build_level_cache(
                 lvl_idx=l_idx,
                 num_levels=n_lvls,
+                n_level0=N0,
                 level=hierarchy.levels[l_idx],
+                next_level=next_lvl,
                 g_tilde=g_lvls[l_idx],
                 s1_tilde=s1_lvls[l_idx],
                 s2_tilde=s2_lvls[l_idx],
@@ -1099,16 +1260,31 @@ class GeodeSolver(nn.Module):
             caches.append(cache_l)
             new_mems.append(mem_new)
 
-        op = GeodeLinearOperator(self, graph, D_inv_sqrt, R6_inv_sqrt, caches)
+        op = GeodeLinearOperator(self, graph, D_inv_sqrt, R6_inv_sqrt, caches, gauge_map=gauge_map)
         next_state = GeodeStepState(
             prev_g_tilde=g_tilde0,
-            prev_s1_tilde=state.prev_s1_tilde,
-            prev_s2_tilde=state.prev_s2_tilde,
-            prev_r_trunc_tilde=state.prev_r_trunc_tilde,
-            prev_trunc_ratio=state.prev_trunc_ratio,
+            prev_s1_tilde=s1_0,
+            prev_s2_tilde=s2_0,
+            prev_r_trunc_tilde=rt_0,
+            prev_trunc_ratio=tr_0,
             mem_levels=new_mems,
         )
         return op, next_state, g_tilde0
+
+    def build_saddle_point_operator(
+        self,
+        primal_graph: SheafGraph,
+        primal_hier: AmgHierarchy,
+        r_primal: Tensor,
+        dual_graph: SheafGraph,
+        dual_hier: AmgHierarchy,
+        r_dual: Tensor,
+        iteration: int = 0,
+    ) -> GeodeSaddlePointOperator:
+        """Track 9 — Build an exact 2-Block SPD Saddle-Point Preconditioner sharing ONE GEODE weight set."""
+        op_a, _, _ = self.build_operator(primal_graph, primal_hier, r_primal, iteration=iteration)
+        op_s, _, _ = self.build_operator(dual_graph, dual_hier, r_dual, iteration=iteration)
+        return GeodeSaddlePointOperator(op_a, op_s)
 
     def propose_step(
         self,
@@ -1119,7 +1295,7 @@ class GeodeSolver(nn.Module):
         iteration: int = 0,
         use_momentum: bool = True,
     ) -> tuple[Tensor, GeodeLinearOperator, GeodeStepState]:
-        """Propose one strictly descending physical displacement dq (N, 3)."""
+        """Propose one strictly descending physical displacement dq."""
         g_eff = g_phys
         if graph.nullspace_zero_mean is not None and graph.nullspace_zero_mean.any():
             zm = graph.nullspace_zero_mean & graph.free_mask
@@ -1145,9 +1321,226 @@ class GeodeSolver(nn.Module):
                 d_mom = d_mom * scale
             d_total = d_spd + d_mom
 
-        dq_phys = graph.unwhiten_disp(d_total, op.D_inv_sqrt, op.R6_inv_sqrt)
+        if op.gauge_map is not None and g_phys.shape[-1] == 3 and g_phys.shape[0] == op.gauge_map.num_ext_nodes:
+            lvl0 = op.caches[0].level
+            assert lvl0.D_inv_sqrt is not None
+            dq_g = torch.bmm(lvl0.D_inv_sqrt, d_total.unsqueeze(-1)).squeeze(-1)
+            dq_phys = op.gauge_map.unpack(dq_g)
+        else:
+            dq_phys = graph.unwhiten_disp(d_total, op.D_inv_sqrt, op.R6_inv_sqrt)
         dq_phys = op._project_zero_mean(dq_phys)
         return dq_phys, op, next_state
+
+    def apply_metriplectic_sgs(
+        self,
+        u_vel: Tensor,
+        edges: SheafEdgeBatch,
+        dt: float,
+        voxel_size: float,
+        e_sgs: Optional[Tensor] = None,
+        bkm_limit: float = 0.8,
+        visc_decay: float = 0.25,
+        cascade_fraction: float = 0.65,
+    ) -> tuple[Tensor, Tensor, dict[str, float]]:
+        """Track 10 — Full Metriplectic / GENERIC (L, M, e_sgs) Wave-Packet SGS Turbulence Closure.
+
+        Guarantees structurally for ALL finite neural weights theta:
+            1. Exact linear momentum conservation: sum_i (u_new[i] - u_vel[i]) == 0 identically.
+            2. Exact discrete-time total energy passivity:
+                 E_tot(u_new, e_new) = 0.5*||u_new||^2 + sum(e_new) <= 0.5*||u_vel||^2 + sum(e_old)
+               AND when `e_sgs is None` (no reservoir supplied), resolved KE alone satisfies
+                 ||u_new||^2 <= ||u_vel||^2 identically!
+            3. Exact improper-reflection O(3) equivariance (det(R) = -1) across ALL three terms:
+               - Reversible gyroscopic Poisson bracket L = -L^T (convex SO(3) pair-rotation of du),
+               - Dissipative conservative-flux cascade M >= 0 (Gershgorin clamped <= 0.90),
+               - Energy-budgeted shear backscatter e_sgs -> u (nonnegative e_new >= 0 everywhere).
+            4. Beale-Kato-Majda (BKM) shear monitor flagging extreme vortex-stretching cores.
+        """
+        N = u_vel.shape[0]
+        dtype = u_vel.dtype
+        device = u_vel.device
+        track_reservoir = e_sgs is not None
+        e_old = e_sgs.clamp_min(0.0) if e_sgs is not None else torch.zeros(N, dtype=dtype, device=device)
+
+        ke_before = 0.5 * float((u_vel * u_vel).sum().detach().item())
+        e_sgs_before = float(e_old.sum().detach().item())
+        e_tot_before = ke_before + e_sgs_before
+
+        if edges.num_edges == 0 or self.sgs_flux_head is None or dt <= 0.0:
+            return u_vel, e_old, {
+                "ke_before": ke_before,
+                "ke_after": ke_before,
+                "e_sgs_before": e_sgs_before,
+                "e_sgs_after": e_sgs_before,
+                "e_tot_before": e_tot_before,
+                "e_tot_after": e_tot_before,
+                "momentum_drift": 0.0,
+                "rev_flux_norm": 0.0,
+                "backscatter_ke": 0.0,
+                "max_shear_dt": 0.0,
+                "bkm_triggered": 0.0,
+            }
+
+        src = edges.src
+        dst = edges.dst
+        ui = u_vel[src]
+        uj = u_vel[dst]
+        du = uj - ui
+        du_norm = torch.sqrt((du * du).sum(dim=-1) + 1e-12)
+        u_scale = robust_scale(torch.linalg.norm(u_vel, dim=-1), eps=1e-6)
+        u_sq_scale = (u_scale * u_scale).clamp_min(1e-12)
+        h_e = edges.rest_len.clamp_min(max(voxel_size, 1e-5))
+        shear_rate = du_norm / h_e
+        shear_dt = shear_rate * dt
+
+        du_hat, _ = safe_unit(du, eps=1e-12)
+        div_align = (du_hat * edges.edge_dir).sum(dim=-1).abs().clamp(0.0, 1.0)
+        shear_align = torch.sqrt((1.0 - div_align * div_align).clamp_min(0.0))
+        log_du = torch.log((du_norm + 1e-8 * u_scale) / u_scale).clamp(-8.0, 8.0)
+
+        ei = e_old[src]
+        ej = e_old[dst]
+        e_mean_norm = (0.5 * (ei + ej) / u_sq_scale).clamp(0.0, 1e3)
+        e_diff_norm = ((ei - ej).abs() / (ei + ej + 1e-6 * u_sq_scale)).clamp(0.0, 1.0)
+
+        feats = torch.stack(
+            [
+                log_du,
+                torch.log1p(shear_dt.clamp(0.0, 1e3)),
+                div_align,
+                shear_align,
+                torch.log1p(e_mean_norm),
+                e_diff_norm,
+            ],
+            dim=-1,
+        )
+        raw = self.sgs_flux_head(feats)  # (E, 3)
+
+        # Channel 0: dissipative eddy conductivity c_diss >= 0 (Smagorinsky scaling)
+        nu_diss = F.softplus(raw[:, 0])
+        c_raw = nu_diss * shear_dt.clamp(0.0, 10.0)
+
+        # Step A — Reversible Gyroscopic Vortex-Tilting Poisson Bracket L = -L^T
+        rev_flux_norm = 0.0
+        if self.cfg.use_metriplectic_sgs:
+            theta_rev = (
+                self.cfg.sgs_rev_max_angle
+                * torch.tanh(raw[:, 1])
+                * torch.tanh(shear_dt.clamp(0.0, 10.0))
+            )
+            # Axial rotation axis (du x edge_dir) is invariant under src<->dst swap and exact O(3) axial!
+            axis_raw = torch.linalg.cross(du, edges.edge_dir, dim=-1)
+            axis_hat, axis_n = safe_unit(axis_raw, eps=1e-8 * u_scale)
+            # Smoothly suppress rotation when du || edge_dir (pure compression, zero vorticity)
+            sin_gate = (axis_n.squeeze(-1) / (du_norm + 1e-8 * u_scale)).clamp(0.0, 1.0)
+            omega_e = (theta_rev * sin_gate).unsqueeze(-1) * axis_hat
+            R_e = so3_exp(omega_e)  # (E, 3, 3)
+            du_rot = torch.bmm(R_e, du.unsqueeze(-1)).squeeze(-1)
+
+            # Convex degree weights alpha_e = 1 / max(deg(i), deg(j)) => sum_{e ni i} alpha_e <= 1
+            node_deg = torch.zeros(N, dtype=dtype, device=device)
+            ones_e = torch.ones(edges.num_edges, dtype=dtype, device=device)
+            node_deg.index_add_(0, src, ones_e)
+            node_deg.index_add_(0, dst, ones_e)
+            alpha_e = 1.0 / torch.maximum(node_deg[src], node_deg[dst]).clamp_min(1.0)
+
+            # Exact pairwise energy-preserving, momentum-conserving increment
+            flux_rev = (0.5 * alpha_e).unsqueeze(-1) * (du - du_rot)
+            delta_rev = torch.zeros_like(u_vel)
+            delta_rev.index_add_(0, src, flux_rev)
+            delta_rev.index_add_(0, dst, -flux_rev)
+            u_rev = u_vel + delta_rev
+            rev_flux_norm = float(torch.linalg.norm(delta_rev).detach().item())
+        else:
+            u_rev = u_vel
+
+        # Step B — Dissipative Conservative Flux M >= 0 (Gershgorin bound sum c_e <= 0.90 < 1)
+        du_rev = u_rev[dst] - u_rev[src]
+        deg_c = torch.zeros(N, dtype=dtype, device=device)
+        deg_c.index_add_(0, src, c_raw)
+        deg_c.index_add_(0, dst, c_raw)
+        max_deg = torch.maximum(deg_c[src], deg_c[dst]).clamp_min(0.90)
+        c_safe = c_raw * (0.90 / max_deg)
+
+        flux_diss = c_safe.unsqueeze(-1) * du_rev
+        delta_diss = torch.zeros_like(u_vel)
+        delta_diss.index_add_(0, src, flux_diss)
+        delta_diss.index_add_(0, dst, -flux_diss)
+        u_mid = u_rev + delta_diss
+
+        # Update subgrid turbulent energy reservoir e_sgs >= 0 from resolved KE cascade
+        ke_vel_t = 0.5 * (u_vel * u_vel).sum()
+        ke_mid_t = 0.5 * (u_mid * u_mid).sum()
+        ke_drop_t = (ke_vel_t - ke_mid_t).clamp_min(0.0)
+
+        decay_factor = math.exp(-max(visc_decay, 0.0) * dt)
+        e_decayed = e_old * decay_factor
+        edge_diss_w = c_safe * (du_rev * du_rev).sum(dim=-1)
+        node_diss_w = torch.zeros(N, dtype=dtype, device=device)
+        node_diss_w.index_add_(0, src, 0.5 * edge_diss_w)
+        node_diss_w.index_add_(0, dst, 0.5 * edge_diss_w)
+        w_sum = node_diss_w.sum()
+        if float(w_sum.detach().item()) > 1e-18:
+            e_cascade = (cascade_fraction * ke_drop_t) * (node_diss_w / w_sum.clamp_min(1e-18))
+        else:
+            e_cascade = torch.zeros_like(e_old)
+        e_mid = (e_decayed + e_cascade).clamp_min(0.0)
+
+        # Step C — Energy-Budgeted Controlled Shear Backscatter (e_sgs -> u)
+        bs_ke_val = 0.0
+        if self.cfg.use_metriplectic_sgs and track_reservoir and float(e_mid.sum().detach().item()) > 1e-12:
+            bs_gate = 0.5 * torch.sigmoid(raw[:, 2])
+            e_edge_amp = torch.sqrt((0.5 * (e_mid[src] + e_mid[dst]) / u_sq_scale).clamp_min(0.0)).clamp(0.0, 2.0)
+            # Pure transverse shear direction of u_mid (guarantees <u_mid, delta_bs> > 0 and zero compressive injection!)
+            du_mid = u_mid[dst] - u_mid[src]
+            du_par = (du_mid * edges.edge_dir).sum(dim=-1, keepdim=True) * edges.edge_dir
+            du_perp = du_mid - du_par
+            c_bs = (bs_gate * e_edge_amp * c_safe.clamp_max(0.25)).clamp(0.0, 0.25)
+            # Negative sign relative to diffusion => controlled shear reinjection (backscatter!)
+            flux_bs = -c_bs.unsqueeze(-1) * du_perp
+            delta_bs = torch.zeros_like(u_vel)
+            delta_bs.index_add_(0, src, flux_bs)
+            delta_bs.index_add_(0, dst, -flux_bs)
+
+            # Exact closed-form quadratic budget clamp: a*s^2 + b*s <= E_avail
+            e_avail = 0.5 * e_mid.sum()
+            a_q = 0.5 * (delta_bs * delta_bs).sum()
+            b_q = (u_mid * delta_bs).sum()
+            dk_full = a_q + b_q
+            if float(dk_full.detach().item()) > float(e_avail.detach().item()) and float(a_q.detach().item()) > 1e-18:
+                disc = (b_q * b_q + 4.0 * a_q * e_avail).clamp_min(0.0)
+                s_bs = ((-b_q + torch.sqrt(disc)) / (2.0 * a_q.clamp_min(1e-18))).clamp(0.0, 1.0)
+            else:
+                s_bs = u_vel.new_tensor(1.0)
+
+            u_new = u_mid + s_bs * delta_bs
+            dk_actual = (0.5 * (u_new * u_new).sum() - ke_mid_t).clamp_min(0.0)
+            e_mid_sum = e_mid.sum().clamp_min(1e-18)
+            deduct_frac = (dk_actual / e_mid_sum).clamp(0.0, 1.0)
+            e_new = (e_mid * (1.0 - deduct_frac)).clamp_min(0.0)
+            bs_ke_val = float(dk_actual.detach().item())
+        else:
+            u_new = u_mid
+            e_new = e_mid
+
+        ke_after = 0.5 * float((u_new * u_new).sum().detach().item())
+        e_sgs_after = float(e_new.sum().detach().item())
+        e_tot_after = ke_after + e_sgs_after
+        mom_drift = float(torch.linalg.norm((u_new - u_vel).sum(dim=0)).detach().item())
+        max_shear_dt = float(shear_dt.max().detach().item())
+        return u_new, e_new, {
+            "ke_before": ke_before,
+            "ke_after": ke_after,
+            "e_sgs_before": e_sgs_before,
+            "e_sgs_after": e_sgs_after,
+            "e_tot_before": e_tot_before,
+            "e_tot_after": e_tot_after,
+            "momentum_drift": mom_drift,
+            "rev_flux_norm": rev_flux_norm,
+            "backscatter_ke": bs_ke_val,
+            "max_shear_dt": max_shear_dt,
+            "bkm_triggered": 1.0 if max_shear_dt > bkm_limit else 0.0,
+        }
 
     def apply_sgs_flux(
         self,
@@ -1157,80 +1550,11 @@ class GeodeSolver(nn.Module):
         voxel_size: float,
         bkm_limit: float = 0.8,
     ) -> tuple[Tensor, dict[str, float]]:
-        """Track 6 — GENERIC Conservative Flux Subgrid Closure on coarse 3D fluid brick graphs.
-
-        Guarantees structurally (for ALL finite neural weights):
-            1. Exact linear momentum conservation: sum_i (u_new[i] - u_vel[i]) == 0 identically.
-            2. Exact discrete-time kinetic energy passivity: ||u_new||^2 <= ||u_vel||^2
-               enforced via Gershgorin flux normalization (sum_{e ni i} c_e <= 1 => lambda_max(L_c) <= 2).
-            3. Exact O(3) equivariance: scalar flux conductivity multiplies edge difference (u_j - u_i).
-            4. Beale-Kato-Majda (BKM) shear monitor flagging extreme vortex-stretching cores.
-        """
-        N = u_vel.shape[0]
-        dtype = u_vel.dtype
-        device = u_vel.device
-        ke_before = 0.5 * float((u_vel * u_vel).sum().detach().item())
-        if edges.num_edges == 0 or self.sgs_flux_head is None:
-            return u_vel, {
-                "ke_before": ke_before,
-                "ke_after": ke_before,
-                "momentum_drift": 0.0,
-                "max_shear_dt": 0.0,
-                "bkm_triggered": 0.0,
-            }
-
-        ui = u_vel[edges.src]
-        uj = u_vel[edges.dst]
-        du = uj - ui  # (E, 3)
-        du_norm = torch.sqrt((du * du).sum(dim=-1) + 1e-12)
-        u_scale = robust_scale(torch.linalg.norm(u_vel, dim=-1), eps=1e-6)
-        h_e = edges.rest_len.clamp_min(max(voxel_size, 1e-5))
-        shear_rate = du_norm / h_e
-        shear_dt = shear_rate * dt
-
-        # Strictly O(3)-invariant, endpoint-symmetric flux features
-        du_hat, _ = safe_unit(du, eps=1e-12)
-        div_align = (du_hat * edges.edge_dir).sum(dim=-1).abs().clamp(0.0, 1.0)
-        shear_align = torch.sqrt((1.0 - div_align * div_align).clamp_min(0.0))
-        log_du = torch.log((du_norm + 1e-8 * u_scale) / u_scale).clamp(-8.0, 8.0)
-        feats = torch.stack(
-            [
-                log_du,
-                torch.log1p(shear_dt.clamp(0.0, 1e3)),
-                div_align,
-                shear_align,
-            ],
-            dim=-1,
+        """Backward-compatible wrapper applying Metriplectic SGS without external e_sgs reservoir."""
+        u_new, _e_new, stats = self.apply_metriplectic_sgs(
+            u_vel, edges, dt=dt, voxel_size=voxel_size, e_sgs=None, bkm_limit=bkm_limit
         )
-
-        # Positive eddy diffusivity c_raw = softplus(...) * (dt * |du| / h) >= 0 (Smagorinsky scaling!)
-        nu_coeff = F.softplus(self.sgs_flux_head(feats).squeeze(-1))
-        c_raw = nu_coeff * shear_dt.clamp(0.0, 10.0)
-
-        # Exact Gershgorin discrete-time passivity bound: sum_{e ni i} c_e <= 0.95 < 1 => ||u - L_c u|| <= ||u||
-        deg_c = torch.zeros(N, dtype=dtype, device=device)
-        deg_c.index_add_(0, edges.src, c_raw)
-        deg_c.index_add_(0, edges.dst, c_raw)
-        max_deg = torch.maximum(deg_c[edges.src], deg_c[edges.dst]).clamp_min(0.95)
-        c_safe = c_raw * (0.95 / max_deg)
-
-        # Antisymmetric face flux f_e = c_safe * (u_j - u_i): +f_e to src, -f_e to dst => sum delta = 0!
-        flux = c_safe.unsqueeze(-1) * du
-        delta = torch.zeros_like(u_vel)
-        delta.index_add_(0, edges.src, flux)
-        delta.index_add_(0, edges.dst, -flux)
-        u_new = u_vel + delta
-
-        ke_after = 0.5 * float((u_new * u_new).sum().detach().item())
-        mom_drift = float(torch.linalg.norm(delta.sum(dim=0)).detach().item())
-        max_shear_dt = float(shear_dt.max().detach().item())
-        return u_new, {
-            "ke_before": ke_before,
-            "ke_after": ke_after,
-            "momentum_drift": mom_drift,
-            "max_shear_dt": max_shear_dt,
-            "bkm_triggered": 1.0 if max_shear_dt > bkm_limit else 0.0,
-        }
+        return u_new, stats
 
     @staticmethod
     def record_applied_step(
@@ -1238,16 +1562,34 @@ class GeodeSolver(nn.Module):
         next_state: GeodeStepState,
         dq_proposed: Tensor,
         dq_applied: Tensor,
+        hierarchy: Optional[AmgHierarchy] = None,
     ) -> GeodeStepState:
         """Record actual post-DAT/CCD displacement and Primal-Dual truncation residual."""
-        D_sqrt, _, R6_sqrt, _ = graph.whiten_blocks()
-        s_applied = graph.whiten_disp(dq_applied, D_sqrt, R6_sqrt)
-        r_trunc_phys = dq_proposed - dq_applied
-        r_trunc_tilde = graph.whiten_disp(r_trunc_phys, D_sqrt, R6_sqrt)
-
-        prop_n = torch.linalg.norm(dq_proposed, dim=-1)
-        trunc_n = torch.linalg.norm(r_trunc_phys, dim=-1)
-        trunc_ratio = (trunc_n / (prop_n + 1e-12)).clamp(0.0, 1.0)
+        if (
+            hierarchy is not None
+            and hierarchy.gauge_map is not None
+            and dq_proposed.shape[-1] == 3
+            and dq_proposed.shape[0] == hierarchy.gauge_map.num_ext_nodes
+        ):
+            gm = hierarchy.gauge_map
+            lvl0 = hierarchy.levels[0]
+            assert lvl0.D_sqrt is not None
+            dq_prop_g = gm.pack_disp(dq_proposed)
+            dq_app_g = gm.pack_disp(dq_applied)
+            s_applied = torch.bmm(lvl0.D_sqrt, dq_app_g.unsqueeze(-1)).squeeze(-1)
+            r_trunc_g = dq_prop_g - dq_app_g
+            r_trunc_tilde = torch.bmm(lvl0.D_sqrt, r_trunc_g.unsqueeze(-1)).squeeze(-1)
+            prop_n = torch.linalg.norm(dq_prop_g, dim=-1)
+            trunc_n = torch.linalg.norm(r_trunc_g, dim=-1)
+            trunc_ratio = (trunc_n / (prop_n + 1e-12)).clamp(0.0, 1.0)
+        else:
+            D_sqrt, _, R6_sqrt, _ = graph.whiten_blocks()
+            s_applied = graph.whiten_disp(dq_applied, D_sqrt, R6_sqrt)
+            r_trunc_phys = dq_proposed - dq_applied
+            r_trunc_tilde = graph.whiten_disp(r_trunc_phys, D_sqrt, R6_sqrt)
+            prop_n = torch.linalg.norm(dq_proposed, dim=-1)
+            trunc_n = torch.linalg.norm(r_trunc_phys, dim=-1)
+            trunc_ratio = (trunc_n / (prop_n + 1e-12)).clamp(0.0, 1.0)
 
         return GeodeStepState(
             prev_g_tilde=next_state.prev_g_tilde,

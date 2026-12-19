@@ -1,22 +1,25 @@
-"""Self-supervised Operator-Fusion Trainer for GEODE 2.0 (100% Procedural, Zero External Data).
+"""Self-supervised Operator-Fusion Trainer for GEODE 3.0 (100% Procedural, Zero External Data).
 
-Trains GEODE 2.0 unsupervised directly on exact 4D variational incremental potentials E(q)
-across the complete 2-Domain (`ZeroModel` vs `GEODE`) unified multiphysics curriculum:
+Trains GEODE 3.0 unsupervised directly on exact 4D variational incremental potentials E(q)
+across the complete 14-domain unified multiphysics curriculum:
     - Stage A: Anisotropic cloth, 3D tet FEM, 4x4x16 bending bars, Kirchhoff-Love bending shells,
-               1D Cosserat rods, and Grade-0 8^3 coarse-brick fluid Poisson (rubble + 1000:1 multiphase).
+               1D Cosserat rods, Grade-0 8^3 coarse-brick fluid Poisson, and curved 1000:1
+               Variable-Density Multiphase + CSF capillary jumps (Phase B).
     - Stage B: Multi-layer colliding cloth (Planar-DAT r_trunc), implicit SPH fluid+buoyancy,
-               Cross-Grade FSI (Fluid <-> Solid added-mass), and 4D Vibro-Acoustic cavities.
-    - Stage C: Full 4D unified mix adding SE(3) rigid towers + 6-DOF fracture glue + Dirac ports.
+               Cross-Grade FSI, 4D Vibro-Acoustic cavities, and Implicit MPM/FLIP Elasto-Plastic
+               grids with Drucker-Prager / J2 softened shear bands (Phase B).
+    - Stage C: Full 4D unified mix adding Native 6-DOF SE(3) rigid towers + Timoshenko glue bonds
+               + Dirac ports + Monolithic Added-Mass FSI Saddle-Point Schur systems (Track 9).
 
-Track 4 Multi-Objective Operator-Fusion Loss:
+Multi-Objective Operator-Fusion Loss:
     1. Dimensionless incremental-potential descent: (E(q^k) - E(q^0)) / ||D^{-1/2} g_0||^2
     2. Final whitened residual: log(1 + ||D^{-1/2} g^K||^2 / ||D^{-1/2} g^0||^2)
     3. Dual-spectrum 6-DOF Hutchinson inverse-Hessian matching: ||P_theta H_tilde z - z||^2
-       (exciting BOTH high-freq local modes AND 6-DOF rotational coarse modes!)
     4. Differentiable Unrolled PCG Loss (K_pcg = 4): minimizes log(||r_{K_pcg}|| / ||r_0||)
-       using frozen P_theta so training matches Hybrid P-LBFGS / PCG / IFT Adjoint inference!
-    5. Self-Supervised GENERIC SGS Flux Loss (Track 6): calibrates Head-3 conservative flux
-       closure on procedural 3D Taylor-Green / Kolmogorov coarse brick velocity fields.
+    5. Track 9 Monolithic FSI Saddle-Point Schur Loss: trains shared weights on BOTH primal A
+       and added-mass Schur complement S_hat = C + diag(B D_A^{-1} B^T)!
+    6. Track 10 Metriplectic SGS Loss: supervises all 3 channels (L=-L^T gyroscopic vortex tilting,
+       M>=0 Smagorinsky forward cascade, and energy-budgeted backscatter into/from e_sgs).
 """
 
 from __future__ import annotations
@@ -43,6 +46,10 @@ from geode.physics import (
     make_coupled_multiphysics_scene,
     make_fluid_buoyancy_scene,
     make_kirchhoff_bending_shell_scene,
+    make_metriplectic_fluid_graph,
+    make_monolithic_fsi_saddle_scene,
+    make_mpm_elastoplastic_grid_scene,
+    make_multiphase_variable_density_scene,
     make_rigid_stack_and_fracture_scene,
     make_tet_softbody_scene,
     make_vibro_acoustic_scene,
@@ -72,8 +79,9 @@ class TrainConfig:
     lambda_res: float = 0.30  # Final whitened residual norm
     lambda_precond: float = 0.45  # Dual-spectrum 6-DOF Hutchinson inverse-Hessian matching
     lambda_pcg: float = 0.35  # Track 4 differentiable unrolled PCG convergence loss
-    lambda_sgs: float = 0.30  # Track 6 GENERIC conservative flux SGS loss
-    pool_size: int = 28
+    lambda_saddle: float = 0.25  # Track 9 Monolithic FSI Saddle-Point Schur preconditioning loss
+    lambda_sgs: float = 0.30  # Track 10 Metriplectic (L, M, e_sgs) conservative flux loss
+    pool_size: int = 32
     reset_prob: float = 0.14
     log_every: int = 25
     seed: int = 42
@@ -97,12 +105,24 @@ def _sample_procedural_scene(
     num_levels: int,
     use_6dof_coarse: bool = True,
     use_true_sheaf: bool = True,
+    use_native_6dof_gauge: bool = True,
+    adaptive_levels: bool = True,
+    max_levels: int = 8,
+    min_coarse_nodes: int = 12,
 ) -> _PoolEntry:
     """Sample a domain-randomized procedural 4D multiphysics scene for curriculum stage 0/1/2."""
     if stage == 0:
         domain = rng.choices(
-            ["cloth", "tet", "bar_3d", "bending_shell", "rod", "fluid_brick"],
-            weights=[0.24, 0.20, 0.16, 0.16, 0.12, 0.12],
+            [
+                "cloth",
+                "tet",
+                "bar_3d",
+                "bending_shell",
+                "rod",
+                "fluid_brick",
+                "multiphase_1000x",
+            ],
+            weights=[0.20, 0.18, 0.14, 0.14, 0.10, 0.12, 0.12],
         )[0]
     elif stage == 1:
         domain = rng.choices(
@@ -115,9 +135,11 @@ def _sample_procedural_scene(
                 "rod",
                 "fluid_sph",
                 "fluid_brick_fsi",
+                "multiphase_1000x",
+                "mpm_elastoplastic",
                 "vibro_acoustic",
             ],
-            weights=[0.18, 0.10, 0.10, 0.12, 0.12, 0.08, 0.10, 0.12, 0.08],
+            weights=[0.13, 0.08, 0.08, 0.10, 0.10, 0.07, 0.08, 0.10, 0.09, 0.10, 0.07],
         )[0]
     else:
         domain = rng.choices(
@@ -132,9 +154,11 @@ def _sample_procedural_scene(
                 "coupled",
                 "fluid_sph",
                 "fluid_brick_fsi",
+                "multiphase_1000x",
+                "mpm_elastoplastic",
                 "vibro_acoustic",
             ],
-            weights=[0.12, 0.08, 0.08, 0.11, 0.10, 0.07, 0.10, 0.10, 0.07, 0.10, 0.07],
+            weights=[0.09, 0.06, 0.06, 0.09, 0.08, 0.06, 0.10, 0.10, 0.06, 0.08, 0.08, 0.08, 0.06],
         )[0]
 
     stiff_exp = rng.uniform(0.0, 4.5)
@@ -145,7 +169,7 @@ def _sample_procedural_scene(
     is_cuda = device.type == "cuda"
 
     if domain == "cloth":
-        n = rng.choice([6, 8, 12, 16] if is_cuda else [5, 6, 8])
+        n = rng.choice([6, 8, 12, 16, 20] if is_cuda else [5, 6, 8])
         mu = 10.0 ** rng.uniform(1.0, 3.3)
         scene, state = make_cloth_scene(
             grid_n=n,
@@ -204,14 +228,14 @@ def _sample_procedural_scene(
             device=device,
         )
     elif domain == "bar_3d":
-        nx = rng.choice([8, 10, 12] if is_cuda else [6, 8])
+        nx = rng.choice([8, 10, 12, 14] if is_cuda else [6, 8])
         ny = rng.choice([2, 3])
         mu = 10.0 ** rng.uniform(3.0, 4.7)
         scene, state = make_3d_bending_bar_scene(
             nx=nx, ny=ny, nz=ny, mu=mu, lam=mu * 3.0, dt=dt, device=device
         )
     elif domain == "bending_shell":
-        n = rng.choice([6, 8, 12] if is_cuda else [5, 6, 8])
+        n = rng.choice([6, 8, 12, 16] if is_cuda else [5, 6, 8])
         mu = 10.0 ** rng.uniform(2.5, 3.6)
         bk = 10.0 ** rng.uniform(0.0, 1.2)
         scene, state = make_kirchhoff_bending_shell_scene(
@@ -225,7 +249,7 @@ def _sample_procedural_scene(
         )
     elif domain == "rod":
         scene, state = make_cosserat_rod_scene(
-            num_pts=rng.choice([10, 14, 20] if is_cuda else [8, 10, 14]),
+            num_pts=rng.choice([10, 14, 20, 28] if is_cuda else [8, 10, 14]),
             k_stretch=10.0 ** rng.uniform(2.0, 4.2),
             k_bend=10.0 ** rng.uniform(-0.5, 1.8),
             k_twist=10.0 ** rng.uniform(-0.5, 1.2),
@@ -234,13 +258,16 @@ def _sample_procedural_scene(
         )
     elif domain == "rigid_stack":
         scene, state = make_rigid_stack_and_fracture_scene(
-            num_blocks=rng.choice([4, 6, 8, 10] if is_cuda else [4, 6, 8]),
-            glued=rng.random() < 0.65,
+            num_blocks=rng.choice([4, 6, 8, 12] if is_cuda else [4, 6, 8]),
+            glued=rng.random() < 0.70,
             mass_ratio=10.0 ** rng.uniform(0.0, 3.0),
             glue_k=10.0 ** rng.uniform(3.5, 5.5),
             dt=dt,
             device=device,
         )
+        # Randomize rotational vs translational glue stiffness ratio for Track 7B w_rot training!
+        if scene.glue_k_rot is not None:
+            scene.glue_k_rot = scene.glue_k_rot * (10.0 ** rng.uniform(-1.5, 1.5))
     elif domain == "fluid_sph":
         fn = rng.choice([3, 4, 5] if is_cuda else [3, 4])
         scene, state = make_fluid_buoyancy_scene(
@@ -269,6 +296,32 @@ def _sample_procedural_scene(
             seed=rng.randint(0, 100_000),
             device=device,
         )
+    elif domain == "multiphase_1000x":
+        bn = rng.choice([4, 5, 6] if is_cuda else [4, 5])
+        scene, state = make_multiphase_variable_density_scene(
+            nx=bn,
+            ny=bn,
+            nz=bn,
+            rho_heavy=10.0 ** rng.uniform(1.0, 3.3),
+            rho_light=1.0,
+            surface_tension=10.0 ** rng.uniform(-2.0, -0.3),
+            open_top=rng.random() < 0.5,
+            dt=dt,
+            seed=rng.randint(0, 100_000),
+            device=device,
+        )
+    elif domain == "mpm_elastoplastic":
+        nx_m = rng.choice([4, 5, 6] if is_cuda else [3, 4])
+        scene, state = make_mpm_elastoplastic_grid_scene(
+            nx=nx_m,
+            ny=3,
+            nz=3,
+            contrast=10.0 ** rng.uniform(1.5, 4.2),
+            mu_base=10.0 ** rng.uniform(2.0, 3.3),
+            dt=dt,
+            seed=rng.randint(0, 100_000),
+            device=device,
+        )
     elif domain == "vibro_acoustic":
         bn = rng.choice([4, 5] if is_cuda else [4])
         scene, state = make_vibro_acoustic_scene(
@@ -290,9 +343,19 @@ def _sample_procedural_scene(
             device=device,
         )
 
-    if rng.random() < 0.5 and domain not in ("fluid_sph", "fluid_brick", "fluid_brick_fsi", "vibro_acoustic"):
+    if rng.random() < 0.5 and domain not in (
+        "fluid_sph",
+        "fluid_brick",
+        "fluid_brick_fsi",
+        "multiphase_1000x",
+        "vibro_acoustic",
+    ):
         free = scene.free_mask & (
-            ~((scene.fiber_kind == FIBER_RIGID_ANG) | (scene.fiber_kind == FIBER_ROD_FRAME) | (scene.fiber_kind == FIBER_SCALAR_FIELD))
+            ~(
+                (scene.fiber_kind == FIBER_RIGID_ANG)
+                | (scene.fiber_kind == FIBER_ROD_FRAME)
+                | (scene.fiber_kind == FIBER_SCALAR_FIELD)
+            )
         )
         kick = 0.03 * torch.randn_like(state.x) * free.unsqueeze(-1).to(state.x.dtype)
         scene.x_tilde = scene.x_tilde + kick
@@ -303,6 +366,10 @@ def _sample_procedural_scene(
         num_levels=num_levels,
         use_6dof_coarse=use_6dof_coarse,
         use_true_sheaf=use_true_sheaf,
+        use_native_6dof_gauge=use_native_6dof_gauge,
+        adaptive_levels=adaptive_levels,
+        max_levels=max_levels,
+        min_coarse_nodes=min_coarse_nodes,
     )
     return _PoolEntry(scene=scene, state=state, graph=graph, hierarchy=hier, age=0, domain=domain)
 
@@ -313,6 +380,10 @@ def _advance_scene_tick(
     num_levels: int,
     use_6dof_coarse: bool = True,
     use_true_sheaf: bool = True,
+    use_native_6dof_gauge: bool = True,
+    adaptive_levels: bool = True,
+    max_levels: int = 8,
+    min_coarse_nodes: int = 12,
 ) -> _PoolEntry:
     """Advance inertial prediction x_tilde (or scalar RHS) for persistent rollout continuity."""
     scene = entry.scene
@@ -343,6 +414,10 @@ def _advance_scene_tick(
             num_levels=num_levels,
             use_6dof_coarse=use_6dof_coarse,
             use_true_sheaf=use_true_sheaf,
+            use_native_6dof_gauge=use_native_6dof_gauge,
+            adaptive_levels=adaptive_levels,
+            max_levels=max_levels,
+            min_coarse_nodes=min_coarse_nodes,
         )
     )
     return _PoolEntry(
@@ -404,58 +479,75 @@ def _hutchinson_and_unrolled_pcg_loss(
     if not graph.free_mask.any():
         return zero, zero, 0.0
 
-    # Probe 1: high-frequency Gaussian on active stalk lanes
-    z_hi = torch.randn_like(g_ref_tilde) * lane
-    z1 = z_hi / torch.linalg.norm(z_hi).clamp_min(1e-12)
-
-    # Probe 2: 6-DOF coarse-prolongated smooth mode (directly supervises Track 1 rotational modes!)
-    if hier.num_levels >= 2:
-        c_lvl = rng.randint(1, hier.num_levels - 1)
-        c_dim = hier.levels[c_lvl].dof_dim
-        v_c = torch.randn((hier.levels[c_lvl].num_nodes, c_dim), dtype=dtype, device=device)
-        if hier.levels[c_lvl].P_active is not None:
-            v_c = torch.bmm(hier.levels[c_lvl].P_active, v_c.unsqueeze(-1)).squeeze(-1)
-        for lv in range(c_lvl, 0, -1):
-            v_c = prolongate_vec(v_c, hier.levels[lv])
-        v_c = v_c * lane
-        z_smooth = v_c / torch.linalg.norm(v_c).clamp_min(1e-12)
-    else:
-        z_smooth = z1
-
-    g_free = g_ref_tilde.detach() * lane
-    g_n = torch.linalg.norm(g_free)
-    if float(g_n.item()) > 1e-8:
-        z2_raw = 0.70 * z_smooth + 0.30 * (g_free / g_n)
-    else:
-        z2_raw = z_smooth
-    z2 = z2_raw / torch.linalg.norm(z2_raw).clamp_min(1e-12)
-
+    lvl0 = hier.levels[0]
     st_det = st_eval.detach()
-    D_inv_det = op.D_inv_sqrt.detach()
-    R6_inv_det = op.R6_inv_sqrt.detach() if op.R6_inv_sqrt is not None else None
     with torch.enable_grad():
         dq_h = torch.zeros_like(st_det.x, requires_grad=True)
         E_h = scene.energy(st_det, dq_tangent=dq_h)
         (g_h,) = torch.autograd.grad(E_h, dq_h, create_graph=True)
         g_h = g_h * lane
 
+        with torch.no_grad():
+            g_ref_op = op.whiten_grad(g_h.detach())
+        if op.gauge_map is not None and lvl0.fiber_kind is not None and lvl0.free_mask is not None:
+            lane_op = stalk_lane_mask(
+                lvl0.fiber_kind, lvl0.free_mask, dtype, dof_dim=lvl0.dof_dim, lane_free_mask=lvl0.lane_free_mask
+            )
+        else:
+            lane_op = lane
+
+        # Probe 1: high-frequency Gaussian on active stalk lanes in exact operator whitened space
+        z_hi = torch.randn_like(g_ref_op) * lane_op
+        z1 = z_hi / torch.linalg.norm(z_hi).clamp_min(1e-12)
+
+        # Probe 2: 6-DOF coarse-prolongated smooth mode (directly supervises Track 1 & 7A rotational modes!)
+        if hier.num_levels >= 2:
+            c_lvl = rng.randint(1, hier.num_levels - 1)
+            c_dim = hier.levels[c_lvl].dof_dim
+            v_c = torch.randn((hier.levels[c_lvl].num_nodes, c_dim), dtype=dtype, device=device)
+            if hier.levels[c_lvl].P_active is not None:
+                v_c = torch.bmm(hier.levels[c_lvl].P_active, v_c.unsqueeze(-1)).squeeze(-1)
+            for lv in range(c_lvl, 0, -1):
+                v_c = prolongate_vec(v_c, hier.levels[lv])
+            v_c = v_c * lane_op
+            z_smooth = v_c / torch.linalg.norm(v_c).clamp_min(1e-12)
+        else:
+            z_smooth = z1
+
+        g_free = g_ref_op.detach() * lane_op
+        g_n = torch.linalg.norm(g_free)
+        if float(g_n.item()) > 1e-8:
+            z2_raw = 0.70 * z_smooth + 0.30 * (g_free / g_n)
+        else:
+            z2_raw = z_smooth
+        z2 = z2_raw / torch.linalg.norm(z2_raw).clamp_min(1e-12)
+
         def hvp_whitened(v_tilde: Tensor) -> Tensor:
-            v_phys = graph.unwhiten_disp(v_tilde, D_inv_det, R6_inv_det)
+            with torch.no_grad():
+                v_phys = op.unwhiten_disp(v_tilde)
             (hv,) = torch.autograd.grad((g_h * v_phys).sum(), dq_h, retain_graph=True)
             hv_d = (hv * lane).detach()
-            return graph.whiten_grad(hv_d, D_inv_det, R6_inv_det) + 1e-4 * v_tilde
+            with torch.no_grad():
+                return op.whiten_grad(hv_d) + 1e-4 * v_tilde
 
-        # 1. Dual-spectrum Hutchinson loss
+        # 1. Dual-spectrum Hutchinson loss (filtered to locally SPD well-posed directions)
         loss_hutch = zero
         raw_errs: list[float] = []
+        z2_is_spd = True
         if lambda_precond > 0.0:
             terms: list[Tensor] = []
-            for z_k in (z1, z2):
+            for k_idx, z_k in enumerate((z1, z2)):
                 hz_k = hvp_whitened(z_k.detach()).detach()
                 if not torch.isfinite(hz_k).all():
+                    if k_idx == 1:
+                        z2_is_spd = False
                     continue
                 rq = float((z_k * hz_k).sum().item())
-                if rq <= 1e-4:
+                hz_norm = float(torch.linalg.norm(hz_k).item())
+                # Skip indefinite / near-singular or non-smooth contact-spike Hessians
+                if rq <= 1e-3 or hz_norm > 250.0:
+                    if k_idx == 1:
+                        z2_is_spd = False
                     continue
                 err = op.apply_whitened(hz_k) - z_k
                 err_sq = (err * err).sum()
@@ -465,24 +557,39 @@ def _hutchinson_and_unrolled_pcg_loss(
             if terms:
                 loss_hutch = sum(terms) / float(len(terms))
 
-        # 2. Track 4 Exact Differentiable Unrolled PCG Loss (K_pcg steps on H_tilde x = b_tilde)
+        # 2. Track 4 Exact Differentiable Unrolled PCG Loss (K_pcg steps on SPD H_tilde x = b_tilde)
         loss_pcg = zero
-        if lambda_pcg > 0.0 and pcg_unroll_iters > 0:
+        if lambda_pcg > 0.0 and pcg_unroll_iters > 0 and z2_is_spd:
             b_pcg = z2.detach()
             r = b_pcg
             r0_sq = (r * r).sum().clamp_min(1e-12)
+            r0_val = float(r0_sq.detach().item())
             z = op.apply_whitened(r)
             p = z
             rz = (r * z).sum()
             pcg_ok = True
+            steps_done = 0
             for _ in range(pcg_unroll_iters):
                 ap = _SymmetricMatvecFn.apply(p, hvp_whitened)
                 pap = (p * ap).sum()
-                if not torch.isfinite(pap) or float(pap.detach().item()) <= 1e-8:
+                p_sq = float((p * p).sum().detach().item())
+                pap_val = float(pap.detach().item())
+                # Relative Rayleigh check in whitened coords: abort cleanly if H_tilde is indefinite
+                if (
+                    not torch.isfinite(pap)
+                    or p_sq <= 1e-18
+                    or (pap_val / max(p_sq, 1e-12)) <= 1e-3
+                ):
                     pcg_ok = False
                     break
                 alpha = rz / pap.clamp_min(1e-8)
-                r = r - alpha * ap
+                r_next = r - alpha * ap
+                r_next_val = float((r_next * r_next).sum().detach().item())
+                if not math.isfinite(r_next_val) or r_next_val > 25.0 * r0_val:
+                    pcg_ok = False
+                    break
+                r = r_next
+                steps_done += 1
                 z = op.apply_whitened(r)
                 rz_new = (r * z).sum()
                 if not torch.isfinite(rz_new) or float(rz_new.detach().item()) <= 1e-18:
@@ -490,13 +597,99 @@ def _hutchinson_and_unrolled_pcg_loss(
                 beta = rz_new / rz.clamp_min(1e-18)
                 p = z + beta * p
                 rz = rz_new
-            if pcg_ok:
+            if pcg_ok and steps_done > 0:
                 r_end_sq = (r * r).sum()
                 if torch.isfinite(r_end_sq):
-                    loss_pcg = 0.5 * torch.log((r_end_sq + 1e-10) / (r0_sq + 1e-10)).clamp(-8.0, 4.0)
+                    loss_pcg = 0.5 * torch.log((r_end_sq + 1e-10) / (r0_sq + 1e-10)).clamp(-8.0, 2.0)
 
     p_err_val = sum(raw_errs) / float(len(raw_errs)) if raw_errs else 0.0
     return loss_hutch, loss_pcg, p_err_val
+
+
+def _saddle_schur_loss(
+    solver: GeodeSolver,
+    rng: random.Random,
+    device: torch.device,
+    pcg_unroll_iters: int = 3,
+) -> Tensor:
+    """Track 9 self-supervised Monolithic FSI Saddle-Point Schur loss.
+
+    Trains GEODE 3.0's shared parameter set theta simultaneously on BOTH primal elastic block `A`
+    and added-mass fluid Schur complement `S_hat = C + diag(B D_A^{-1} B^T)` across rho_f/rho_s
+    in [1, 1000] so `GeodeSaddlePointOperator = diag(P_A, P_S)` preconditions MINRES rapidly!
+    """
+    bn = rng.choice([4, 5] if device.type == "cuda" else [4])
+    prob = make_monolithic_fsi_saddle_scene(
+        nx=bn,
+        ny=bn,
+        nz=bn,
+        plate_n=3,
+        rho_fluid=10.0 ** rng.uniform(0.5, 2.5),
+        rho_solid=1.0,
+        density_contrast=10.0 ** rng.uniform(0.0, 3.0),
+        with_rubble=rng.random() < 0.7,
+        seed=rng.randint(0, 100_000),
+        device=device,
+    )
+    scfg = solver.cfg
+    p_hier = build_amg_hierarchy(
+        prob.primal_graph,
+        num_levels=scfg.num_levels,
+        use_6dof_coarse=scfg.use_6dof_coarse,
+        use_true_sheaf=scfg.use_true_sheaf,
+        use_native_6dof_gauge=scfg.use_native_6dof_gauge,
+        adaptive_levels=scfg.adaptive_levels,
+        max_levels=scfg.max_levels,
+        min_coarse_nodes=scfg.min_coarse_nodes,
+    )
+    d_hier = build_amg_hierarchy(
+        prob.dual_graph,
+        num_levels=scfg.num_levels,
+        use_6dof_coarse=scfg.use_6dof_coarse,
+        use_true_sheaf=scfg.use_true_sheaf,
+        use_native_6dof_gauge=scfg.use_native_6dof_gauge,
+        adaptive_levels=scfg.adaptive_levels,
+        max_levels=scfg.max_levels,
+        min_coarse_nodes=scfg.min_coarse_nodes,
+    )
+    saddle_op = solver.build_saddle_point_operator(
+        prob.primal_graph,
+        p_hier,
+        -prob.f_rhs,
+        prob.dual_graph,
+        d_hier,
+        -prob.g_rhs,
+    )
+    _, Du_inv, _, Ru_inv = prob.primal_graph.whiten_blocks()
+    _, Dp_inv, _, Rp_inv = prob.dual_graph.whiten_blocks()
+    gu_t = prob.primal_graph.whiten_grad(-prob.f_rhs, Du_inv, Ru_inv)
+    gp_t = prob.dual_graph.whiten_grad(-prob.g_rhs, Dp_inv, Rp_inv)
+
+    lh_u, lpcg_u, _ = _hutchinson_and_unrolled_pcg_loss(
+        prob.primal_scene,
+        prob.primal_state,
+        prob.primal_graph,
+        p_hier,
+        saddle_op.op_A,
+        gu_t,
+        rng,
+        pcg_unroll_iters=pcg_unroll_iters,
+        lambda_precond=1.0,
+        lambda_pcg=1.0,
+    )
+    lh_p, lpcg_p, _ = _hutchinson_and_unrolled_pcg_loss(
+        prob.dual_scene,
+        prob.dual_state,
+        prob.dual_graph,
+        d_hier,
+        saddle_op.op_S,
+        gp_t,
+        rng,
+        pcg_unroll_iters=pcg_unroll_iters,
+        lambda_precond=1.0,
+        lambda_pcg=1.0,
+    )
+    return 0.5 * (lh_u + lh_p) + 0.35 * (lpcg_u + lpcg_p)
 
 
 def _sgs_flux_loss(
@@ -504,10 +697,25 @@ def _sgs_flux_loss(
     rng: random.Random,
     device: torch.device,
 ) -> Tensor:
-    """Track 6 self-supervised GENERIC conservative flux SGS loss on 3D Taylor-Green bricks."""
+    """Track 10 self-supervised Metriplectic (L, M, e_sgs) conservative flux SGS loss."""
     if solver.sgs_flux_head is None:
         return torch.zeros((), device=device)
     bn = rng.choice([4, 5, 6] if device.type == "cuda" else [4])
+    if solver.cfg.use_metriplectic_sgs:
+        u0, edges, e_sgs0, u_target, e_target = make_metriplectic_fluid_graph(
+            nx=bn, ny=bn, nz=bn, voxel_size=0.20, dt=1.0 / 60.0, seed=rng.randint(0, 100_000), device=device
+        )
+        u_pred, e_pred, _ = solver.apply_metriplectic_sgs(
+            u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0
+        )
+        du_ref = u_target - u0
+        du_pred = u_pred - u0
+        u_scale = (du_ref * du_ref).sum().clamp_min(1e-8)
+        u_loss = ((du_pred - du_ref) ** 2).sum() / u_scale
+        e_scale = (e_target * e_target).sum().clamp_min(1e-8)
+        e_loss = ((e_pred - e_target) ** 2).sum() / e_scale
+        return u_loss + 0.25 * e_loss
+
     u0, edges, u_target = make_coarse_fluid_velocity_graph(
         nx=bn, ny=bn, nz=bn, voxel_size=0.20, seed=rng.randint(0, 100_000), device=device
     )
@@ -522,7 +730,7 @@ def train_geode(
     solver: GeodeSolver,
     cfg: Optional[TrainConfig] = None,
 ) -> dict[str, list[float]]:
-    """Train GEODE 2.0 unsupervised via Operator-Fusion + 4D Multiphysics Curriculum."""
+    """Train GEODE 3.0 unsupervised via Operator-Fusion + 14-Domain Multiphysics Curriculum."""
     cfg = cfg or TrainConfig()
     device = torch.device(cfg.device)
     solver.to(device)
@@ -534,27 +742,30 @@ def train_geode(
     mg_params = []
     base_params = []
     for pname, p in solver.named_parameters():
-        if "coarse_gain" in pname or "coarse_poly" in pname:
+        if "coarse_gain" in pname or "coarse_poly" in pname or "rg_gain_mlp" in pname:
             mg_params.append(p)
         else:
             base_params.append(p)
     param_groups = [{"params": base_params, "lr": cfg.lr, "weight_decay": cfg.weight_decay}]
     if mg_params:
-        param_groups.append({"params": mg_params, "lr": cfg.lr * 3.0, "weight_decay": 0.0})
+        param_groups.append({"params": mg_params, "lr": cfg.lr * 2.5, "weight_decay": 0.0})
     optimizer = torch.optim.AdamW(param_groups)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(cfg.total_steps, 1), eta_min=cfg.min_lr
     )
 
+    scfg = solver.cfg
+    hier_kwargs = dict(
+        use_6dof_coarse=scfg.use_6dof_coarse,
+        use_true_sheaf=scfg.use_true_sheaf,
+        use_native_6dof_gauge=scfg.use_native_6dof_gauge,
+        adaptive_levels=scfg.adaptive_levels,
+        max_levels=scfg.max_levels,
+        min_coarse_nodes=scfg.min_coarse_nodes,
+    )
+
     pool = [
-        _sample_procedural_scene(
-            0,
-            rng,
-            device,
-            solver.cfg.num_levels,
-            use_6dof_coarse=solver.cfg.use_6dof_coarse,
-            use_true_sheaf=solver.cfg.use_true_sheaf,
-        )
+        _sample_procedural_scene(0, rng, device, scfg.num_levels, **hier_kwargs)
         for _ in range(cfg.pool_size)
     ]
 
@@ -565,6 +776,7 @@ def train_geode(
         "energy_drop_ratio": [],
         "precond_err": [],
         "pcg_log_ratio": [],
+        "saddle_loss": [],
         "sgs_loss": [],
     }
     t0 = time.perf_counter()
@@ -579,14 +791,7 @@ def train_geode(
         idx = rng.randrange(len(pool))
         entry = pool[idx]
         if entry.age >= 10 or rng.random() < cfg.reset_prob:
-            entry = _sample_procedural_scene(
-                stage,
-                rng,
-                device,
-                solver.cfg.num_levels,
-                use_6dof_coarse=solver.cfg.use_6dof_coarse,
-                use_true_sheaf=solver.cfg.use_true_sheaf,
-            )
+            entry = _sample_procedural_scene(stage, rng, device, scfg.num_levels, **hier_kwargs)
             pool[idx] = entry
 
         scene = entry.scene
@@ -622,7 +827,7 @@ def train_geode(
                 hier = refresh_amg_metrics(hier, graph)
             st_before_k = st.detach()
             dq_prop, op_k, next_state = solver.propose_step(
-                graph, hier, cur_g, state=step_state, iteration=k, use_momentum=solver.cfg.use_momentum_head
+                graph, hier, cur_g, state=step_state, iteration=k, use_momentum=scfg.use_momentum_head
             )
             if k == 0:
                 st_precond = st_before_k
@@ -665,18 +870,12 @@ def train_geode(
                 ),
                 dq_prop.detach(),
                 dq_applied.detach(),
+                hierarchy=hier,
             )
             cur_g = g_k if k == K - 1 else g_k.detach()
 
         if not valid_rollout:
-            pool[idx] = _sample_procedural_scene(
-                stage,
-                rng,
-                device,
-                solver.cfg.num_levels,
-                use_6dof_coarse=solver.cfg.use_6dof_coarse,
-                use_true_sheaf=solver.cfg.use_true_sheaf,
-            )
+            pool[idx] = _sample_procedural_scene(stage, rng, device, scfg.num_levels, **hier_kwargs)
             continue
 
         gK_tilde = graph.whiten_grad(cur_g, D_inv_sqrt0, R6_inv_sqrt0)
@@ -705,6 +904,12 @@ def train_geode(
                 lambda_pcg=cfg.lambda_pcg,
             )
 
+        loss_saddle = torch.zeros((), dtype=st.x.dtype, device=device)
+        if cfg.lambda_saddle > 0.0 and (step % 4 == 0):
+            loss_saddle = _saddle_schur_loss(
+                solver, rng, device, pcg_unroll_iters=min(cfg.pcg_unroll_iters, 3)
+            ).to(st.x.dtype)
+
         loss_sgs = torch.zeros((), dtype=st.x.dtype, device=device)
         if cfg.lambda_sgs > 0.0 and solver.sgs_flux_head is not None and (step % 2 == 0):
             loss_sgs = _sgs_flux_loss(solver, rng, device).to(st.x.dtype)
@@ -714,6 +919,7 @@ def train_geode(
             + cfg.lambda_res * torch.log1p(rel_res_sq)
             + cfg.lambda_precond * loss_precond
             + cfg.lambda_pcg * loss_pcg
+            + cfg.lambda_saddle * loss_saddle
             + cfg.lambda_sgs * loss_sgs
         )
 
@@ -730,51 +936,33 @@ def train_geode(
                 best_state_dict = {k: v.detach().cpu().clone() for k, v in solver.state_dict().items()}
 
             if float(rel_res_sq.detach().item()) < 5.0:
-                pool[idx] = _advance_scene_tick(
-                    entry,
-                    st,
-                    solver.cfg.num_levels,
-                    use_6dof_coarse=solver.cfg.use_6dof_coarse,
-                    use_true_sheaf=solver.cfg.use_true_sheaf,
-                )
+                pool[idx] = _advance_scene_tick(entry, st, scfg.num_levels, **hier_kwargs)
             else:
-                pool[idx] = _sample_procedural_scene(
-                    stage,
-                    rng,
-                    device,
-                    solver.cfg.num_levels,
-                    use_6dof_coarse=solver.cfg.use_6dof_coarse,
-                    use_true_sheaf=solver.cfg.use_true_sheaf,
-                )
+                pool[idx] = _sample_procedural_scene(stage, rng, device, scfg.num_levels, **hier_kwargs)
 
             rel_res_val = math.sqrt(max(float(rel_res_sq.detach().item()), 0.0))
             drop_val = float(((E0_val - E_k.detach()) / g0_w_sq).item())
             pcg_val = float(loss_pcg.detach().item())
+            sad_val = float(loss_saddle.detach().item())
             history["step"].append(float(step))
             history["loss"].append(float(loss.detach().item()))
             history["rel_res"].append(rel_res_val)
             history["energy_drop_ratio"].append(drop_val)
             history["precond_err"].append(precond_err_val)
             history["pcg_log_ratio"].append(pcg_val)
+            history["saddle_loss"].append(sad_val)
             history["sgs_loss"].append(float(loss_sgs.detach().item()))
 
             if cfg.log_every > 0 and (step % cfg.log_every == 0 or step == 1 or step == cfg.total_steps):
                 elapsed = time.perf_counter() - t0
                 print(
-                    f"[GEODE2 step {step:4d}/{cfg.total_steps} | stg {stage} | {entry.domain:15s}] "
+                    f"[GEODE3 step {step:4d}/{cfg.total_steps} | stg {stage} | {entry.domain:17s}] "
                     f"loss={loss.item():+.4f} | rel_res={rel_res_val:.4f} | "
                     f"p_err={precond_err_val:.3f} | pcg={pcg_val:+.3f} | "
-                    f"lr={scheduler.get_last_lr()[0]:.2e} | {elapsed:.1f}s"
+                    f"sad={sad_val:+.3f} | lr={scheduler.get_last_lr()[0]:.2e} | {elapsed:.1f}s"
                 )
         else:
-            pool[idx] = _sample_procedural_scene(
-                stage,
-                rng,
-                device,
-                solver.cfg.num_levels,
-                use_6dof_coarse=solver.cfg.use_6dof_coarse,
-                use_true_sheaf=solver.cfg.use_true_sheaf,
-            )
+            pool[idx] = _sample_procedural_scene(stage, rng, device, scfg.num_levels, **hier_kwargs)
 
     if best_state_dict is not None:
         solver.load_state_dict({k: v.to(device) for k, v in best_state_dict.items()})
@@ -799,7 +987,8 @@ def train_vanilla_nedo(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(cfg.total_steps, 1), eta_min=cfg.min_lr
     )
-    pool = [_sample_procedural_scene(0, rng, device, 1, False, False) for _ in range(cfg.pool_size)]
+    flat_kw = dict(use_6dof_coarse=False, use_true_sheaf=False, use_native_6dof_gauge=False, adaptive_levels=False)
+    pool = [_sample_procedural_scene(0, rng, device, 1, **flat_kw) for _ in range(cfg.pool_size)]
     history: dict[str, list[float]] = {"step": [], "loss": [], "rel_res": []}
 
     for step in range(1, cfg.total_steps + 1):
@@ -808,7 +997,7 @@ def train_vanilla_nedo(
         idx = rng.randrange(len(pool))
         entry = pool[idx]
         if entry.age >= 10 or rng.random() < cfg.reset_prob:
-            entry = _sample_procedural_scene(stage, rng, device, 1, False, False)
+            entry = _sample_procedural_scene(stage, rng, device, 1, **flat_kw)
             pool[idx] = entry
 
         scene, graph, st = entry.scene, entry.graph, entry.state.clone()
@@ -841,7 +1030,7 @@ def train_vanilla_nedo(
             cur_g = g_k if k == K - 1 else g_k.detach()
 
         if not valid:
-            pool[idx] = _sample_procedural_scene(stage, rng, device, 1, False, False)
+            pool[idx] = _sample_procedural_scene(stage, rng, device, 1, **flat_kw)
             continue
 
         gK_tilde = graph.whiten_grad(cur_g, D_inv_sqrt0, R6_inv_sqrt0)
@@ -852,7 +1041,7 @@ def train_vanilla_nedo(
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             optimizer.step()
             scheduler.step()
-            pool[idx] = _advance_scene_tick(entry, st, 1, False, False)
+            pool[idx] = _advance_scene_tick(entry, st, 1, **flat_kw)
             history["step"].append(float(step))
             history["loss"].append(float(loss.detach().item()))
             history["rel_res"].append(math.sqrt(max(float(rel_res_sq.detach().item()), 0.0)))

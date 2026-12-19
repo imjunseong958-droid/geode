@@ -54,10 +54,10 @@ def export_geode_to_kmdl(
     solver: GeodeSolver,
     out_path: str | Path,
     model_id: str = "kerf.geode",
-    version: str = "2.0.0",
+    version: str = "3.0.0",
     dtype: str = "f16",
 ) -> dict[str, Any]:
-    """Export trained GEODE 2.0 weights to a verified, 64-byte-aligned .kmdl v2 binary capsule."""
+    """Export trained GEODE 3.0 weights to a verified, 64-byte-aligned .kmdl v2 binary capsule."""
     if dtype not in ("f16", "f32"):
         raise ValueError(f"Unsupported kmdl dtype '{dtype}', expected 'f16' or 'f32'")
 
@@ -89,8 +89,8 @@ def export_geode_to_kmdl(
             raise ValueError(f"Parameter '{name}' contains non-finite values")
         append_tensor(name, arr, kmdl_dtype)
 
-    # Pack full GEODE 2.0 architectural hyperparameters into a compact f32 tensor (prefix-compatible
-    # with GEODE 1.x indices [0..10], extended with GEODE 2.0 flags [10..19]).
+    # Pack full GEODE 3.0 architectural hyperparameters into a compact f32 tensor (prefix-compatible
+    # with GEODE 1.x [0..10] and GEODE 2.0 [10..18], extended with GEODE 3.0 Tracks 7-10 [18..26]).
     cfg = solver.cfg
     hyper = np.array(
         [
@@ -104,7 +104,7 @@ def export_geode_to_kmdl(
             1.0 if cfg.use_anisotropic_edge else 0.0,
             float(cfg.coarse_poly_order),
             1.0 if cfg.use_phi_gating else 0.0,
-            # GEODE 2.0 extensions [10..19]
+            # GEODE 2.0 extensions [10..18]
             1.0 if cfg.use_6dof_coarse else 0.0,
             1.0 if cfg.use_true_sheaf else 0.0,
             1.0 if cfg.use_smoothed_prolongation else 0.0,
@@ -113,6 +113,15 @@ def export_geode_to_kmdl(
             1.0 if cfg.use_sgs_flux_head else 0.0,
             float(GEODE_NODE_SCALARS),
             float(GEODE_EDGE_SCALARS),
+            # GEODE 3.0 extensions [18..26] (Tracks 7-10)
+            1.0 if cfg.use_native_6dof_gauge else 0.0,
+            1.0 if cfg.use_anisotropic_rot_weight else 0.0,
+            1.0 if cfg.adaptive_levels else 0.0,
+            1.0 if cfg.use_continuous_rg_gain else 0.0,
+            1.0 if cfg.use_metriplectic_sgs else 0.0,
+            float(cfg.max_levels),
+            float(cfg.min_coarse_nodes),
+            float(cfg.sgs_rev_max_angle),
         ],
         dtype=np.float32,
     )
@@ -138,18 +147,20 @@ def export_geode_to_kmdl(
             ],
         },
         "tensors": tensor_specs,
-        "estimated_step_us": 60 if cfg.hidden_node <= 48 else (90 if cfg.hidden_node <= 64 else 160),
+        "estimated_step_us": 65 if cfg.hidden_node <= 48 else (95 if cfg.hidden_node <= 64 else 165),
         "max_storage_buffers": 6,
         "metadata": {
             "family": "GEODE",
-            "generation": "2",
+            "generation": "3",
             "license": GEODE_NONCOMMERCIAL_LICENSE,
             "domain_partition": "2-domain (ZeroModel + GEODE)",
             "params": str(solver.num_parameters()),
             "weight_dtype": dtype,
-            "equivariance": "Parity-Graded O(3)/Cl(3,0)-Hodge-Sheaf-SPD",
+            "equivariance": "Parity-Graded O(3)/SE(3)-Gauge-Cl(3,0)-Hodge-Sheaf-Metriplectic-SPD",
             "features": (
-                f"6dof={int(cfg.use_6dof_coarse)},sheaf={int(cfg.use_true_sheaf)},"
+                f"native6dof={int(cfg.use_native_6dof_gauge)},wrot={int(cfg.use_anisotropic_rot_weight)},"
+                f"rg={int(cfg.adaptive_levels)},rgmlp={int(cfg.use_continuous_rg_gain)},"
+                f"schur=1,metriplectic={int(cfg.use_metriplectic_sgs)},"
                 f"gamblet={int(cfg.use_smoothed_prolongation)},sgs={int(cfg.use_sgs_flux_head)}"
             ),
         },
