@@ -244,7 +244,7 @@ def run_benchmark_suite(
     iters: int = 10,
     out_json: Optional[str | Path] = None,
 ) -> dict:
-    """Run all GEODE 3.0 benchmarks: 14 Forward Nonlinear Suites, Linear PCG, Track 9 Saddle MINRES,
+    """Run all GEODE 4.0 benchmarks: 14 Forward Nonlinear Suites, Linear PCG, Track 9 Saddle MINRES,
     Track 8 Adaptive RG Scaling, B7 IFT Adjoint, and Track 10 Metriplectic SGS."""
     geode_solver.to(device).eval()
     if nedo_baseline is not None:
@@ -269,7 +269,7 @@ def run_benchmark_suite(
         rows.append(
             _row(
                 name,
-                "GEODE3(Stage1)",
+                "GEODE4(Stage1)",
                 geode_solver.num_parameters(),
                 solve_geode(geode_solver, scene, state0, iters=iters, polish_newton_pcg_steps=0),
             )
@@ -277,7 +277,7 @@ def run_benchmark_suite(
         rows.append(
             _row(
                 name,
-                "GEODE3(P-LBFGS)",
+                "GEODE4(P-LBFGS)",
                 geode_solver.num_parameters(),
                 solve_geode_plbfgs(geode_solver, scene, state0, iters=iters, refresh_every=max(iters // 2, 4)),
             )
@@ -483,10 +483,14 @@ def run_ablation_study(
     device: str = "cpu",
     eval_iters: int = 10,
 ) -> list[dict]:
-    """Run the controlled GEODE 3.0 ablation study isolating Tracks 1–10."""
+    """Run the controlled GEODE 4.0 ablation study isolating Tracks 1–14."""
     variants = [
-        ("GEODE 3.0 Core (Full)", GeodeConfig.core()),
-        ("GEODE 3.0 SPD-Core (T5)", GeodeConfig.spd_core()),
+        ("GEODE 4.0 Core (Full)", GeodeConfig.core()),
+        ("GEODE 4.0 SPD-Core (T5/T13)", GeodeConfig.spd_core()),
+        ("w/o Aniso Tensor Sheaf (T11)", GeodeConfig(use_aniso_tensor_sheaf=False)),
+        ("w/o Galerkin Coarse (T12)", GeodeConfig(use_galerkin_coarse=False)),
+        ("w/o Mult V-Cycle (T12)", GeodeConfig(use_multiplicative_vcycle=False)),
+        ("w/o Coarsest Cholesky (T12)", GeodeConfig(use_coarsest_direct_solve=False)),
         ("w/o Native 6-DOF Gauge (T7A)", GeodeConfig(use_native_6dof_gauge=False)),
         ("w/o Aniso w_rot (T7B)", GeodeConfig(use_anisotropic_rot_weight=False)),
         ("w/o Adaptive RG Depth/MLP (T8)", GeodeConfig(adaptive_levels=False, use_continuous_rg_gain=False)),
@@ -530,10 +534,10 @@ def run_ablation_study(
 
 
 def format_markdown_table(payload: dict) -> str:
-    """Format GEODE 3.0 benchmark payload as valid GitHub Markdown."""
+    """Format GEODE 4.0 benchmark payload as valid GitHub Markdown."""
     lines = [
         "",
-        "### Forward 4D Multiphysics Benchmark (GEODE 3.0)",
+        "### Forward 4D Multiphysics Benchmark (GEODE 4.0)",
         "| Benchmark | Method | Params | FP16 KB | Iters | Time (ms) | E_final | Whitened g_norm | Pens |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
@@ -547,8 +551,8 @@ def format_markdown_table(payload: dict) -> str:
         lines.extend(
             [
                 "",
-                "### Linear SPD-PCG Acceptance Table (CG vs Block-Jacobi vs GEODE 3.0)",
-                "| Problem | CG Iters | Jacobi Iters | GEODE 3.0 Iters | Lvls | vs Jacobi | vs CG | Build (ms) | Solve (ms) |",
+                "### Linear SPD-PCG Acceptance Table (CG vs Block-Jacobi vs GEODE 4.0)",
+                "| Problem | CG Iters | Jacobi Iters | GEODE 4.0 Iters | Lvls | vs Jacobi | vs CG | Build (ms) | Solve (ms) |",
                 "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
@@ -564,7 +568,7 @@ def format_markdown_table(payload: dict) -> str:
             [
                 "",
                 "### Track 9: Monolithic Added-Mass FSI Saddle-Point MINRES (Shared-Weight 2-Block Schur)",
-                "| Problem | rho_f/rho_s | MINRES | Block-Jacobi | GEODE 3.0 Schur | vs Jacobi | vs MINRES |",
+                "| Problem | rho_f/rho_s | MINRES | Block-Jacobi | GEODE 4.0 Schur | vs Jacobi | vs MINRES |",
                 "|---|---:|---:|---:|---:|---:|---:|",
             ]
         )
@@ -578,8 +582,8 @@ def format_markdown_table(payload: dict) -> str:
         lines.extend(
             [
                 "",
-                "### Track 8: Adaptive-RG Depth L(N) Mesh Scaling",
-                "| Grid | Nodes | RG Depth L | Jacobi PCG | GEODE 3.0 PCG | vs Jacobi |",
+                "### Track 8/12: Adaptive-RG Galerkin V-Cycle Depth L(N) Mesh Scaling",
+                "| Grid | Nodes | RG Depth L | Jacobi PCG | GEODE 4.0 PCG | vs Jacobi |",
                 "|---|---:|---:|---:|---:|---:|",
             ]
         )
@@ -594,7 +598,7 @@ def format_markdown_table(payload: dict) -> str:
     lines.append("")
     lines.append(
         f"**B7 IFT Adjoint Backward Pass**: Jacobi-PCG = `{ift['jacobi_cg_iters']}` iters "
-        f"({ift['jacobi_ms']:.2f} ms) vs **GEODE 3.0 SPD-PCG** = `{ift['geode_spd_cg_iters']}` iters "
+        f"({ift['jacobi_ms']:.2f} ms) vs **GEODE 4.0 SPD-PCG** = `{ift['geode_spd_cg_iters']}` iters "
         f"({ift['geode_spd_ms']:.2f} ms, **{speedup:.2f}x fewer CG iters**) | "
         f"cosine sim = `{ift['adjoint_cosine_similarity']}`"
     )
@@ -611,7 +615,7 @@ def format_markdown_table(payload: dict) -> str:
 
 
 def format_ascii_table(payload: dict) -> str:
-    """Format GEODE 3.0 benchmark payload as a crisp fixed-width ASCII table for stdout."""
+    """Format GEODE 4.0 benchmark payload as a crisp fixed-width ASCII table for stdout."""
     header = (
         f"{'Benchmark':28s} | {'Method':18s} | {'Params':>7s} | {'KB':>5s} | {'It':>2s} | "
         f"{'Time(ms)':>8s} | {'E_final':>10s} | {'||g~||':>9s} | {'Pen':>3s}"
@@ -631,7 +635,7 @@ def format_ascii_table(payload: dict) -> str:
     if "Linear_PCG_Table" in payload:
         lines.append(sep)
         lines.append(
-            f"{'Linear PCG Problem':32s} | {'CG':>4s} | {'Jac':>4s} | {'GEO3':>4s} | {'Lv':>2s} | {'vsJac':>6s} | {'Build':>7s} | {'Solve':>7s}"
+            f"{'Linear PCG Problem':32s} | {'CG':>4s} | {'Jac':>4s} | {'GEO4':>4s} | {'Lv':>2s} | {'vsJac':>6s} | {'Build':>7s} | {'Solve':>7s}"
         )
         for pname, m in payload["Linear_PCG_Table"].items():
             lines.append(
@@ -642,7 +646,7 @@ def format_ascii_table(payload: dict) -> str:
     if "Saddle_MINRES_Table" in payload:
         lines.append(sep)
         lines.append(
-            f"{'Track 9 Saddle MINRES':32s} | {'Unp':>4s} | {'Jac':>4s} | {'GEO3':>4s} | {'vsJac':>6s} | {'vsUnp':>6s}"
+            f"{'Track 9 Saddle MINRES':32s} | {'Unp':>4s} | {'Jac':>4s} | {'GEO4':>4s} | {'vsJac':>6s} | {'vsUnp':>6s}"
         )
         for sname, m in payload["Saddle_MINRES_Table"].items():
             lines.append(
@@ -652,7 +656,7 @@ def format_ascii_table(payload: dict) -> str:
     if "Adaptive_RG_Scaling" in payload:
         lines.append(sep)
         lines.append(
-            f"{'Track 8 Adaptive RG Grid':24s} | {'Nodes':>6s} | {'Depth':>5s} | {'Jac':>4s} | {'GEO3':>4s} | {'vsJac':>6s}"
+            f"{'Track 8/12 Adaptive RG Grid':24s} | {'Nodes':>6s} | {'Depth':>5s} | {'Jac':>4s} | {'GEO4':>4s} | {'vsJac':>6s}"
         )
         for rg in payload["Adaptive_RG_Scaling"]:
             g_lbl = f"{rg['grid_n']}x{rg['grid_n']}"
@@ -665,7 +669,7 @@ def format_ascii_table(payload: dict) -> str:
     lines.append(sep)
     lines.append(
         f"B7 IFT Adjoint: Jacobi-PCG = {ift['jacobi_cg_iters']} iters ({ift['jacobi_ms']:.2f} ms) vs "
-        f"GEODE 3.0 SPD-PCG = {ift['geode_spd_cg_iters']} iters ({ift['geode_spd_ms']:.2f} ms, "
+        f"GEODE 4.0 SPD-PCG = {ift['geode_spd_cg_iters']} iters ({ift['geode_spd_ms']:.2f} ms, "
         f"{speedup:.2f}x fewer CG iters) | cos_sim = {ift['adjoint_cosine_similarity']}"
     )
     return "\n".join(lines)

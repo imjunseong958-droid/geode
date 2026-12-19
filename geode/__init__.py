@@ -1,4 +1,4 @@
-"""GEODE 3.0: Gauge-Equivariant Adaptive-RG Metriplectic Unified 4D Multiphysics Operator."""
+"""GEODE 4.0: Gauge-Equivariant Anisotropic-Sheaf Galerkin Multiplicative Unified 4D Multiphysics Operator."""
 
 from geode.spec import (
     EDGE_BENDING,
@@ -15,6 +15,8 @@ from geode.spec import (
     FIBER_ROD_FRAME,
     FIBER_SCALAR_FIELD,
     GEODE_EDGE_SCALARS,
+    GEODE_HYPER_LEN,
+    GEODE_MOM_SCALARS,
     GEODE_NODE_SCALARS,
     GEODE_RG_GAIN_SCALARS,
     GEODE_SGS_SCALARS,
@@ -34,6 +36,7 @@ try:
         SheafGaugeMap,
         SheafGraph,
         build_amg_hierarchy,
+        compute_anisotropic_sheaf_edge_tensors,
         fuse_rigid_pairs_to_6dof_gauge,
         refresh_amg_metrics,
     )
@@ -57,6 +60,8 @@ __all__ = [
     "FIBER_ROD_FRAME",
     "FIBER_SCALAR_FIELD",
     "GEODE_EDGE_SCALARS",
+    "GEODE_HYPER_LEN",
+    "GEODE_MOM_SCALARS",
     "GEODE_NODE_SCALARS",
     "GEODE_RG_GAIN_SCALARS",
     "GEODE_SGS_SCALARS",
@@ -69,6 +74,7 @@ __all__ = [
     "SheafGaugeMap",
     "SheafGraph",
     "build_amg_hierarchy",
+    "compute_anisotropic_sheaf_edge_tensors",
     "fuse_rigid_pairs_to_6dof_gauge",
     "refresh_amg_metrics",
 ]

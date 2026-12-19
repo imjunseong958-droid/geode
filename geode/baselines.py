@@ -47,7 +47,7 @@ from geode.sheaf import (
 
 
 def _build_solver_hierarchy(solver: GeodeSolver, graph: SheafGraph) -> AmgHierarchy:
-    """Build an Adaptive-RG / Native 6-DOF Gauge AMG hierarchy matching `solver.cfg`."""
+    """Build an Adaptive-RG / Galerkin / Native 6-DOF Gauge AMG hierarchy matching `solver.cfg`."""
     return build_amg_hierarchy(
         graph,
         num_levels=solver.cfg.num_levels,
@@ -57,6 +57,8 @@ def _build_solver_hierarchy(solver: GeodeSolver, graph: SheafGraph) -> AmgHierar
         adaptive_levels=solver.cfg.adaptive_levels,
         max_levels=solver.cfg.max_levels,
         min_coarse_nodes=solver.cfg.min_coarse_nodes,
+        use_aniso_tensor_sheaf=solver.cfg.use_aniso_tensor_sheaf,
+        use_galerkin_coarse=solver.cfg.use_galerkin_coarse,
     )
 
 
@@ -348,19 +350,22 @@ def solve_geode_plbfgs(
             with torch.no_grad():
                 direction = -op.apply_physical(cur_g) * lane
 
-        trunc_frac = 0.0
+        r_trunc_normal: Optional[Tensor] = None
+        trunc_active_mask: Optional[Tensor] = None
         if use_dat:
             with torch.no_grad():
                 raw_dir = direction
                 direction, n_proj = scene.planar_dat_filter(st, direction)
                 if n_proj > 0:
-                    raw_n = float(torch.linalg.norm(raw_dir).item())
-                    diff_n = float(torch.linalg.norm(direction - raw_dir).item())
-                    trunc_frac = diff_n / max(raw_n, 1e-12)
-                    if trunc_frac > 0.5:
-                        s_hist.clear()
-                        y_hist.clear()
-                        rho_hist.clear()
+                    r_trunc = raw_dir - direction
+                    rt_norm = torch.linalg.norm(r_trunc, dim=-1, keepdim=True)
+                    trunc_active_mask = rt_norm > 1e-10
+                    if bool(trunc_active_mask.any().item()):
+                        r_trunc_normal = torch.where(
+                            trunc_active_mask,
+                            r_trunc / rt_norm.clamp_min(1e-12),
+                            torch.zeros_like(r_trunc),
+                        )
 
         alpha = 1.0
         accepted = False
@@ -369,18 +374,27 @@ def solve_geode_plbfgs(
             st_trial = scene.retract(st, alpha * direction)
             E_trial, g_trial = scene.energy_and_grad(st_trial)
             if torch.isfinite(E_trial) and E_trial <= cur_E + 1e-9:
-                if trunc_frac <= 0.15:
-                    s_k = alpha * direction
-                    y_k = g_trial - prev_g
-                    sy = float((s_k * y_k).sum().item())
-                    if sy > 1e-12:
-                        if len(s_hist) == history:
-                            s_hist.pop(0)
-                            y_hist.pop(0)
-                            rho_hist.pop(0)
-                        s_hist.append(s_k.detach())
-                        y_hist.append(y_k.detach())
-                        rho_hist.append(1.0 / sy)
+                s_k = alpha * direction
+                y_k = g_trial - prev_g
+                # Track 14: Active-Manifold Tangent Projection preserves tangential L-BFGS curvature
+                # across sliding Planar-DAT contacts instead of resetting history on every contact step!
+                if r_trunc_normal is not None and trunc_active_mask is not None:
+                    s_n = (s_k * r_trunc_normal).sum(dim=-1, keepdim=True) * r_trunc_normal
+                    y_n = (y_k * r_trunc_normal).sum(dim=-1, keepdim=True) * r_trunc_normal
+                    s_k = torch.where(trunc_active_mask, s_k - s_n, s_k)
+                    y_k = torch.where(trunc_active_mask, y_k - y_n, y_k)
+                sy = float((s_k * y_k).sum().item())
+                sn_yn = float(
+                    (torch.linalg.norm(s_k) * torch.linalg.norm(y_k)).item()
+                )
+                if sy > max(1e-12, 1e-6 * sn_yn):
+                    if len(s_hist) == history:
+                        s_hist.pop(0)
+                        y_hist.pop(0)
+                        rho_hist.pop(0)
+                    s_hist.append(s_k.detach())
+                    y_hist.append(y_k.detach())
+                    rho_hist.append(1.0 / sy)
                 st, cur_E, cur_g = st_trial, E_trial, g_trial
                 accepted = True
                 break
