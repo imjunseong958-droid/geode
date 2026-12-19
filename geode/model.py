@@ -38,7 +38,7 @@ Model-Centric Evolution Policy:
     GEODE is the architectural source of truth. Never freeze or compromise this model's
     mathematics, stalk/edge representation, heads, or hyperparameters to stay compatible with
     legacy Industrial Kerf runtime code; when GEODE evolves alongside the physics engine,
-    Industrial Kerf (`kerf-oracle`, `kerf-gpu`, `kerf-sim`) adapts forward to match the model.
+    Industrial Kerf (`kerf-geode`, `kerf-kmdl`, `kerf-sim`) adapts forward to match the model.
 """
 
 from __future__ import annotations
@@ -77,73 +77,13 @@ from geode.sheaf import (
     stalk_lane_mask,
 )
 
-# Exact parity-graded O(3)-invariant scalar feature dimensions for GEODE 3.0.
-GEODE_NODE_SCALARS = 26
-GEODE_EDGE_SCALARS = 17
-GEODE_RG_GAIN_SCALARS = 3
-GEODE_SGS_SCALARS = 6
-
-
-@dataclass
-class GeodeConfig:
-    """Configuration for the scalable GEODE 3.0 family (Nano / SPD-Core / Core / Pro) + ablations."""
-
-    hidden_node: int = 64  # Nano=32, SPD-Core=48, Core=64, Pro=96
-    hidden_edge: int = 24  # Nano=16, SPD-Core=20, Core=24, Pro=32
-    mem_dim: int = 8  # Nano=4, SPD-Core=0, Core=8, Pro=16 (pure O(3)-invariant scalar GRU memory)
-    num_levels: int = 3  # Fixed fallback depth when adaptive_levels=False
-    max_levels: int = 8  # Track 8: Adaptive RG maximum hierarchy depth (covers N up to 10^6+)
-    min_coarse_nodes: int = 12  # Track 8: Adaptive coarsening stop threshold
-    coarse_poly_order: int = 5  # Coarsest-level symmetric Horner SPD polynomial order
-    spd_floor: float = 0.05  # Strict minimum eigenvalue eps_min > 0 of P_theta
-    edge_gain_max: float = 0.45  # Spectral stability bound keeping S_l in [0.10, 1.00]
-    prol_gain_max: float = 0.35  # Spectral stability bound keeping S_{prol,l} in [0.30, 1.00]
-    momentum_max_ratio: float = 0.75  # Guarantees <g, dq> <= -(1 - eta) <g, P_theta g> < 0
-    sgs_rev_max_angle: float = 0.35  # Track 10: Max reversible gyroscopic rotation angle (rad)
-
-    # Research & paper ablation switches (all True for full GEODE 3.0 Core/Pro/Nano)
-    use_multigrid: bool = True
-    use_6dof_coarse: bool = True  # Track 1: 6-DOF rigid-body near-nullspace SA-AMG
-    use_true_sheaf: bool = True  # Track 2: Exact nullspace-preserving Cellular Sheaf Laplacian
-    use_smoothed_prolongation: bool = True  # Track 3: Gamblet learned smoothed prolongator
-    use_phi_gating: bool = True
-    use_anisotropic_edge: bool = True
-    use_r_trunc_feedback: bool = True
-    use_scalar_memory: bool = True
-    use_momentum_head: bool = True
-    use_rank_spd_basis: bool = True
-    use_sgs_flux_head: bool = True  # Track 6/10: Metriplectic conservative-flux SGS closure head
-    # GEODE 3.0 architectural leap switches (Tracks 7–10)
-    use_native_6dof_gauge: bool = True  # Track 7A: Level-0 native 6-DOF SE(3) gauge bundle fusion
-    use_anisotropic_rot_weight: bool = True  # Track 7B: Independent rotational smoother weight w_rot
-    adaptive_levels: bool = True  # Track 8: Recursive Wilsonian RG depth up to max_levels
-    use_continuous_rg_gain: bool = True  # Track 8: Continuous RG gain MLP (3 -> 8 -> 1)
-    use_metriplectic_sgs: bool = True  # Track 10: Reversible Poisson bracket L + e_sgs backscatter
-
-    @classmethod
-    def nano(cls) -> "GeodeConfig":
-        return cls(hidden_node=32, hidden_edge=16, mem_dim=4, num_levels=3, max_levels=8)
-
-    @classmethod
-    def spd_core(cls) -> "GeodeConfig":
-        """Track 5 slim operator-only preset for ultra-fast Hybrid P-LBFGS / PCG / MINRES / IFT."""
-        return cls(
-            hidden_node=48,
-            hidden_edge=20,
-            mem_dim=0,
-            num_levels=3,
-            max_levels=8,
-            use_scalar_memory=False,
-            use_momentum_head=False,
-        )
-
-    @classmethod
-    def core(cls) -> "GeodeConfig":
-        return cls(hidden_node=64, hidden_edge=24, mem_dim=8, num_levels=3, max_levels=8)
-
-    @classmethod
-    def pro(cls) -> "GeodeConfig":
-        return cls(hidden_node=96, hidden_edge=32, mem_dim=16, num_levels=4, max_levels=8)
+from geode.spec import (
+    GEODE_EDGE_SCALARS,
+    GEODE_NODE_SCALARS,
+    GEODE_RG_GAIN_SCALARS,
+    GEODE_SGS_SCALARS,
+    GeodeConfig,
+)
 
 
 @dataclass

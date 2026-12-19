@@ -36,8 +36,8 @@ Mathematical upgrades in GEODE 3.0:
 
 Model-Centric Contract:
     The stalk/edge contract defined here is owned by `geode`. When new fiber grades, native
-    6-DOF stalks, or tensor edge maps are introduced, Industrial Kerf (`kerf-oracle` /
-    `kerf-gpu` / `kerf-sim/src/arena/geode.rs`) adapts forward to match this sheaf contract.
+    6-DOF stalks, or tensor edge maps are introduced, Industrial Kerf (`kerf-geode` /
+    `kerf-sim/src/arena/geode.rs`) adapts forward to match this sheaf contract.
 """
 
 from __future__ import annotations
@@ -50,23 +50,23 @@ from torch import Tensor
 
 from geode.math_utils import safe_unit, skew, sym_pinv_sqrt, sym_sqrt_and_inv_sqrt
 
-FIBER_DEFORMABLE = 0
-FIBER_RIGID_LIN = 1
-FIBER_RIGID_ANG = 2
-FIBER_ROD_FRAME = 3
-FIBER_SCALAR_FIELD = 4
-FIBER_RIGID_6DOF = 5
-
-EDGE_ELASTIC = 0
-EDGE_BENDING = 1
-EDGE_CONTACT = 2
-EDGE_COUPLING = 3
-EDGE_SCALAR_FLUX = 4
-EDGE_FSI_COUPLE = 5
-EDGE_TIMOSHENKO_6DOF = 6
-
-NUM_FIBER_KINDS = 6
-NUM_EDGE_KINDS = 7
+from geode.spec import (
+    EDGE_BENDING,
+    EDGE_CONTACT,
+    EDGE_COUPLING,
+    EDGE_ELASTIC,
+    EDGE_FSI_COUPLE,
+    EDGE_SCALAR_FLUX,
+    EDGE_TIMOSHENKO_6DOF,
+    FIBER_DEFORMABLE,
+    FIBER_RIGID_6DOF,
+    FIBER_RIGID_ANG,
+    FIBER_RIGID_LIN,
+    FIBER_ROD_FRAME,
+    FIBER_SCALAR_FIELD,
+    NUM_EDGE_KINDS,
+    NUM_FIBER_KINDS,
+)
 
 
 def stalk_lane_mask(
