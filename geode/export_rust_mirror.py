@@ -63,10 +63,12 @@ def render_rust_schema() -> str:
     spd = GeodeConfig.spd_core()
     pro = GeodeConfig.pro()
 
-    slot_table = "\n".join(
-        f'    ("{tensor}", {_rust_val(opt)}), // [{idx}] {name}'
+    slot_entries = [
+        (f'    ("{tensor}", {_rust_val(opt)}),', f"// [{idx}] {name}")
         for idx, (name, tensor, opt) in enumerate(GPU_TENSOR_SLOTS)
-    )
+    ]
+    col_w = max(len(lhs) for lhs, _ in slot_entries)
+    slot_table = "\n".join(f"{lhs:<{col_w}} {rhs}" for lhs, rhs in slot_entries)
 
     def preset_body(cfg: GeodeConfig) -> str:
         return (
@@ -281,16 +283,28 @@ impl GeodeConfig {{
             if self.use_phi_gating {{ 1.0 }} else {{ 0.0 }},
             if self.use_6dof_coarse {{ 1.0 }} else {{ 0.0 }},
             if self.use_true_sheaf {{ 1.0 }} else {{ 0.0 }},
-            if self.use_smoothed_prolongation {{ 1.0 }} else {{ 0.0 }},
+            if self.use_smoothed_prolongation {{
+                1.0
+            }} else {{
+                0.0
+            }},
             self.prol_gain_max,
             if self.use_momentum_head {{ 1.0 }} else {{ 0.0 }},
             if self.use_sgs_flux_head {{ 1.0 }} else {{ 0.0 }},
             GEODE_NODE_SCALARS as f32,
             GEODE_EDGE_SCALARS as f32,
             if self.use_native_6dof_gauge {{ 1.0 }} else {{ 0.0 }},
-            if self.use_anisotropic_rot_weight {{ 1.0 }} else {{ 0.0 }},
+            if self.use_anisotropic_rot_weight {{
+                1.0
+            }} else {{
+                0.0
+            }},
             if self.adaptive_levels {{ 1.0 }} else {{ 0.0 }},
-            if self.use_continuous_rg_gain {{ 1.0 }} else {{ 0.0 }},
+            if self.use_continuous_rg_gain {{
+                1.0
+            }} else {{
+                0.0
+            }},
             if self.use_metriplectic_sgs {{ 1.0 }} else {{ 0.0 }},
             self.max_levels as f32,
             self.min_coarse_nodes as f32,
