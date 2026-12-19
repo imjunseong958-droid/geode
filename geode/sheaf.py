@@ -29,6 +29,11 @@ Mathematical upgrades in GEODE 2.0:
     3. Quantized Affinity Tie-Breaking:
        Deterministic affinity bucket quantization guarantees exact O(3) equivariance even on
        uniform-stiffness regular meshes where floating-point rotation noise would alter ties.
+
+Model-Centric Contract:
+    The stalk/edge contract defined here is owned by `geode`. When new fiber grades, native
+    6-DOF stalks, or tensor edge maps are introduced, Industrial Kerf (`kerf-oracle` /
+    `kerf-sim/src/arena/geode.rs`) adapts forward to match this sheaf contract.
 """
 
 from __future__ import annotations

@@ -26,6 +26,12 @@ inside ONE ultra-compact (<= 64 KB FP16) structurally invariant .kmdl capsule:
        Exact Neumann zero-mean projection for closed fluid domains, Cross-Grade normal-flux
        restriction J_solid = e_0 n^T, and strictly momentum-conserving, discrete-time energy-
        passive (lambda_max(L_c) <= 2) conservative flux closure for 100x-1000x coarse fluids.
+
+Model-Centric Evolution Policy:
+    GEODE is the architectural source of truth. Never freeze or compromise this model's
+    mathematics, stalk/edge representation, heads, or hyperparameters to stay compatible with
+    legacy Industrial Kerf runtime code; when GEODE evolves alongside the physics engine,
+    Industrial Kerf (`kerf-oracle`, `kerf-gpu`, `kerf-sim`) adapts forward to match the model.
 """
 
 from __future__ import annotations
