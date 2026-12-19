@@ -51,6 +51,7 @@ from geode.physics import (
     make_mpm_elastoplastic_grid_scene,
     make_multiphase_variable_density_scene,
     make_rigid_stack_and_fracture_scene,
+    make_static_fracture_cantilever_scene,
     make_tet_softbody_scene,
     make_vibro_acoustic_scene,
 )
@@ -136,13 +137,14 @@ def _sample_procedural_scene(
                 "bar_3d",
                 "bending_shell",
                 "rod",
+                "fracture_cantilever",
                 "fluid_sph",
                 "fluid_brick_fsi",
                 "multiphase_1000x",
                 "mpm_elastoplastic",
                 "vibro_acoustic",
             ],
-            weights=[0.13, 0.08, 0.08, 0.10, 0.10, 0.07, 0.08, 0.10, 0.09, 0.10, 0.07],
+            weights=[0.12, 0.08, 0.08, 0.09, 0.09, 0.06, 0.08, 0.07, 0.09, 0.08, 0.09, 0.07],
         )[0]
     else:
         domain = rng.choices(
@@ -154,6 +156,7 @@ def _sample_procedural_scene(
                 "bending_shell",
                 "rod",
                 "rigid_stack",
+                "fracture_cantilever",
                 "coupled",
                 "fluid_sph",
                 "fluid_brick_fsi",
@@ -161,7 +164,7 @@ def _sample_procedural_scene(
                 "mpm_elastoplastic",
                 "vibro_acoustic",
             ],
-            weights=[0.09, 0.06, 0.06, 0.09, 0.08, 0.06, 0.10, 0.10, 0.06, 0.08, 0.08, 0.08, 0.06],
+            weights=[0.09, 0.06, 0.06, 0.08, 0.07, 0.06, 0.08, 0.08, 0.09, 0.05, 0.07, 0.07, 0.08, 0.06],
         )[0]
 
     stiff_exp = rng.uniform(0.0, 5.0)
@@ -173,7 +176,7 @@ def _sample_procedural_scene(
 
     if domain == "cloth":
         n = rng.choice([6, 8, 12, 16, 20] if is_cuda else [5, 6, 8])
-        mu = 10.0 ** rng.uniform(1.0, 3.3)
+        mu = 10.0 ** rng.uniform(1.0, 4.5)
         scene, state = make_cloth_scene(
             grid_n=n,
             layers=1,
@@ -189,17 +192,17 @@ def _sample_procedural_scene(
         )
     elif domain == "cloth_multi":
         n = rng.choice([6, 8, 10] if is_cuda else [5, 6])
-        mu = 10.0 ** rng.uniform(1.5, 3.0)
+        mu = 10.0 ** rng.uniform(1.5, 5.0)
         scene, state = make_cloth_scene(
             grid_n=n,
             layers=2,
             stiffness_mu=mu,
             stiffness_lam=mu * 2.5,
-            bending_k=0.02,
+            bending_k=0.02 if rng.random() < 0.6 else 0.0,
             stiffness_contrast=stiff_contrast,
             mass_contrast=mass_contrast,
             dt=dt,
-            with_sphere=True,
+            with_sphere=rng.random() < 0.5,
             device=device,
         )
         if rng.random() < 0.75:
@@ -271,6 +274,14 @@ def _sample_procedural_scene(
         # Randomize rotational vs translational glue stiffness ratio for Track 7B w_rot training!
         if scene.glue_k_rot is not None:
             scene.glue_k_rot = scene.glue_k_rot * (10.0 ** rng.uniform(-1.5, 1.5))
+    elif domain == "fracture_cantilever":
+        scene, state = make_static_fracture_cantilever_scene(
+            num_shards=rng.choice([8, 12, 16, 24, 32] if is_cuda else [6, 8, 12, 16]),
+            side=rng.choice([0.1, 0.2, 0.5]),
+            youngs_modulus=10.0 ** rng.uniform(6.0, 9.0),
+            dt=1.0,
+            device=device,
+        )
     elif domain == "fluid_sph":
         fn = rng.choice([3, 4, 5] if is_cuda else [3, 4])
         scene, state = make_fluid_buoyancy_scene(
@@ -539,7 +550,7 @@ def _hutchinson_and_unrolled_pcg_loss(
             (hv,) = torch.autograd.grad((g_h * v_phys).sum(), dq_h, retain_graph=True)
             hv_d = (hv * lane).detach()
             with torch.no_grad():
-                return op.whiten_grad(hv_d) + 1e-4 * v_tilde
+                return op.whiten_grad(hv_d) + 1e-8 * v_tilde
 
         # 1. Scale-invariant optimal-scale dual-spectrum Hutchinson loss (reuse hz_1, hz_2 for PCG!)
         loss_hutch = zero
@@ -554,7 +565,7 @@ def _hutchinson_and_unrolled_pcg_loss(
                 continue
             rq = float((z_k * hz_k).sum().item())
             hz_norm = float(torch.linalg.norm(hz_k).item())
-            if rq <= 1e-4 or hz_norm > 500.0:
+            if rq <= 1e-8 or hz_norm > 500.0:
                 continue
             hz_list[k_idx] = hz_k
             spd_flags[k_idx] = True
@@ -590,7 +601,7 @@ def _hutchinson_and_unrolled_pcg_loss(
                 b_pcg = hz_list[0].detach()
 
             e0_sq = (x_star * b_pcg).sum()
-            if torch.isfinite(e0_sq) and float(e0_sq.detach().item()) > 1e-6:
+            if torch.isfinite(e0_sq) and float(e0_sq.detach().item()) > 1e-10:
                 x = torch.zeros_like(b_pcg)
                 r = b_pcg
                 z = op.apply_whitened(r)
@@ -605,7 +616,7 @@ def _hutchinson_and_unrolled_pcg_loss(
                     if (
                         not torch.isfinite(pap)
                         or p_sq <= 1e-18
-                        or (pap_val / max(p_sq, 1e-12)) <= 1e-5
+                        or (pap_val / max(p_sq, 1e-12)) <= 1e-8
                     ):
                         break
                     alpha = rz / pap.clamp_min(1e-12)

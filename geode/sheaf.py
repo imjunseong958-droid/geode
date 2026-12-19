@@ -182,10 +182,24 @@ class SheafGaugeMap:
     ext_is_upper_half: Tensor  # (N_ext,) bool (True => maps to lanes [3:6], False => lanes [0:3])
     ext_fiber_kind: Tensor  # (N_ext,) int64
     ext_free_mask: Tensor  # (N_ext,) bool
-    ext_ang_scale: Optional[Tensor] = None  # (N_ext,) float > 0 (r_gyr on paired rigid angular nodes, else 1)
+    ext_ang_scale: Optional[Tensor] = None  # (N_ext,) float > 0 (r_gyr on rigid angular lanes, else 1)
+    is_native_6dof: bool = False  # True when external layout is already (N, 6) physical [x, theta]
+    ext_lane_free_mask: Optional[Tensor] = None  # (N_ext, 6) optional per-lane mask for native 6-DOF
+
+    @property
+    def ext_dof_dim(self) -> int:
+        return 6 if self.is_native_6dof else 3
+
+    def matches_external(self, t: Tensor) -> bool:
+        return t.shape[-1] == self.ext_dof_dim and t.shape[0] == self.num_ext_nodes
 
     def pack_force(self, f_ext: Tensor) -> Tensor:
-        """Covector embedding `E f_ext`: `(N_ext, 3)` -> `(N_gauge, 6)` with uniform force units."""
+        """Covector embedding `E f_ext`: `(N_ext, 3|6)` -> `(N_gauge, 6)` with uniform force units."""
+        if self.is_native_6dof:
+            out = f_ext.clone()
+            if self.ext_ang_scale is not None:
+                out[:, 3:] = out[:, 3:] / self.ext_ang_scale.unsqueeze(-1).clamp_min(1e-8)
+            return out
         out = torch.zeros((self.num_gauge_nodes, 6), dtype=f_ext.dtype, device=f_ext.device)
         lo = ~self.ext_is_upper_half
         hi = self.ext_is_upper_half
@@ -199,7 +213,12 @@ class SheafGaugeMap:
         return out
 
     def pack_disp(self, dq_ext: Tensor) -> Tensor:
-        """Primal displacement embedding `E^{-1} dq_ext`: `(N_ext, 3)` -> `(N_gauge, 6)` (`(u, r_gyr * theta)`)."""
+        """Primal displacement embedding `E^{-1} dq_ext`: `(N_ext, 3|6)` -> `(N_gauge, 6)` (`(u, r_gyr * theta)`)."""
+        if self.is_native_6dof:
+            out = dq_ext.clone()
+            if self.ext_ang_scale is not None:
+                out[:, 3:] = out[:, 3:] * self.ext_ang_scale.unsqueeze(-1)
+            return out
         out = torch.zeros((self.num_gauge_nodes, 6), dtype=dq_ext.dtype, device=dq_ext.device)
         lo = ~self.ext_is_upper_half
         hi = self.ext_is_upper_half
@@ -213,7 +232,18 @@ class SheafGaugeMap:
         return out
 
     def unpack_disp(self, dq_gauge: Tensor) -> Tensor:
-        """Exact transpose adjoint `E^T dq_gauge`: `(N_gauge, 6)` -> `(N_ext, 3)`."""
+        """Exact transpose adjoint `E^T dq_gauge`: `(N_gauge, 6)` -> `(N_ext, 3|6)`."""
+        if self.is_native_6dof:
+            out = dq_gauge.clone()
+            if self.ext_ang_scale is not None:
+                out[:, 3:] = out[:, 3:] / self.ext_ang_scale.unsqueeze(-1).clamp_min(1e-8)
+            return out * stalk_lane_mask(
+                self.ext_fiber_kind,
+                self.ext_free_mask,
+                dq_gauge.dtype,
+                dof_dim=6,
+                lane_free_mask=self.ext_lane_free_mask,
+            )
         out = torch.zeros((self.num_ext_nodes, 3), dtype=dq_gauge.dtype, device=dq_gauge.device)
         lo = ~self.ext_is_upper_half
         hi = self.ext_is_upper_half
@@ -263,6 +293,7 @@ class AmgLevel:
     stiff_ratio: Optional[Tensor] = None  # (N_l,) float in [0, 1]
     free_mask: Optional[Tensor] = None  # (N_l,) bool
     lane_free_mask: Optional[Tensor] = None  # (N_l, d) optional per-lane free mask for partially pinned 6-DOF
+    nullspace_zero_mean: Optional[Tensor] = None  # (N_l,) bool closed-Neumann zero-mean scalar mask
     # Track 11: Precomputed Anderson-Duffin anisotropic edge-tensor sheaf normalization
     edge_W_tilde: Optional[Tensor] = None  # (E, d_e, d_e) compliance-capped physical edge tensor
     edge_W_hat: Optional[Tensor] = None  # (E, d_e, d_e) rho-normalized physical edge tensor W_tilde / rho_e
@@ -422,17 +453,139 @@ def fuse_rigid_pairs_to_6dof_gauge(
     graph: SheafGraph,
     use_true_sheaf: bool = True,
 ) -> tuple[SheafGraph, Optional[SheafGaugeMap]]:
-    """Track 7A — Transparently fuse split `(FIBER_RIGID_LIN, FIBER_RIGID_ANG)` pairs into native
-    Level-0 `FIBER_RIGID_6DOF` SE(3) gauge stalks with exact 6x6 `D_rigid6` whitening and exact
-    kinematic SE(3) parallel-transport edge restriction maps `(J_src, J_dst)`.
+    """Track 7A — Transparently normalize both split `(FIBER_RIGID_LIN, FIBER_RIGID_ANG)` pairs
+    and native `dof_dim == 6` `FIBER_RIGID_6DOF` stalks into dimensionless Steiner-congruent
+    SE(3) gauge space (`E = diag(I_3, r_gyr^{-1} I_3)`) with exact Level-0 `(J_src, J_dst)` maps.
 
-    - If `graph` already has `dof_dim == 6` or has no `rigid_pairs`, returns `(graph, None)` (zero cost!).
-    - Otherwise builds an exact orthogonal `SheafGaugeMap` so `E^T P_gauge E` is bit-exact SPD on the
-      caller's `(N_ext, 3)` layout while uniting translational & rotational DOFs into ONE AMG tree!
+    - Guarantees `E^T P_gauge E` is bit-exact SPD on the caller's physical `[f, tau]` layout and
+      100% invariant under length-unit rescaling (mm <-> m <-> km), preserving `ker(delta) = se(3)`.
     """
+    if graph.dof_dim == 6:
+        is_r6 = graph.fiber_kind == FIBER_RIGID_6DOF
+        if not bool(is_r6.any().item()):
+            return graph, None
+        N = graph.num_nodes
+        dtype = graph.D_phys.dtype
+        device = graph.D_phys.device
+        rad_g = torch.zeros(N, dtype=dtype, device=device)
+        if graph.node_radius is not None:
+            rad_g = graph.node_radius.clone()
+        else:
+            tr_m_lin = (
+                (graph.D_mass[is_r6, 0, 0] + graph.D_mass[is_r6, 1, 1] + graph.D_mass[is_r6, 2, 2])
+                if graph.D_mass is not None
+                else torch.zeros(int(is_r6.sum().item()), dtype=dtype, device=device)
+            )
+            tr_m_ang = (
+                (graph.D_mass[is_r6, 3, 3] + graph.D_mass[is_r6, 4, 4] + graph.D_mass[is_r6, 5, 5])
+                if graph.D_mass is not None
+                else torch.zeros_like(tr_m_lin)
+            )
+            tr_p_lin = (
+                graph.D_phys[is_r6, 0, 0] + graph.D_phys[is_r6, 1, 1] + graph.D_phys[is_r6, 2, 2]
+            ).clamp_min(1e-12)
+            tr_p_ang = (
+                graph.D_phys[is_r6, 3, 3] + graph.D_phys[is_r6, 4, 4] + graph.D_phys[is_r6, 5, 5]
+            ).clamp_min(0.0)
+            use_m = (tr_m_lin > 1e-12) & (tr_m_ang > 1e-12)
+            r_sq = torch.where(
+                use_m,
+                (tr_m_ang / tr_m_lin.clamp_min(1e-12)).clamp_min(1e-10),
+                (tr_p_ang / tr_p_lin).clamp_min(1e-10),
+            )
+            rad_g[is_r6] = torch.sqrt(r_sq)
+
+        r_clamped = rad_g[is_r6].clamp_min(1e-6)
+        rad_g[is_r6] = r_clamped
+        inv_r = 1.0 / r_clamped
+        s_vec = torch.ones((int(is_r6.sum().item()), 6), dtype=dtype, device=device)
+        s_vec[:, 3:] = inv_r.unsqueeze(-1)
+        s_outer = s_vec.unsqueeze(-1) * s_vec.unsqueeze(-2)
+
+        D_phys_g = graph.D_phys.clone()
+        D_phys_g[is_r6] = D_phys_g[is_r6] * s_outer
+        D_mass_g = graph.D_mass.clone() if graph.D_mass is not None else None
+        if D_mass_g is not None:
+            D_mass_g[is_r6] = D_mass_g[is_r6] * s_outer
+        D_ext_g = graph.D_ext.clone() if graph.D_ext is not None else None
+        if D_ext_g is not None:
+            D_ext_g[is_r6] = D_ext_g[is_r6] * s_outer
+
+        edges = graph.edges
+        if (
+            use_true_sheaf
+            and graph.node_pos is not None
+            and edges.num_edges > 0
+            and (edges.J_src is None or edges.J_dst is None)
+        ):
+            k_rot = (
+                edges.stiffness_rot
+                if edges.stiffness_rot is not None
+                else torch.zeros_like(edges.stiffness)
+            )
+            J_src_g, J_dst_g = build_level0_6dof_gauge_maps(
+                edges.src,
+                edges.dst,
+                edges.edge_mid,
+                edges.edge_dir,
+                edges.stiffness,
+                k_rot,
+                graph.node_pos,
+                rad_g,
+                graph.fiber_kind,
+                edges.edge_kind,
+            )
+            edges_g = SheafEdgeBatch(
+                src=edges.src,
+                dst=edges.dst,
+                stiffness=edges.stiffness,
+                rest_len=edges.rest_len,
+                edge_dir=edges.edge_dir,
+                strain=edges.strain,
+                edge_kind=edges.edge_kind,
+                J_src=J_src_g,
+                J_dst=J_dst_g,
+                iso_ratio=edges.iso_ratio,
+                stiffness_rot=edges.stiffness_rot,
+                edge_aniso=edges.edge_aniso,
+                edge_mid=edges.edge_mid,
+            )
+        else:
+            edges_g = edges
+
+        ang_scale = torch.ones(N, dtype=dtype, device=device)
+        ang_scale[is_r6] = r_clamped
+        gauge_map = SheafGaugeMap(
+            num_ext_nodes=N,
+            num_gauge_nodes=N,
+            ext_to_gauge=torch.arange(N, dtype=torch.long, device=device),
+            ext_is_upper_half=torch.zeros(N, dtype=torch.bool, device=device),
+            ext_fiber_kind=graph.fiber_kind,
+            ext_free_mask=graph.free_mask,
+            ext_ang_scale=ang_scale,
+            is_native_6dof=True,
+            ext_lane_free_mask=graph.lane_free_mask,
+        )
+        scaled = SheafGraph(
+            num_nodes=N,
+            fiber_kind=graph.fiber_kind,
+            free_mask=graph.free_mask,
+            D_phys=D_phys_g,
+            stiff_ratio=graph.stiff_ratio,
+            edges=edges_g,
+            rigid_pairs=None,
+            D_rigid6=None,
+            D_mass=D_mass_g,
+            D_ext=D_ext_g,
+            node_pos=graph.node_pos,
+            nullspace_zero_mean=graph.nullspace_zero_mean,
+            node_radius=rad_g,
+            lane_free_mask=graph.lane_free_mask,
+        )
+        return scaled, gauge_map
+
     if (
-        graph.dof_dim == 6
-        or graph.rigid_pairs is None
+        graph.rigid_pairs is None
         or graph.D_rigid6 is None
         or graph.rigid_pairs.numel() == 0
     ):
@@ -1885,6 +2038,48 @@ def _coarsen_level_with_f2c(
     inter = c_src != c_dst
     K_deg_c_inter64 = torch.zeros((n_coarse, c_dof, c_dof), dtype=torch.float64, device=device)
     precomputed_W_gal: Optional[Tensor] = None
+    W_gal_src_all = prev.edge_W_hat if prev.edge_W_hat is not None else prev.edge_W_tilde
+    prev_use_j_all = (
+        use_true_sheaf
+        and (prev.edges.J_src is not None)
+        and (prev.edges.J_dst is not None)
+    )
+
+    # Exact intra-cluster Galerkin self-energy D_intra[c] = sum_{e=(u,v): c(u)=c(v)=c}
+    # (J_u B_u - J_v B_v)^T W_e (J_u B_u - J_v B_v).
+    # Identically zero on SE(3)-invariant bars/Timoshenko beams (ker(delta) = se(3)), and exact
+    # coarse rotational energy on isotropic DEC/FEM meshes (eliminating k=1e5 rotational overshoot!).
+    if (
+        use_galerkin_coarse
+        and c_dof == 6
+        and B64 is not None
+        and W_gal_src_all is not None
+        and prev.edges.num_edges > 0
+    ):
+        intra = ~inter
+        if bool(intra.any().item()):
+            u_in = prev.edges.src[intra]
+            v_in = prev.edges.dst[intra]
+            c_in = c_src[intra]
+            W_in64 = W_gal_src_all[intra].to(torch.float64)
+            if prev_use_j_all:
+                assert prev.edges.J_src is not None and prev.edges.J_dst is not None
+                G_in = torch.bmm(prev.edges.J_src[intra].to(torch.float64), B64[u_in]) - torch.bmm(
+                    prev.edges.J_dst[intra].to(torch.float64), B64[v_in]
+                )
+            else:
+                G_in = B64[u_in] - B64[v_in]
+            K_intra64 = torch.bmm(G_in.transpose(-1, -2), torch.bmm(W_in64, G_in))
+            K_intra64 = 0.5 * (K_intra64 + K_intra64.transpose(-1, -2))
+            D_intra64 = torch.zeros((n_coarse, 6, 6), dtype=torch.float64, device=device)
+            D_intra64.index_add_(0, c_in, K_intra64)
+            D_intra64 = torch.bmm(Pc64_m, torch.bmm(D_intra64, Pc64_m))
+            D_intra64 = 0.5 * (D_intra64 + D_intra64.transpose(-1, -2))
+            if bool((D_intra64.abs() > 1e-18).any().item()):
+                if D_ext_c is None:
+                    D_ext_c = D_intra64.to(dtype)
+                else:
+                    D_ext_c = (D_ext_c.to(torch.float64) + D_intra64).to(dtype)
 
     if not inter.any():
         coarse_edges = SheafEdgeBatch(
@@ -1976,14 +2171,10 @@ def _coarsen_level_with_f2c(
         ce_k_rot = ce_k_rot_raw
 
         # Accumulate exact anisotropic inter-cluster Galerkin diagonal K_deg_c_inter = diag(B^T A_f^inter B)
-        W_gal_src = prev.edge_W_hat if prev.edge_W_hat is not None else prev.edge_W_tilde
+        W_gal_src = W_gal_src_all
         u_f = prev.edges.src[inter]
         v_f = prev.edges.dst[inter]
-        prev_use_j = (
-            use_true_sheaf
-            and (prev.edges.J_src is not None)
-            and (prev.edges.J_dst is not None)
-        )
+        prev_use_j = prev_use_j_all
         if use_galerkin_coarse and W_gal_src is not None:
             W_i64 = W_gal_src[inter].to(torch.float64)
             if prev_use_j:
@@ -2197,7 +2388,7 @@ def _coarsen_level_with_f2c(
 
     # Assemble coarse physical metric D_coarse (True Galerkin D_c^gal vs legacy D_sum ablation)
     if use_galerkin_coarse:
-        D_gal64 = K_deg_c_inter64 + 1e-4 * D_sum64
+        D_gal64 = K_deg_c_inter64 + 1e-8 * D_sum64
         if D_mass_c is not None:
             D_gal64 = D_gal64 + D_mass_c.to(torch.float64)
         if D_ext_c is not None:
@@ -2228,6 +2419,12 @@ def _coarsen_level_with_f2c(
     else:
         R_blocks = torch.bmm(Dc_inv_sqrt[f2c], prev.D_sqrt)
 
+    zm_c: Optional[Tensor] = None
+    if prev.nullspace_zero_mean is not None:
+        zm_cnt = torch.zeros(n_coarse, dtype=dtype, device=device)
+        zm_cnt.index_add_(0, f2c, prev.nullspace_zero_mean.to(dtype))
+        zm_c = (zm_cnt >= counts - 0.5) & (counts > 0.5)
+
     lvl = AmgLevel(
         num_nodes=n_coarse,
         edges=coarse_edges,
@@ -2252,6 +2449,7 @@ def _coarsen_level_with_f2c(
         fiber_kind=kind_c,
         stiff_ratio=stiff_c,
         free_mask=free_mask_c,
+        nullspace_zero_mean=zm_c,
     )
     compute_anisotropic_sheaf_edge_tensors(
         lvl,
@@ -2332,6 +2530,7 @@ def build_amg_hierarchy(
         stiff_ratio=work_graph.stiff_ratio,
         free_mask=work_graph.free_mask,
         lane_free_mask=work_graph.lane_free_mask,
+        nullspace_zero_mean=work_graph.nullspace_zero_mean,
     )
     compute_anisotropic_sheaf_edge_tensors(
         lvl0,
@@ -2340,7 +2539,45 @@ def build_amg_hierarchy(
     )
     levels: list[AmgLevel] = [lvl0]
 
-    do_6dof = (use_6dof_coarse and (work_graph.node_pos is not None)) or (d0 == 6)
+    # Near-Nullspace Fiber Selection: pure isotropic 3-DOF Laplacians (iso_ratio >= 0.95, e.g.
+    # scalar Poisson fluid and linearized DEC cotangent cloth) have 3-DOF R^3 constant translation
+    # near-nullspace (NOT 6-DOF SE(3) rigid rotations). Only lift 3-DOF -> 6-DOF coarse stalks when
+    # anisotropic elastic edges (iso_ratio < 0.95) or rotational/rigid stalks exist.
+    e0 = lvl0.edges
+    has_aniso_edges = False
+    if e0.num_edges > 0:
+        sp0 = (e0.edge_kind != EDGE_SCALAR_FLUX) & (e0.edge_kind != EDGE_FSI_COUPLE)
+        if e0.iso_ratio is None:
+            has_aniso_edges = bool(sp0.any().item())
+        else:
+            has_aniso_edges = bool((sp0 & (e0.iso_ratio < 0.95)).any().item())
+    has_rot_stalk = bool(
+        (
+            (work_graph.fiber_kind == FIBER_RIGID_6DOF)
+            | (work_graph.fiber_kind == FIBER_RIGID_ANG)
+            | (work_graph.fiber_kind == FIBER_ROD_FRAME)
+        ).any().item()
+    )
+    all_scalar = bool((work_graph.fiber_kind == FIBER_SCALAR_FIELD).all().item())
+    n_free0 = int(work_graph.free_mask.sum().item())
+    has_d_ext = (work_graph.D_ext is not None) and bool((work_graph.D_ext > 0).any().item())
+    has_aniso_diag = False
+    if d0 == 3 and not all_scalar:
+        free_ns = work_graph.free_mask & (work_graph.fiber_kind != FIBER_SCALAR_FIELD)
+        if bool(free_ns.any().item()):
+            D_ns = work_graph.D_phys[free_ns]
+            tr3 = (D_ns[:, 0, 0] + D_ns[:, 1, 1] + D_ns[:, 2, 2]) / 3.0
+            dev = D_ns.clone()
+            dev[:, 0, 0] = dev[:, 0, 0] - tr3
+            dev[:, 1, 1] = dev[:, 1, 1] - tr3
+            dev[:, 2, 2] = dev[:, 2, 2] - tr3
+            frob2 = (D_ns * D_ns).sum(dim=(-2, -1))
+            dev2 = (dev * dev).sum(dim=(-2, -1))
+            has_aniso_diag = bool(((frob2 > 1e-24) & (dev2 > 0.01 * frob2)).any().item())
+    needs_6dof_coarse = (not all_scalar) and (
+        has_aniso_edges or has_aniso_diag or has_rot_stalk or has_d_ext or (n_free0 > 200)
+    )
+    do_6dof = (use_6dof_coarse and (work_graph.node_pos is not None) and needs_6dof_coarse) or (d0 == 6)
     target_levels = max(1, max_levels if adaptive_levels else num_levels)
 
     for lvl_step in range(1, target_levels):
@@ -2481,6 +2718,7 @@ def refresh_amg_metrics(
         stiff_ratio=work_graph.stiff_ratio,
         free_mask=work_graph.free_mask,
         lane_free_mask=work_graph.lane_free_mask,
+        nullspace_zero_mean=work_graph.nullspace_zero_mean,
     )
     compute_anisotropic_sheaf_edge_tensors(
         lvl0,

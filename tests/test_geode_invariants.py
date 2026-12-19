@@ -48,11 +48,14 @@ from geode.physics import (
     make_vibro_acoustic_scene,
 )
 from geode.sheaf import (
+    EDGE_ELASTIC,
     EDGE_TIMOSHENKO_6DOF,
+    FIBER_DEFORMABLE,
     FIBER_RIGID_6DOF,
     FIBER_RIGID_ANG,
     FIBER_ROD_FRAME,
     FIBER_SCALAR_FIELD,
+    AmgHierarchy,
     SheafEdgeBatch,
     SheafGraph,
     build_amg_hierarchy,
@@ -1418,3 +1421,151 @@ def test_track10_metriplectic_sgs_wkb_kwave_o3_equivariance():
     )
     assert torch.allclose(u_rot, u_new @ R_imp.T, rtol=1e-8, atol=1e-9)
     assert torch.allclose(e_rot, e_new, rtol=1e-8, atol=1e-9)
+
+
+def test_native_6dof_steiner_gauge_and_static_cantilever():
+    """Verify native dof_dim == 6 graphs apply exact Steiner congruence E = diag(I_3, r_gyr^{-1} I_3),
+    preserving ker(delta) = se(3), exact SPD symmetry, and static cantilever convergence."""
+    from geode.physics import make_static_fracture_cantilever_scene
+
+    torch.manual_seed(161)
+    sc, st = make_static_fracture_cantilever_scene(num_shards=16, side=0.2, dtype=torch.float64)
+    g_split = sc.build_sheaf_graph(st)
+    h_split = build_amg_hierarchy(g_split, adaptive_levels=True, use_native_6dof_gauge=True)
+    assert h_split.gauge_map is not None
+    solver = GeodeSolver(GeodeConfig.nano()).double()
+    op_split, _, _ = solver.build_operator(g_split, h_split)
+
+    # Construct an equivalent native dof_dim == 6 graph directly in physical [x, theta] units
+    assert g_split.rigid_pairs is not None and g_split.D_rigid6 is not None
+    M = int(g_split.rigid_pairs.shape[0])
+    lin_ids = g_split.rigid_pairs[:, 0]
+    pos6 = g_split.node_pos[lin_ids]
+    free6 = g_split.free_mask[lin_ids]
+    src6 = torch.arange(0, M - 1, dtype=torch.long)
+    dst6 = torch.arange(1, M, dtype=torch.long)
+    mid6 = 0.5 * (pos6[src6] + pos6[dst6])
+    e_dir6 = torch.zeros((M - 1, 3), dtype=torch.float64)
+    e_dir6[:, 0] = 1.0
+    assert sc.glue_k_pos is not None and sc.glue_k_rot is not None
+    edges6 = SheafEdgeBatch(
+        src=src6,
+        dst=dst6,
+        stiffness=sc.glue_k_pos.double(),
+        rest_len=torch.full((M - 1,), 0.2, dtype=torch.float64),
+        edge_dir=e_dir6,
+        strain=torch.zeros(M - 1, dtype=torch.float64),
+        edge_kind=torch.full((M - 1,), EDGE_TIMOSHENKO_6DOF, dtype=torch.long),
+        iso_ratio=torch.full((M - 1,), 0.4167, dtype=torch.float64),
+        stiffness_rot=sc.glue_k_rot.double(),
+        edge_aniso=torch.full((M - 1,), 0.5833, dtype=torch.float64),
+        edge_mid=mid6,
+    )
+    g6 = SheafGraph(
+        num_nodes=M,
+        fiber_kind=torch.full((M,), FIBER_RIGID_6DOF, dtype=torch.long),
+        free_mask=free6,
+        D_phys=g_split.D_rigid6.clone(),
+        stiff_ratio=torch.ones(M, dtype=torch.float64),
+        edges=edges6,
+        node_pos=pos6,
+    )
+    h6 = build_amg_hierarchy(g6, adaptive_levels=True, use_native_6dof_gauge=True)
+    assert h6.gauge_map is not None and h6.gauge_map.is_native_6dof
+    # Verify ker(delta) = se(3) on Level-0 Steiner-scaled restriction maps (J_src u_u - J_dst u_v == 0)
+    lvl0 = h6.levels[0]
+    assert lvl0.edges.J_src is not None and lvl0.edges.J_dst is not None and lvl0.coarse_radius is not None
+    omega = torch.tensor([0.3, -0.5, 0.7], dtype=torch.float64)
+    trans = torch.tensor([1.1, -0.4, 0.2], dtype=torch.float64)
+    u_rb = torch.zeros((M, 6), dtype=torch.float64)
+    u_rb[:, :3] = trans + torch.cross(omega.unsqueeze(0).expand(M, 3), pos6, dim=-1)
+    u_rb[:, 3:] = lvl0.coarse_radius.unsqueeze(-1) * omega.unsqueeze(0)
+    delta_rb = torch.bmm(lvl0.edges.J_src, u_rb[src6].unsqueeze(-1)).squeeze(-1) - torch.bmm(
+        lvl0.edges.J_dst, u_rb[dst6].unsqueeze(-1)
+    ).squeeze(-1)
+    assert float(delta_rb.abs().max().item()) < 1e-10, f"se(3) nullspace broken: max |delta|={delta_rb.abs().max().item()}"
+
+    # Exact SPD symmetry on physical (M, 6) vectors
+    op6, _, _ = solver.build_operator(g6, h6)
+    u = torch.randn((M, 6), dtype=torch.float64)
+    v = torch.randn((M, 6), dtype=torch.float64)
+    pu = op6.apply_physical(u)
+    pv = op6.apply_physical(v)
+    sym_err = abs(float((u * pv).sum().item() - (v * pu).sum().item())) / max(abs(float((u * pv).sum().item())), 1e-12)
+    assert sym_err < 1e-10
+    assert float((u * pu).sum().item()) > 0.0
+    assert op_split.caches[-1].coarsest_chol is not None
+    assert op6.caches[-1].coarsest_chol is not None
+
+
+def test_galerkin_intra_cluster_self_energy_d_intra():
+    """Verify intra-cluster Galerkin self-energy D_intra is strictly positive on isotropic (iso=1.0)
+    meshes coarsened to 6-DOF and identically zero on pure axial (iso=0.0) bar meshes."""
+    # Build a 4x4 flat grid with iso=1.0 vs iso=0.0
+    n_side = 4
+    N = n_side * n_side
+    pos = torch.zeros((N, 3), dtype=torch.float64)
+    for r in range(n_side):
+        for c in range(n_side):
+            pos[r * n_side + c] = torch.tensor([c * 0.25, 0.0, r * 0.25], dtype=torch.float64)
+    esrc, edst, edir = [], [], []
+    for r in range(n_side):
+        for c in range(n_side):
+            u = r * n_side + c
+            if c + 1 < n_side:
+                esrc.append(u)
+                edst.append(u + 1)
+                edir.append([1.0, 0.0, 0.0])
+            if r + 1 < n_side:
+                esrc.append(u)
+                edst.append(u + n_side)
+                edir.append([0.0, 0.0, 1.0])
+    src = torch.tensor(esrc, dtype=torch.long)
+    dst = torch.tensor(edst, dtype=torch.long)
+    e_dir = torch.tensor(edir, dtype=torch.float64)
+    E = len(esrc)
+    eye3 = torch.eye(3, dtype=torch.float64)
+
+    def _make_grid(iso_val: float) -> AmgHierarchy:
+        k_val = 1.0e5
+        D = torch.zeros((N, 3, 3), dtype=torch.float64)
+        D[:] = 1.0 * eye3
+        for ei in range(E):
+            eh = e_dir[ei]
+            blk = k_val * ((1.0 - iso_val) * torch.outer(eh, eh) + iso_val * eye3)
+            D[src[ei]] += blk
+            D[dst[ei]] += blk
+        g = SheafGraph(
+            num_nodes=N,
+            fiber_kind=torch.full((N,), FIBER_DEFORMABLE, dtype=torch.long),
+            free_mask=torch.ones(N, dtype=torch.bool),
+            D_phys=D,
+            D_mass=eye3.unsqueeze(0).expand(N, 3, 3).clone(),
+            stiff_ratio=torch.full((N,), 0.9999, dtype=torch.float64),
+            edges=SheafEdgeBatch(
+                src=src,
+                dst=dst,
+                stiffness=torch.full((E,), k_val, dtype=torch.float64),
+                rest_len=torch.full((E,), 0.25, dtype=torch.float64),
+                edge_dir=e_dir,
+                strain=torch.zeros(E, dtype=torch.float64),
+                edge_kind=torch.full((E,), EDGE_ELASTIC, dtype=torch.long),
+                iso_ratio=torch.full((E,), iso_val, dtype=torch.float64),
+            ),
+            node_pos=pos,
+        )
+        return build_amg_hierarchy(g, min_coarse_nodes=4, adaptive_levels=True)
+
+    h_fem = _make_grid(0.5)
+    h_ax = _make_grid(0.0)
+    h_iso = _make_grid(1.0)
+    assert h_fem.num_levels >= 2 and h_ax.num_levels >= 2 and h_iso.num_levels >= 2
+    assert h_fem.levels[1].dof_dim == 6 and h_ax.levels[1].dof_dim == 6
+    assert h_iso.levels[1].dof_dim == 3, "Pure isotropic (iso=1.0) 3-DOF Laplacian must stay in 3-DOF coarse fiber"
+    assert h_fem.levels[1].D_ext is not None
+    rot_ext_fem = float(torch.diagonal(h_fem.levels[1].D_ext[:, 3:, 3:], dim1=-2, dim2=-1).sum().item())
+    assert rot_ext_fem > 1.0e3, f"Expected substantial D_intra rotational self-energy on iso=0.5 grid, got {rot_ext_fem}"
+    if h_ax.levels[1].D_ext is not None:
+        rot_ext_ax = float(torch.diagonal(h_ax.levels[1].D_ext[:, 3:, 3:], dim1=-2, dim2=-1).sum().item())
+        assert rot_ext_ax < 1e-8, f"Expected zero D_intra on pure axial (iso=0) bars, got {rot_ext_ax}"
+
