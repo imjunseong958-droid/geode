@@ -1,4 +1,4 @@
-"""GEODE 4.0: Gauge-Equivariant Anisotropic-Sheaf Galerkin Multiplicative Unified 4D Multiphysics Operator."""
+"""GEODE 0001: Gauge-Equivariant Anisotropic-Sheaf Galerkin Multiplicative Unified 4D Multiphysics Operator."""
 
 from geode.spec import (
     EDGE_BENDING,

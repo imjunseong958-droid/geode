@@ -66,7 +66,7 @@ def export_geode_to_kmdl(
     version: str = GEODE_MODEL_VERSION,
     dtype: str = "f16",
 ) -> dict[str, Any]:
-    """Export trained GEODE 4.0 weights to a verified, 64-byte-aligned .kmdl v2 binary capsule."""
+    """Export trained GEODE 0001 weights to a verified, 64-byte-aligned .kmdl v2 binary capsule."""
     if dtype not in ("f16", "f32"):
         raise ValueError(f"Unsupported kmdl dtype '{dtype}', expected 'f16' or 'f32'")
 
@@ -98,8 +98,8 @@ def export_geode_to_kmdl(
             raise ValueError(f"Parameter '{name}' contains non-finite values")
         append_tensor(name, arr, kmdl_dtype)
 
-    # Pack full GEODE 4.0 architectural hyperparameters into a compact 32-float f32 tensor
-    # (prefix-compatible with GEODE 1.x [0..10], 2.0 [10..18], 3.0 [18..26], + GEODE 4.0 Tracks 11-14 [26..32]).
+    # Pack full GEODE 0001 architectural hyperparameters into a compact 32-float f32 tensor
+    # (prefix-compatible with GEODE 1.x [0..10], 2.0 [10..18], 3.0 [18..26], + GEODE 0001 Tracks 11-14 [26..32]).
     cfg = solver.cfg
     hyper = np.array(
         [
@@ -131,7 +131,7 @@ def export_geode_to_kmdl(
             float(cfg.max_levels),
             float(cfg.min_coarse_nodes),
             float(cfg.sgs_rev_max_angle),
-            # GEODE 4.0 extensions [26..32] (Tracks 11-14)
+            # GEODE 0001 extensions [26..32] (Tracks 11-14)
             float(cfg.omega_max),
             1.0 if cfg.use_aniso_tensor_sheaf else 0.0,
             1.0 if cfg.use_galerkin_coarse else 0.0,
@@ -170,7 +170,7 @@ def export_geode_to_kmdl(
         "max_storage_buffers": 6,
         "metadata": {
             "family": "GEODE",
-            "generation": str(GEODE_MODEL_GENERATION),
+            "generation": GEODE_MODEL_VERSION,
             "license": GEODE_NONCOMMERCIAL_LICENSE,
             "domain_partition": "2-domain (ZeroModel + GEODE)",
             "params": str(solver.num_parameters()),

@@ -754,7 +754,7 @@ def train_geode(
     solver: GeodeSolver,
     cfg: Optional[TrainConfig] = None,
 ) -> dict[str, list[float]]:
-    """Train GEODE 4.0 unsupervised via Exact A-Norm Operator-Fusion + 14-Domain Multiphysics Curriculum."""
+    """Train GEODE 0001 unsupervised via Exact A-Norm Operator-Fusion + 14-Domain Multiphysics Curriculum."""
     cfg = cfg or TrainConfig()
     device = torch.device(cfg.device)
     solver.to(device)
@@ -1001,7 +1001,7 @@ def train_geode(
             if cfg.log_every > 0 and (step % cfg.log_every == 0 or step == 1 or step == cfg.total_steps):
                 elapsed = time.perf_counter() - t0
                 print(
-                    f"[GEODE4 step {step:4d}/{cfg.total_steps} | stg {stage} | {entry.domain:17s}] "
+                    f"[GEODE 0001 step {step:4d}/{cfg.total_steps} | stg {stage} | {entry.domain:17s}] "
                     f"loss={loss.item():+.4f} | rel_res={rel_res_val:.4f} | "
                     f"p_err={precond_err_val:.3f} | pcgA={pcg_val:+.3f} | "
                     f"sad={sad_val:+.3f} | lr={scheduler.get_last_lr()[0]:.2e} | {elapsed:.1f}s"
