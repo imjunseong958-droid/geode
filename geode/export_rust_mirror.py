@@ -63,13 +63,9 @@ def render_rust_schema() -> str:
     spd = GeodeConfig.spd_core()
     pro = GeodeConfig.pro()
 
-    slot_consts = "\n".join(
-        f"pub const {name}: usize = {idx};"
-        for idx, (name, _tensor, _opt) in enumerate(GPU_TENSOR_SLOTS)
-    )
     slot_table = "\n".join(
-        f'    ("{tensor}", {_rust_val(opt)}),'
-        for _name, tensor, opt in GPU_TENSOR_SLOTS
+        f'    ("{tensor}", {_rust_val(opt)}), // [{idx}] {name}'
+        for idx, (name, tensor, opt) in enumerate(GPU_TENSOR_SLOTS)
     )
 
     def preset_body(cfg: GeodeConfig) -> str:
@@ -143,7 +139,6 @@ pub const GEODE_EDGE_FSI_COUPLE: u8 = {EDGE_FSI_COUPLE};
 pub const GEODE_EDGE_TIMOSHENKO_6DOF: u8 = {EDGE_TIMOSHENKO_6DOF};
 
 // Named GPU weight-slab offset slots (kept in lockstep with `geode_mlp.wgsl`).
-{slot_consts}
 pub const GPU_TENSOR_SLOT_COUNT: usize = {len(GPU_TENSOR_SLOTS)};
 
 /// Ordered `(tensor_name, is_optional)` table matching `mask_buf[0..GPU_TENSOR_SLOT_COUNT]`.

@@ -48,8 +48,8 @@ def test_rust_schema_and_wgsl_mirror_consistency(tmp_path: Path) -> None:
 
     # Every GPU slot index emitted in Rust must match its tensor name & WGSL offsets_buf usage.
     for idx, (const_name, tensor_name, _opt) in enumerate(GPU_TENSOR_SLOTS):
-        assert f"pub const {const_name}: usize = {idx};" in schema
         assert f'"{tensor_name}"' in schema
+        assert f"// [{idx}] {const_name}" in schema
         assert f"offsets_buf[{idx}u]" in wgsl
 
     # Verify all 7 GEODE 3.0 compute entry points and 4-ch edge / 3-ch SGS output strides exist.
