@@ -735,10 +735,13 @@ class UnifiedScene:
             strain_list.append(strain)
             kind_list.append(self.base_edges_kind)
             default_iso = (
-                1.0
-                if (self.triangles is not None and self.triangles.numel() > 0)
-                or (self.tets is not None and self.tets.numel() > 0)
-                else 0.05
+                0.5
+                if (self.tets is not None and self.tets.numel() > 0)
+                else (
+                    1.0
+                    if (self.triangles is not None and self.triangles.numel() > 0)
+                    else 0.05
+                )
             )
             iso_val = (
                 self.base_edges_iso
@@ -1972,6 +1975,93 @@ def make_rigid_stack_and_fracture_scene(
             kappa=5.0e3,
             friction_mu=0.4,
         ),
+    )
+    state = UnifiedState(x=x0, x_prev=x0.clone(), R=R, R_prev=R.clone())
+    return scene, state
+
+
+def make_static_fracture_cantilever_scene(
+    num_shards: int = 16,
+    side: float = 0.2,
+    youngs_modulus: float = 1.0e7,
+    dt: float = 1.0,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[UnifiedScene, UnifiedState]:
+    """Create a quasi-static 6-DOF cantilevered Timoshenko fracture beam (matching Kerf C-4).
+
+    Clamps root shard `0` (both linear & angular DOFs) and sets realistic slender bending
+    stiffness `k_rot = E * I_bend / side << k_pos = E * A / side` with `m / dt^2 << k_pos`,
+    exposing true O(M^-4) structural bending conditioning during training.
+    """
+    M = max(num_shards, 4)
+    N = 2 * M
+    rad = 0.5 * side
+    area = side * side
+    r_eff = math.sqrt(area / math.pi)
+    i_bend = 0.25 * area * r_eff * r_eff
+    k_pos = youngs_modulus * area / side
+    k_rot = youngs_modulus * i_bend / side
+
+    x0 = torch.zeros((N, 3), dtype=dtype, device=device)
+    for i in range(M):
+        x0[i, 0] = i * side
+        x0[i, 1] = 2.0
+
+    R = torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(N, 3, 3).clone()
+    fiber_kind = torch.cat(
+        [
+            torch.full((M,), FIBER_RIGID_LIN, dtype=torch.long, device=device),
+            torch.full((M,), FIBER_RIGID_ANG, dtype=torch.long, device=device),
+        ]
+    )
+    free_mask = torch.ones(N, dtype=torch.bool, device=device)
+    free_mask[0] = False
+    free_mask[M] = False
+
+    # Small inertial term (m / dt^2 << k_pos) keeps quasi-static stiff_ratio > 0.9999
+    # while applying clean downward gravity load via x_tilde.
+    m_shard = 1.0
+    mass = torch.zeros(N, dtype=dtype, device=device)
+    mass[:M] = m_shard
+    inertia = torch.zeros((N, 3), dtype=dtype, device=device)
+    inertia[M:] = m_shard * (side * side / 6.0)
+
+    gravity = torch.tensor([0.0, -9.81, 0.0], dtype=dtype, device=device)
+    x_tilde = x0.clone()
+    lin_free = free_mask.clone()
+    lin_free[M:] = False
+    x_tilde[lin_free] = x0[lin_free] + (dt * dt) * gravity
+
+    rigid_pairs = torch.stack(
+        [torch.arange(M, device=device), torch.arange(M, 2 * M, device=device)], dim=-1
+    )
+
+    bonds, ra_l, rb_l = [], [], []
+    for i in range(M - 1):
+        bonds.append([i, M + i, i + 1, M + i + 1])
+        ra_l.append([rad, 0.0, 0.0])
+        rb_l.append([-rad, 0.0, 0.0])
+
+    scene = UnifiedScene(
+        num_nodes=N,
+        fiber_kind=fiber_kind,
+        free_mask=free_mask,
+        mass=mass,
+        inertia_body=inertia,
+        x_tilde=x_tilde,
+        R_tilde=R.clone(),
+        dt=dt,
+        gravity=gravity,
+        rigid_pairs=rigid_pairs,
+        rigid_radius=torch.full((M,), rad, dtype=dtype, device=device),
+        glue_bonds=torch.tensor(bonds, dtype=torch.long, device=device),
+        glue_r_local_a=torch.tensor(ra_l, dtype=dtype, device=device),
+        glue_r_local_b=torch.tensor(rb_l, dtype=dtype, device=device),
+        glue_R_rel0=torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(M - 1, 3, 3).clone(),
+        glue_k_pos=torch.full((M - 1,), k_pos, dtype=dtype, device=device),
+        glue_k_rot=torch.full((M - 1,), k_rot, dtype=dtype, device=device),
+        contacts=ContactSpec(),
     )
     state = UnifiedState(x=x0, x_prev=x0.clone(), R=R, R_prev=R.clone())
     return scene, state

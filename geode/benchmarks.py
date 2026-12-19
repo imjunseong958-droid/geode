@@ -38,6 +38,7 @@ from geode.physics import (
     make_mpm_elastoplastic_grid_scene,
     make_multiphase_variable_density_scene,
     make_rigid_stack_and_fracture_scene,
+    make_static_fracture_cantilever_scene,
     make_tet_softbody_scene,
     make_vibro_acoustic_scene,
 )
@@ -372,6 +373,13 @@ def run_benchmark_suite(
                 ny=4 if scale == "paper" else 3,
                 nz=4 if scale == "paper" else 3,
                 contrast=1.0e4,
+                device=device,
+            ),
+        ),
+        (
+            "PCG_Static_Cantilever_24" if scale == "paper" else "PCG_Static_Cantilever_12",
+            make_static_fracture_cantilever_scene(
+                num_shards=24 if scale == "paper" else 12,
                 device=device,
             ),
         ),

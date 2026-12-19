@@ -346,8 +346,25 @@ def _assemble_coarsest_chol(
 
     M_f = N_f * d_L
     A_mat = A_blocks.view(N_f, N_f, d_L, d_L).permute(0, 2, 1, 3).reshape(M_f, M_f)
+    # Exact rank-1 constant-mode pinning for closed-Neumann scalar domains (nullspace_zero_mean):
+    # pins ker(L_hat) = span(D^{1/2} 1) to eigenvalue 1.0 without altering ANY physical zero-mean mode!
+    if level.nullspace_zero_mean is not None and level.fiber_kind is not None and level.D_sqrt is not None:
+        zm_f = level.nullspace_zero_mean[free_idx] & (level.fiber_kind[free_idx] == FIBER_SCALAR_FIELD)
+        if bool(zm_f.any().item()) and float(M_t[zm_f, 0, 0].abs().max().item()) < 1e-8:
+            zm_nodes = free_idx[zm_f]
+            zm_lanes = torch.nonzero(zm_f, as_tuple=False).squeeze(-1) * d_L
+            v_vals = level.D_sqrt[zm_nodes, 0, 0].to(dtype)
+            v_norm = torch.linalg.norm(v_vals)
+            if float(v_norm.item()) > 1e-12:
+                v_zm = torch.zeros((M_f, 1), dtype=dtype, device=device)
+                v_zm[zm_lanes, 0] = v_vals / v_norm
+                A_mat = A_mat + v_zm @ v_zm.T
     A_mat = 0.5 * (A_mat + A_mat.T)
-    return torch.linalg.cholesky(A_mat)
+    L_chol, info = torch.linalg.cholesky_ex(A_mat)
+    if int(info.item()) != 0:
+        eye_m = torch.eye(M_f, dtype=dtype, device=device)
+        L_chol = torch.linalg.cholesky(A_mat + 1e-6 * eye_m)
+    return L_chol
 
 
 class GeodeLinearOperator:
@@ -381,6 +398,7 @@ class GeodeLinearOperator:
     def apply_whitened(self, v_tilde: Tensor) -> Tensor:
         if (
             self.gauge_map is not None
+            and (not self.gauge_map.is_native_6dof)
             and v_tilde.shape[-1] == 3
             and v_tilde.shape[0] == self.gauge_map.num_ext_nodes
         ):
@@ -670,8 +688,8 @@ class GeodeLinearOperator:
         return out
 
     def whiten_grad(self, r_phys: Tensor) -> Tensor:
-        """Map physical force `(N_ext, 3)` -> operator whitened gauge space `D_g^{-1/2} E r`."""
-        if self.gauge_map is not None and r_phys.shape[-1] == 3 and r_phys.shape[0] == self.gauge_map.num_ext_nodes:
+        """Map physical force `(N_ext, 3|6)` -> operator whitened gauge space `D_g^{-1/2} E r`."""
+        if self.gauge_map is not None and self.gauge_map.matches_external(r_phys):
             r_g = self.gauge_map.pack_force(r_phys)
             lvl0 = self.caches[0].level
             assert lvl0.D_inv_sqrt is not None
@@ -1117,7 +1135,7 @@ class GeodeSolver(nn.Module):
             free_idx = torch.nonzero(level.free_mask, as_tuple=False).squeeze(-1)
             n_free = int(free_idx.numel())
             if 0 < n_free and (n_free * d <= 96):
-                eps_L = 1e-4 + 0.10 * torch.sigmoid(self.coarsest_reg_logit[0])
+                eps_L = 1e-10 + 1e-7 * torch.sigmoid(self.coarsest_reg_logit[0])
                 coarsest_chol = _assemble_coarsest_chol(
                     level,
                     free_idx,
@@ -1173,7 +1191,7 @@ class GeodeSolver(nn.Module):
             R6_inv_sqrt: Optional[Tensor] = None
             if g_phys is None:
                 g_tilde0 = torch.zeros((N0, d0), dtype=dtype, device=device)
-            elif g_phys.shape[-1] == 3 and g_phys.shape[0] == gauge_map.num_ext_nodes:
+            elif gauge_map.matches_external(g_phys):
                 g_g = gauge_map.pack(g_phys)
                 g_tilde0 = torch.bmm(lvl0.D_inv_sqrt, g_g.unsqueeze(-1)).squeeze(-1)
             else:
@@ -1409,7 +1427,7 @@ class GeodeSolver(nn.Module):
                 d_mom = d_mom * scale
             d_total = d_spd + d_mom
 
-        if op.gauge_map is not None and g_phys.shape[-1] == 3 and g_phys.shape[0] == op.gauge_map.num_ext_nodes:
+        if op.gauge_map is not None and op.gauge_map.matches_external(g_phys):
             lvl0 = op.caches[0].level
             assert lvl0.D_inv_sqrt is not None
             dq_g = torch.bmm(lvl0.D_inv_sqrt, d_total.unsqueeze(-1)).squeeze(-1)
@@ -1660,8 +1678,7 @@ class GeodeSolver(nn.Module):
         if (
             hierarchy is not None
             and hierarchy.gauge_map is not None
-            and dq_proposed.shape[-1] == 3
-            and dq_proposed.shape[0] == hierarchy.gauge_map.num_ext_nodes
+            and hierarchy.gauge_map.matches_external(dq_proposed)
         ):
             gm = hierarchy.gauge_map
             lvl0 = hierarchy.levels[0]
