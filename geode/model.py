@@ -52,7 +52,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from geode.math_utils import robust_scale, safe_unit, so3_exp
+from geode.math_utils import robust_scale, safe_unit, so3_exp, sym_psd_spectral_radius_bound
 from geode.sheaf import (
     EDGE_BENDING,
     EDGE_CONTACT,
@@ -252,7 +252,7 @@ def _compute_sheaf_edge_normalization(
     D_inv = level.D_inv_sqrt
     B_v = torch.bmm(D_inv, torch.bmm(K_deg, D_inv))
     B_v = 0.5 * (B_v + B_v.transpose(-1, -2))
-    rho = torch.linalg.eigvalsh(B_v)[..., -1].clamp_min(1e-12)
+    rho = sym_psd_spectral_radius_bound(B_v, squarings=5).clamp_min(1e-12)
     rho_edge = torch.maximum(rho[edges.src], rho[edges.dst]).clamp_min(1e-12)
     edge_k_norm = w / rho_edge
     return edge_k_norm, edge_norm_scale, inv_sqrt_deg

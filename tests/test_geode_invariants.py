@@ -1031,3 +1031,96 @@ def test_pinned_stalk_masking_and_deterministic_coarse_edge_kind():
     h_rev = build_amg_hierarchy(g_rev, num_levels=2, use_6dof_coarse=True, use_true_sheaf=True)
     assert torch.equal(h_fwd.levels[1].edges.edge_kind, h_rev.levels[1].edges.edge_kind)
 
+
+def test_schatten_spectral_bound_and_safe_eigh_cusolver_resilience(monkeypatch):
+    """Verify eigensolver-free Schatten-64 spectral radius bound and _safe_sym_eigh resilience
+    against CUDA cuSOLVER `syevjBatched` non-convergence (`error code: 1`) on repeated or
+    ill-conditioned 6x6 blocks."""
+    from geode.math_utils import _safe_sym_eigh, sym_psd_spectral_radius_bound
+
+    torch.manual_seed(109)
+    # Random improper orthogonal matrix R in O(6) with det(R) = -1
+    Q_rand, _ = torch.linalg.qr(torch.randn(6, 6, dtype=torch.float64))
+    Q_rand[:, 0] = -Q_rand[:, 0] if torch.linalg.det(Q_rand) > 0 else Q_rand[:, 0]
+    assert torch.linalg.det(Q_rand).item() < 0
+
+    spectra = torch.tensor(
+        [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  # zero block (pinned)
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1200.0],  # Grade-0 rank-1 (5 repeated zeros)
+            [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],  # 6 repeated eigenvalues
+            [3.56e-12, 0.040162, 0.040167, 0.16207, 1.20741, 1.20748],  # clustered + 3e11 spread
+            [8.61e-11, 0.68036, 0.68075, 0.68135, 2.45423, 3.63047],  # 3 clustered + 4e10 spread
+            [-1e-6, 0.0, 2.961, 8.427, 142717.6, 142717.6],  # negative roundoff + huge repeated max
+        ],
+        dtype=torch.float64,
+    )
+    B64 = torch.stack([Q_rand @ torch.diag(s) @ Q_rand.T for s in spectra], dim=0)
+    B32 = B64.float()
+
+    # 1. Exact Schatten-64 bounds: ||B||_2 <= rho(B) <= 6^{1/64} ||B||_2 * (1 + pad)
+    max_factor = 6.0 ** (1.0 / 64.0)
+    for dt, B in ((torch.float64, B64), (torch.float32, B32)):
+        rho = sym_psd_spectral_radius_bound(B, squarings=5)
+        assert torch.isfinite(rho).all()
+        assert rho[0].item() == 0.0
+        true_lmax = spectra[1:].abs().amax(dim=-1).to(dt)
+        pad = 1e-12 if dt == torch.float64 else 1e-5
+        assert (rho[1:] >= true_lmax * (1.0 - 1e-6)).all(), (rho[1:], true_lmax)
+        assert (rho[1:] <= true_lmax * max_factor * (1.0 + 2.0 * pad)).all(), (rho[1:], true_lmax)
+
+        # Improper O(6) invariance
+        R2, _ = torch.linalg.qr(torch.randn(6, 6, dtype=dt))
+        R2[:, 0] = -R2[:, 0] if torch.linalg.det(R2) > 0 else R2[:, 0]
+        B_rot = R2.unsqueeze(0) @ B @ R2.T.unsqueeze(0)
+        rho_rot = sym_psd_spectral_radius_bound(B_rot, squarings=5)
+        tol = 1e-12 if dt == torch.float64 else 1e-5
+        assert torch.allclose(rho_rot, rho, rtol=tol, atol=tol)
+
+    # Overflow/underflow-proof scale homogeneity across 1e-20 .. 1e+20 in FP32
+    for alpha in (1e-20, 1e3, 1e20):
+        rho_s = sym_psd_spectral_radius_bound(B32 * alpha, squarings=5)
+        rho_base = sym_psd_spectral_radius_bound(B32, squarings=5)
+        assert torch.isfinite(rho_s).all()
+        assert torch.allclose(rho_s, rho_base * alpha, rtol=1e-5, atol=0.0)
+
+    # 2. _safe_sym_eigh + sym_pinv_sqrt accuracy & simulated cuSOLVER error code 1 fallback
+    psd_spectra = spectra.clamp_min(0.0)
+    A_psd = torch.stack([Q_rand @ torch.diag(s) @ Q_rand.T for s in psd_spectra], dim=0).float()
+    A_sq, A_pinv, P_act = sym_pinv_sqrt(A_psd, rel_tol=1e-6, abs_eps=1e-10)
+    assert torch.isfinite(A_sq).all() and torch.isfinite(A_pinv).all() and torch.isfinite(P_act).all()
+    assert torch.allclose(A_sq @ A_pinv, P_act, rtol=1e-4, atol=1e-4)
+
+    real_eigh = torch.linalg.eigh
+    calls = {"n": 0}
+
+    def flaky_cusolver_eigh(mat):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError(
+                "linalg.eigh: (Batch element 7): The algorithm failed to converge "
+                "because the input matrix is ill-conditioned or has too many repeated eigenvalues (error code: 1)."
+            )
+        return real_eigh(mat)
+
+    monkeypatch.setattr(torch.linalg, "eigh", flaky_cusolver_eigh)
+    ev_fb, Q_fb = _safe_sym_eigh(A_psd)
+    assert calls["n"] == 2
+    assert torch.isfinite(ev_fb).all() and torch.isfinite(Q_fb).all()
+    A_psd_sym64 = 0.5 * (A_psd.double() + A_psd.double().transpose(-1, -2))
+    ev_ref, _ = real_eigh(A_psd_sym64)
+    mat_scale = A_psd_sym64.abs().amax(dim=(-2, -1)).clamp_min(1.0)
+    assert torch.allclose(ev_fb / mat_scale.unsqueeze(-1), ev_ref / mat_scale.unsqueeze(-1), atol=1e-12)
+    recon = (Q_fb * ev_fb.unsqueeze(-2)) @ Q_fb.transpose(-1, -2)
+    assert torch.allclose(
+        recon / mat_scale.unsqueeze(-1).unsqueeze(-1),
+        A_psd_sym64 / mat_scale.unsqueeze(-1).unsqueeze(-1),
+        atol=1e-12,
+    )
+
+    A_psd64 = torch.stack([Q_rand @ torch.diag(s) @ Q_rand.T for s in psd_spectra], dim=0)
+    ev64, _ = _safe_sym_eigh(A_psd64)
+    scale64 = A_psd64.abs().amax(dim=(-2, -1)).clamp_min(1.0)
+    assert torch.allclose(ev64 / scale64.unsqueeze(-1), psd_spectra / scale64.unsqueeze(-1), atol=1e-12)
+
+

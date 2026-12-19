@@ -73,6 +73,103 @@ def so3_log(R: Tensor) -> Tensor:
     return vee * scale.unsqueeze(-1)
 
 
+def _safe_sym_eigh(A_sym: Tensor) -> tuple[Tensor, Tensor]:
+    """Scale-invariant, FP64-promoted symmetric eigendecomposition immune to CUDA cuSOLVER
+    `syevjBatched` convergence failures (`error code: 1`) on repeated or ill-conditioned blocks.
+
+    Properties:
+        - Strictly O(d)-equivariant: Frobenius pre-scaling s = ||A||_F is O(d)-invariant.
+        - Strictly scale-homogeneous across 1e-35 .. 1e+35 without overflow or underflow.
+        - Zero-matrix slices are handled algebraically without calling the eigensolver.
+        - Promotes tiny d x d blocks to float64 before `eigh`, and falls back to unconditionally
+          convergent CPU LAPACK `dsyevd` if CUDA cuSOLVER still hits its fixed Jacobi sweep cap.
+    """
+    A_64 = A_sym.to(torch.float64)
+    A_64 = 0.5 * (A_64 + A_64.transpose(-1, -2))
+    d = A_64.shape[-1]
+    max_abs = A_64.abs().amax(dim=(-2, -1))
+    nz = max_abs != 0.0
+    max_safe = torch.where(nz, max_abs, torch.ones_like(max_abs))
+    A_tmp = A_64 / max_safe.unsqueeze(-1).unsqueeze(-1)
+    frob_tmp = torch.sqrt((A_tmp * A_tmp).sum(dim=(-2, -1)).clamp_min(1e-300))
+    frob = max_safe * frob_tmp
+
+    # Replace zero-matrix slices with a strictly distinct diagonal so Jacobi needs 0 sweeps
+    distinct_diag = torch.diag(
+        torch.arange(1, d + 1, dtype=torch.float64, device=A_64.device) / float(d)
+    )
+    eye_d = torch.eye(d, dtype=torch.float64, device=A_64.device)
+    A_unit = torch.where(
+        nz.unsqueeze(-1).unsqueeze(-1),
+        A_tmp / frob_tmp.unsqueeze(-1).unsqueeze(-1),
+        distinct_diag,
+    )
+    A_unit = 0.5 * (A_unit + A_unit.transpose(-1, -2))
+
+    try:
+        eigvals_u, Q_u = torch.linalg.eigh(A_unit)
+    except RuntimeError:
+        if not torch.isfinite(A_unit).all():
+            raise
+        eigvals_u, Q_u = torch.linalg.eigh(A_unit.detach().cpu())
+        eigvals_u = eigvals_u.to(device=A_64.device)
+        Q_u = Q_u.to(device=A_64.device)
+
+    eigvals = torch.where(
+        nz.unsqueeze(-1), eigvals_u * frob.unsqueeze(-1), torch.zeros_like(eigvals_u)
+    )
+    Q = torch.where(nz.unsqueeze(-1).unsqueeze(-1), Q_u, eye_d)
+    return eigvals, Q
+
+
+def sym_psd_spectral_radius_bound(B: Tensor, squarings: int = 5) -> Tensor:
+    """Eigensolver-free, O(d)-invariant, degree-1 homogeneous Schatten-2^(squarings+1)
+    spectral radius upper bound for batched symmetric matrices B (..., d, d):
+
+        ||B||_2 <= (tr(B^{2^m}))^{1/2^m} <= d^{1/2^m} ||B||_2,   m = squarings + 1.
+
+    For d <= 6 and squarings = 5 (p = 64, only 5 tiny batched matmuls):
+        ||B||_2 <= rho(B) <= 6^{1/64} ||B||_2 = 1.0284 ||B||_2.
+
+    Completely avoids cuSOLVER `syevjBatched` (which can fail with error code 1 on repeated or
+    ill-conditioned FP32 blocks on CUDA) and ports verbatim to GPU/WGSL compute shaders.
+    Every intermediate iterate M_k satisfies tr(M_k) = 1 and ||M_k||_F^2 in [1/d, 1],
+    eliminating overflow/underflow across 1e-35 .. 1e+35.
+    """
+    B_sym = 0.5 * (B + B.transpose(-1, -2))
+    max_abs = B_sym.abs().amax(dim=(-2, -1))
+    nz = max_abs != 0.0
+    max_safe = torch.where(nz, max_abs, torch.ones_like(max_abs))
+    B_tmp = B_sym / max_safe.unsqueeze(-1).unsqueeze(-1)
+    frob_tmp = torch.sqrt((B_tmp * B_tmp).sum(dim=(-2, -1)).clamp_min(1e-30))
+    s0 = max_safe * frob_tmp
+
+    # M0 = B / ||B||_F => M = M0^2 is strictly PSD with tr(M) = 1
+    M0 = torch.where(
+        nz.unsqueeze(-1).unsqueeze(-1),
+        B_tmp / frob_tmp.unsqueeze(-1).unsqueeze(-1),
+        torch.zeros_like(B_sym),
+    )
+    M = torch.matmul(M0, M0)
+    M = 0.5 * (M + M.transpose(-1, -2))
+
+    log_factor = torch.zeros_like(s0)
+    weight = 0.25  # 2^{-2} for c_2 = tr(M_1^2) = ||M_1||_F^2
+    for step in range(squarings):
+        c = (M * M).sum(dim=(-2, -1)).clamp_min(1e-30)
+        log_factor = log_factor + weight * torch.log(c)
+        if step + 1 < squarings:
+            M = torch.matmul(M, M) / c.unsqueeze(-1).unsqueeze(-1)
+            M = 0.5 * (M + M.transpose(-1, -2))
+            weight *= 0.5
+
+    # Tiny relative safety pad guarantees rho >= ||B||_2 even under worst-case FP32 roundoff
+    # on rank-1 blocks while preserving exact O(d) invariance and degree-1 scale homogeneity.
+    pad = 1.0 + (1e-12 if B.dtype == torch.float64 else 1e-5)
+    rho = s0 * torch.exp(log_factor) * pad
+    return torch.where(nz, rho, torch.zeros_like(rho))
+
+
 class _SymSqrtAndInvSqrt(torch.autograd.Function):
     """Exact C^inf differentiable (A^{1/2}, A^{-1/2}) for batched symmetric PD matrices.
 
@@ -85,16 +182,24 @@ class _SymSqrtAndInvSqrt(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, A: Tensor, eps: float) -> tuple[Tensor, Tensor]:
-        A_sym = 0.5 * (A + A.transpose(-1, -2))
-        eigvals, Q = torch.linalg.eigh(A_sym)
+        orig_dtype = A.dtype
+        eigvals, Q = _safe_sym_eigh(A)
         lam = eigvals.clamp_min(eps)
         s = torch.sqrt(lam)
         inv_s = 1.0 / s
-        A_sqrt = (Q * s.unsqueeze(-2)) @ Q.transpose(-1, -2)
-        A_inv_sqrt = (Q * inv_s.unsqueeze(-2)) @ Q.transpose(-1, -2)
-        ctx.save_for_backward(Q, s, inv_s, eigvals)
+        Qt = Q.transpose(-1, -2)
+        A_sqrt = (Q * s.unsqueeze(-2)) @ Qt
+        A_inv_sqrt = (Q * inv_s.unsqueeze(-2)) @ Qt
+        A_sqrt = 0.5 * (A_sqrt + A_sqrt.transpose(-1, -2))
+        A_inv_sqrt = 0.5 * (A_inv_sqrt + A_inv_sqrt.transpose(-1, -2))
+        ctx.save_for_backward(
+            Q.to(orig_dtype),
+            s.to(orig_dtype),
+            inv_s.to(orig_dtype),
+            eigvals.to(orig_dtype),
+        )
         ctx.eps = eps
-        return A_sqrt, A_inv_sqrt
+        return A_sqrt.to(orig_dtype), A_inv_sqrt.to(orig_dtype)
 
     @staticmethod
     def backward(ctx, grad_sqrt: Tensor, grad_inv_sqrt: Tensor) -> tuple[Tensor, None]:
@@ -134,15 +239,15 @@ class _SymPinvSqrt(torch.autograd.Function):
     def forward(
         ctx, A: Tensor, rel_tol: float, abs_eps: float
     ) -> tuple[Tensor, Tensor, Tensor]:
-        A_sym = 0.5 * (A + A.transpose(-1, -2))
-        eigvals, Q = torch.linalg.eigh(A_sym)
+        orig_dtype = A.dtype
+        eigvals, Q = _safe_sym_eigh(A)
         lam_max = eigvals[..., -1:].clamp_min(abs_eps)
         thresh = (rel_tol * lam_max).clamp_min(abs_eps)
         active = eigvals > thresh
         lam_safe = torch.where(active, eigvals.clamp_min(abs_eps), torch.ones_like(eigvals))
         s = torch.where(active, torch.sqrt(lam_safe), torch.zeros_like(eigvals))
         inv_s = torch.where(active, 1.0 / torch.sqrt(lam_safe), torch.zeros_like(eigvals))
-        act_f = active.to(A.dtype)
+        act_f = active.to(torch.float64)
 
         Qt = Q.transpose(-1, -2)
         A_sqrt = (Q * s.unsqueeze(-2)) @ Qt
@@ -153,8 +258,13 @@ class _SymPinvSqrt(torch.autograd.Function):
         A_pinv_sqrt = 0.5 * (A_pinv_sqrt + A_pinv_sqrt.transpose(-1, -2))
         P_active = 0.5 * (P_active + P_active.transpose(-1, -2))
 
-        ctx.save_for_backward(Q, s, inv_s, act_f)
-        return A_sqrt, A_pinv_sqrt, P_active
+        ctx.save_for_backward(
+            Q.to(orig_dtype),
+            s.to(orig_dtype),
+            inv_s.to(orig_dtype),
+            act_f.to(orig_dtype),
+        )
+        return A_sqrt.to(orig_dtype), A_pinv_sqrt.to(orig_dtype), P_active.to(orig_dtype)
 
     @staticmethod
     def backward(
