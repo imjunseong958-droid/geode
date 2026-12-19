@@ -9,6 +9,12 @@ Binary layout (little-endian, byte-for-byte compatible with kerf-oracle/src/caps
     [48..48+m_len]       canonical UTF-8 JSON ModelManifest
     [..slab_start]       zero padding up to 64-byte boundary
     [slab_start..]       64-byte-aligned contiguous tensor slab (F16 or F32)
+
+Model-Centric Compatibility Policy:
+    This exporter follows `geode`'s evolving model architecture first. Whenever GEODE introduces
+    new tensors, feature dimensions, heads, or a new major generation, update Industrial Kerf's
+    `kerf-oracle` / `kerf-gpu` / `kerf-sim` consumers forward to match — never hold GEODE back
+    to preserve legacy `.kmdl` compatibility.
 """
 
 from __future__ import annotations
