@@ -1,16 +1,17 @@
-# GEODE 4.0 — Residual-Free Anderson–Duffin Galerkin V-Cycle Metriplectic 4D Operator
+# GEODE 0001 — Residual-Free Anderson–Duffin Galerkin V-Cycle Metriplectic 4D Operator
 
-GEODE 4.0 is an ultra-compact ($\le 64\text{ KB}$ FP16), structurally SPD, residual-free, parity-graded $O(3)/SE(3)$-gauge neural preconditioner and Metriplectic conservative-flux subgrid operator built for [Industrial Kerf](https://github.com/imjunseong958-droid/industrial-kerf)'s **2-domain (`ZeroModel` + `GEODE`)** 4D virtual spacetime architecture.
+GEODE `0001` is an ultra-compact ($\le 64\text{ KB}$ FP16), structurally SPD, residual-free, parity-graded $O(3)/SE(3)$-gauge neural preconditioner and Metriplectic conservative-flux subgrid operator built for [Industrial Kerf](https://github.com/imjunseong958-droid/industrial-kerf)'s **2-domain (`ZeroModel` + `GEODE`)** 4D virtual spacetime architecture.
 
+- **Versioning (`0001`, +1 per update)**: GEODE uses 4-digit zero-padded sequential revision numbers starting at **`0001`** (`0001` → `0002` → `0003` → …). Every model or architectural update increments `GEODE_MODEL_GENERATION` by `+1` in `geode/spec.py` (which sets `GEODE_MODEL_VERSION = "0001"`, `"0002"`, …) and re-syncs Industrial Kerf via `python3 -m geode.export_rust_mirror`.
 - **`ZeroModel`**: exact, local, closed-form, or reversible laws (analytic rigid kinematics, symplectic advection, local constraints, Coulomb cone projections, exact material evaluations, WKB wavepacket kinematics).
-- **`GEODE`**: one unified multiscale `.kmdl` capsule (`v4.0.0`) covering all coupled global solves and subgrid closures — cloth, volumetric Neo-Hookean FEM, 3D bending bars, Kirchhoff–Love bending shells, 1D Cosserat rods, native 6-DOF $SE(3)$ rigid/fracture equilibrium, two-way Dirac ports, implicit SPH fluid+buoyancy, Grade-0 $8^3$ coarse-brick fluids (rubble cut-cells + 1000:1 curved multiphase + CSF), implicit MPM Drucker-Prager / $J_2$ elasto-plasticity, monolithic added-mass FSI saddle-point Schur solves, 4D vibro-acoustics, and coarse-grained 3D Metriplectic turbulence closure.
-- **Model-Centric Policy**: `geode` is the architectural source of truth — Industrial Kerf (`kerf-geode` / `kerf-kmdl` / `kerf-sim`) adapts forward via `geode/spec.py` + `geode/export_rust_mirror.py` whenever GEODE evolves.
+- **`GEODE`**: one unified multiscale `.kmdl` capsule (revision `0001`) covering all coupled global solves and subgrid closures — cloth, volumetric Neo-Hookean FEM, 3D bending bars, Kirchhoff–Love bending shells, 1D Cosserat rods, native 6-DOF $SE(3)$ rigid/fracture equilibrium, two-way Dirac ports, implicit SPH fluid+buoyancy, Grade-0 $8^3$ coarse-brick fluids (rubble cut-cells + 1000:1 curved multiphase + CSF), implicit MPM Drucker-Prager / $J_2$ elasto-plasticity, monolithic added-mass FSI saddle-point Schur solves, 4D vibro-acoustics, and coarse-grained 3D Metriplectic turbulence closure.
+- **Model-Centric Policy**: `geode` is the architectural source of truth — Industrial Kerf (`kerf-geode` / `kerf-kmdl` / `kerf-sim`) adapts forward via `geode/spec.py` + `geode/export_rust_mirror.py` whenever GEODE increments to a new 4-digit revision.
 
 ## Core Design (Tracks 1–14)
 
 1. **6-DOF Rigid-Body Near-Nullspace SA-AMG (Track 1)**: Coarse aggregates ($l \ge 1$) carry dimensionless translation + scaled-rotation stalks $B_i = [I_3, -\frac{1}{L_c}[p_i - p_c]_\times]$ with exact adjoint transfers $(R_l, R_l^\top)$ and anisotropy-immune kinematic Gram projectors $G_C = \sum_{i \in C} B_i^\top P_{\text{act},f}[i] B_i$.
 2. **Parity-Graded $O(3)/\mathrm{Cl}_{3,0}$ True Cellular Sheaf (Track 2)** + **Anderson–Duffin Anisotropic Edge-Tensor Sheaf (Track 11)**: Replaces scalar edge weights with the $O(d)$-equivariant Anderson–Duffin matrix parallel sum $\tilde{W}_e = W_{\text{raw},e} : \bar{C}_e^+$ (degree-weighted stiffness-only compliance) and exact congruence sandwich $\hat{W}_e^{1/2} M_e(\theta) \hat{W}_e^{1/2}$, preventing $10^5\times$ membrane-to-bending spectral collapse while unconditionally guaranteeing $0 \preceq \hat{A}_l(\theta) \preceq 2 P_{\text{act},l}$ and $\ker(\delta) = \mathfrak{se}(3)$.
-3. **Gamblet Learned Smoothed Prolongation (Track 3)** + **Exact Galerkin Steiner Coarsening & Multiplicative V-Cycle (Track 12)**: Coarsens fine normalized edge tensors via exact translational summation + Steiner second-moment interface bending tensors $S_{\delta r}^\top \hat{W}_f S_{\delta r}$ with exact coarse sheaf diagonal $D_c^{\text{gal}}$, paired with an unconditionally SPD Symmetric Multiplicative V-Cycle $B_l = (2 W_l - W_l \hat{A}_l W_l) + \gamma_l (I - W_l \hat{A}_l)\tilde{P}_l B_{l+1}\tilde{P}_l^\top(I - \hat{A}_l W_l) \succ 0$ and exact FP64 free-node Coarsest Cholesky direct solve ($N_{\text{free}} d_L \le 96$).
+3. **Gamblet Learned Smoothed Prolongation (Track 3)** + **Exact Galerkin Steiner Coarsening & Multiplicative V-Cycle (Track 12)**: Coarsens fine normalized edge tensors via exact translational summation + Steiner second-moment interface bending tensors $S_{\delta r}^\top \hat{W}_f S_{\delta r}$ with exact coarse sheaf diagonal $D_c^{\text{gal}}$, intra-cluster Galerkin self-energy $D_{\text{intra}}$, paired with an unconditionally SPD Symmetric Multiplicative V-Cycle $B_l = (2 W_l - W_l \hat{A}_l W_l) + \gamma_l (I - W_l \hat{A}_l)\tilde{P}_l B_{l+1}\tilde{P}_l^\top(I - \hat{A}_l W_l) \succ 0$ and exact FP64 free-node Coarsest Cholesky direct solve ($N_{\text{free}} d_L \le 96$).
 4. **Strictly Residual-Free Head-1 Preconditioner (Track 13)** & **Active-Manifold P-LBFGS + Monotone $A$-Norm Unrolled PCG Training (Tracks 4, 5, 14)**: Head-1 depends solely on the structural graph metric ($P_\theta(G)$ is bit-independent of $g_{\text{phys}}$ and GRU memory), while a dedicated Stage-1 Level-0 momentum/DAT/GRU head drives nonlinear steps. P-LBFGS projects secant pairs $(s_k, y_k)$ onto active Planar-DAT contact tangent planes, and training uses scale-invariant optimal-scale Hutchinson matching + exact $A$-norm monotone unrolled PCG ($K_{\text{pcg}} = 5$) with multi-domain gradient accumulation.
 5. **Grade-0 Scalar Fields & Cross-Grade FSI (Track 6)**, **Native Level-0 Steiner 6-DOF $SE(3)$ Gauge & `w_rot` (Track 7)**, **Adaptive RG Depth & Vectorized GPU Aggregation (Track 8)**, **Shared-Weight 2-Block SPD Saddle-Point Schur Preconditioner & Variable-Metric PDHG (Track 9)**, and **Metriplectic `(L, M, e_sgs)` Wave-Packet SGS Closure with WKB `k_wave` alignment (Track 10)**.
 
@@ -18,18 +19,18 @@ GEODE 4.0 is an ultra-compact ($\le 64\text{ KB}$ FP16), structurally SPD, resid
 
 | Tier | Config `(H_node, H_edge, d_mem, Adaptive RG)` | Parameters | FP16 Size | `.kmdl` Storage Buffers |
 |---|---|---:|---:|---:|
-| `GEODE 4.0 Nano` | `(32, 16, 4, L <= 8)` | `3,070` | `6.00 KB` | `6` |
-| `GEODE 4.0 SPD-Core` | `(48, 20, 0, L <= 8)` (no GRU/Head-2) | `4,367` | `8.53 KB` | `6` |
-| `GEODE 4.0 Core` | `(64, 24, 8, L <= 8)` | `8,046` | `15.71 KB` | `6` |
-| `GEODE 4.0 Pro` | `(96, 32, 16, L <= 8)` | `16,070` | `31.39 KB` | `6` |
+| `GEODE 0001 Nano` | `(32, 16, 4, L <= 8)` | `3,070` | `6.00 KB` | `6` |
+| `GEODE 0001 SPD-Core` | `(48, 20, 0, L <= 8)` (no GRU/Head-2) | `4,367` | `8.53 KB` | `6` |
+| `GEODE 0001 Core` | `(64, 24, 8, L <= 8)` | `8,046` | `15.71 KB` | `6` |
+| `GEODE 0001 Pro` | `(96, 32, 16, L <= 8)` | `16,070` | `31.39 KB` | `6` |
 | `Vanilla NeDO` (baseline) | `(128, k_his=3)` | `118,532` | `231.51 KB` | — |
 
 ## Quick Start
 
 ### 1. Kaggle Notebooks (Recommended — Free GPU `T4 x2` Training & Benchmarks)
 
-- **GEODE 4.0 Core + SPD-Core Research Lab** ([notebooks/geode_core_kaggle.ipynb](notebooks/geode_core_kaggle.ipynb)) — trains `GEODE 4.0 Core` (`cuda:0`) and `GEODE 4.0 SPD-Core` + `VanillaNeDO` (`cuda:1`) in parallel on `GPU T4 x2`, runs all 14 forward 4D benchmarks + Linear PCG + Track 9 Saddle MINRES + Track 8/12 Adaptive RG Galerkin V-Cycle Scaling + IFT Adjoint + Track 10 Metriplectic SGS + 14-variant ablation, and exports verified `geode_core.kmdl` & `geode_spd_core.kmdl` (`version='4.0.0'`, `dtype='f16'`).
-- **GEODE 4.0 Nano Training Lab** ([notebooks/geode_nano_kaggle.ipynb](notebooks/geode_nano_kaggle.ipynb)) — fast L1-cache `.kmdl` export (`geode_nano.kmdl`, `6.00 KB` FP16) + 14-scene 4D benchmark, Linear PCG, Saddle MINRES, and RG Scaling tables.
+- **GEODE 0001 Core + SPD-Core Research Lab** ([notebooks/geode_core_kaggle.ipynb](notebooks/geode_core_kaggle.ipynb)) — trains `GEODE 0001 Core` (`cuda:0`) and `GEODE 0001 SPD-Core` + `VanillaNeDO` (`cuda:1`) in parallel on `GPU T4 x2`, runs all 14 forward 4D benchmarks + Linear PCG + Track 9 Saddle MINRES + Track 8/12 Adaptive RG Galerkin V-Cycle Scaling + IFT Adjoint + Track 10 Metriplectic SGS + 14-variant ablation, and exports verified `geode_core.kmdl` & `geode_spd_core.kmdl` (`version='0001'`, `dtype='f16'`).
+- **GEODE 0001 Nano Training Lab** ([notebooks/geode_nano_kaggle.ipynb](notebooks/geode_nano_kaggle.ipynb)) — fast L1-cache `.kmdl` export (`geode_nano.kmdl`, `6.00 KB` FP16, `version='0001'`) + 14-scene 4D benchmark, Linear PCG, Saddle MINRES, and RG Scaling tables.
 
 Import either `.ipynb` into Kaggle, enable **Session options → Accelerator: `GPU T4 x2`** and **Internet: `ON`**, and add a read-only GitHub PAT as **`GITHUB_TOKEN`** in **Add-ons → Secrets** (for private repo cloning and headless **Save & Run All** runs). Override `GEODE_BRANCH` to test feature branches before merge.
 

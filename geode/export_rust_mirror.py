@@ -158,8 +158,8 @@ pub const GPU_TENSOR_SLOTS: [(&str, bool); GPU_TENSOR_SLOT_COUNT] = [
 {slot_table}
 ];
 
-/// Typed GEODE 4.0 configuration deserialized directly from `.kmdl` JSON `manifest.config`
-/// (with fallback support for GEODE 4.0 `geode_hyper[32]` tensors exported by Kaggle notebooks).
+/// Typed GEODE {GEODE_MODEL_VERSION} configuration deserialized directly from `.kmdl` JSON `manifest.config`
+/// (with fallback support for `geode_hyper[32]` tensors exported by Kaggle notebooks).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeodeConfig {{
@@ -232,11 +232,11 @@ impl GeodeConfig {{
         }}
     }}
 
-    /// Parse a 32-float GEODE 4.0 `geode_hyper` tensor.
+    /// Parse a 32-float GEODE {GEODE_MODEL_VERSION} `geode_hyper` tensor.
     pub fn from_geode4_hyper_tensor(hp: &[f32]) -> Result<Self, String> {{
         if hp.len() < GEODE_HYPER_LEN {{
             return Err(format!(
-                "GEODE 4.0 single-generation policy requires JSON manifest.config or {{GEODE_HYPER_LEN}}-float geode_hyper, got {{}} floats",
+                "GEODE {{GEODE_MODEL_VERSION}} single-generation policy requires JSON manifest.config or {{GEODE_HYPER_LEN}}-float geode_hyper, got {{}} floats",
                 hp.len()
             ));
         }}
@@ -248,7 +248,7 @@ impl GeodeConfig {{
         let edge_scalars = hp[17].round() as usize;
         if node_scalars != GEODE_NODE_SCALARS || edge_scalars != GEODE_EDGE_SCALARS {{
             return Err(format!(
-                "GEODE 4.0 expects (node={{GEODE_NODE_SCALARS}}, edge={{GEODE_EDGE_SCALARS}}) scalars, got ({{node_scalars}}, {{edge_scalars}})"
+                "GEODE {{GEODE_MODEL_VERSION}} expects (node={{GEODE_NODE_SCALARS}}, edge={{GEODE_EDGE_SCALARS}}) scalars, got ({{node_scalars}}, {{edge_scalars}})"
             ));
         }}
         Ok(Self {{
@@ -434,7 +434,7 @@ fn geode_edge_l2(
     scratch[eh + idx] = silu(acc);
 }}
 
-// Pass 3: GEODE 4.0 4-channel EdgeMLP output (H_e -> 4: w_par, w_perp, w_rot, w_prol) into output_buf[0 .. 4*E]
+// Pass 3: GEODE 0001 4-channel EdgeMLP output (H_e -> 4: w_par, w_perp, w_rot, w_prol) into output_buf[0 .. 4*E]
 @compute @workgroup_size(64)
 fn geode_edge_out(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -681,7 +681,7 @@ def export_rust_mirror(out_dir: str | Path) -> tuple[Path, Path]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate GEODE 4.0 Rust schema & WGSL MLP kernels")
+    parser = argparse.ArgumentParser(description="Generate GEODE 0001 Rust schema & WGSL MLP kernels")
     parser.add_argument("--out-dir", required=True, help="Output directory for schema.rs & geode_mlp.wgsl")
     args = parser.parse_args()
     schema_path, wgsl_path = export_rust_mirror(args.out_dir)

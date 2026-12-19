@@ -1,4 +1,4 @@
-"""Rigorous mathematical invariant, Tracks 1–14 (Anderson-Duffin, Galerkin V-Cycle, Residual-Free SPD, 6-DOF Gauge, Adaptive-RG, Schur, Metriplectic), falsification, and smoke tests for GEODE 4.0."""
+"""Rigorous mathematical invariant, Tracks 1–14 (Anderson-Duffin, Galerkin V-Cycle, Residual-Free SPD, 6-DOF Gauge, Adaptive-RG, Schur, Metriplectic), falsification, and smoke tests for GEODE 0001."""
 
 from __future__ import annotations
 
@@ -585,18 +585,18 @@ def test_falsification_adversarial_extreme_regimes(tmp_path: Path):
     dq_ipc, _, _ = solver.propose_step(g_ipc, h_ipc, grad_ipc)
     assert torch.isfinite(dq_ipc).all()
 
-    # 3. FP32 -> FP16 .kmdl v4.0.0 export roundtrip & quantization stability
-    out_file = tmp_path / "geode4_core.kmdl"
+    # 3. FP32 -> FP16 .kmdl export roundtrip & quantization stability (GEODE 0001)
+    out_file = tmp_path / "geode_0001_core.kmdl"
     info = export_geode_to_kmdl(solver, out_file, dtype="f16")
     assert info["total_bytes"] < 48_000  # strictly < 48 KB (and well under 64 KB limit!)
     manifest, tensors, sha = verify_and_read_kmdl(out_file)
     assert sha == info["sha256"]
     assert manifest["family"] == "geode"
     assert manifest["architecture"] == "geode"
-    assert manifest["version"] == "4.0.0"
+    assert manifest["version"] == "0001"
     assert manifest["config"]["hidden_node"] == 64
     assert manifest["config"]["max_levels"] == 8
-    assert manifest["metadata"]["generation"] == "4"
+    assert manifest["metadata"]["generation"] == "0001"
     assert manifest["max_storage_buffers"] <= 8
     assert tensors["geode_hyper"].shape == (32,)
 
@@ -612,7 +612,7 @@ def test_falsification_adversarial_extreme_regimes(tmp_path: Path):
 
 
 def test_ift_adjoint_and_geode_spd_core_presets():
-    """Verify IFT Adjoint, Hybrid P-LBFGS, and all 4 GEODE 4.0 model tiers stay strictly under 64 KB FP16."""
+    """Verify IFT Adjoint, Hybrid P-LBFGS, and all 4 GEODE 0001 model tiers stay strictly under 64 KB FP16."""
     nano = GeodeSolver(GeodeConfig.nano())
     assert nano.footprint_bytes_fp16() < 10 * 1024
     for cfg in (GeodeConfig.nano(), GeodeConfig.spd_core(), GeodeConfig.core(), GeodeConfig.pro()):
@@ -1499,8 +1499,9 @@ def test_native_6dof_steiner_gauge_and_static_cantilever():
 
 
 def test_galerkin_intra_cluster_self_energy_d_intra():
-    """Verify intra-cluster Galerkin self-energy D_intra is strictly positive on isotropic (iso=1.0)
-    meshes coarsened to 6-DOF and identically zero on pure axial (iso=0.0) bar meshes."""
+    """Verify intra-cluster Galerkin self-energy D_intra is strictly positive on transverse-stiff
+    (iso=0.5) meshes coarsened to 6-DOF, identically zero on pure axial (iso=0.0) planar bar meshes
+    (even with zero out-of-plane stiffness), and pure isotropic (iso=1.0) stays 3-DOF."""
     # Build a 4x4 flat grid with iso=1.0 vs iso=0.0
     n_side = 4
     N = n_side * n_side

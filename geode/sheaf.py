@@ -1400,7 +1400,9 @@ def _compute_mass_and_phi_blocks(
     mu = torch.where(is_act, (eig - 1.0).clamp(0.0, 1.0), torch.zeros_like(eig))
     phi_ev = torch.where(is_act, (1.0 - mu).clamp_min(0.0), torch.zeros_like(eig))
     phi_sqrt_ev = torch.sqrt(phi_ev)
-    phi_inv_ev = torch.where(is_act, 1.0 / phi_ev.clamp_min(1e-8), torch.zeros_like(eig))
+    phi_inv_ev = torch.where(
+        is_act & (phi_ev > 1e-8), 1.0 / phi_ev.clamp_min(1e-8), torch.zeros_like(eig)
+    )
     q_inv_sqrt_ev = torch.where(
         is_act, 1.0 / torch.sqrt((1.0 - 0.5 * mu).clamp_min(0.25)), torch.zeros_like(eig)
     )

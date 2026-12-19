@@ -1,11 +1,11 @@
-"""GEODE 4.0 — Gauge-Equivariant Anisotropic-Sheaf Galerkin Multiplicative Unified 4D Multiphysics Operator.
+"""GEODE 0001 — Gauge-Equivariant Anisotropic-Sheaf Galerkin Multiplicative Unified 4D Multiphysics Operator.
 
 Unifies Industrial Kerf's entire non-analytical 4D multiphysics surface (cloth, 3D Tet FEM,
 Kirchhoff-Love thin shells, 1D Cosserat rods, 6-DOF SE(3) rigid/Timoshenko fracture equilibrium,
 two-way Dirac ports, implicit MPM elastoplasticity, 1000:1 variable-density multiphase CSF fluid,
 monolithic added-mass saddle-point FSI, 4D vibro-acoustics, multi-step IFT adjoints, and coarse-
 grained Metriplectic turbulence closure) inside ONE ultra-compact (<= 64 KB FP16) structurally
-invariant `.kmdl` v4.0.0 capsule:
+invariant `.kmdl` 0001 capsule:
 
     Tracks 1–10 (GEODE 2.0–3.0 foundations, fully preserved):
       1. 6-DOF Rigid-Body Near-Nullspace SA-AMG
@@ -19,7 +19,7 @@ invariant `.kmdl` v4.0.0 capsule:
       9. Exact 2-Block SPD Schur-Complement Saddle-Point Operator (Preconditioned MINRES)
      10. Full Metriplectic / GENERIC (L, M, e_sgs) Wave-Packet SGS Closure + WKB alignment
 
-    Tracks 11–14 (GEODE 4.0 architectural leap):
+    Tracks 11–14 (GEODE 0001 architectural leap):
      11. Anderson-Duffin Parallel-Sum Anisotropic Edge-Tensor Sheaf (`W_tilde = W_raw : C_bar^+`):
          Eliminates the 10^5x in-plane cloth/shell smoother collapse by capping edge stiffness
          against directional endpoint compliance and normalizing via Q_v = P_act - 0.5 M_tilde so
@@ -717,7 +717,7 @@ class GeodeLinearOperator:
 class GeodeSaddlePointOperator:
     """Track 9 — Exact Elman–Silvester–Wathen / Port-Hamiltonian 2-Block SPD Saddle-Point Preconditioner.
 
-    Shares ONE residual-free GEODE 4.0 parameter set theta across primal (`P_A ≈ A^{-1}`) and dual
+    Shares ONE residual-free GEODE 0001 parameter set theta across primal (`P_A ≈ A^{-1}`) and dual
     Schur-complement (`P_S ≈ (C + B diag(A)^{-1} B^T)^{-1}`) SPD operators for Preconditioned MINRES.
     """
 
@@ -735,7 +735,7 @@ class GeodeSaddlePointOperator:
 
 
 class GeodeSolver(nn.Module):
-    """GEODE 4.0 unified 4D Gauge-Equivariant Anisotropic-Sheaf Galerkin V-Cycle Neural Operator."""
+    """GEODE 0001 unified 4D Gauge-Equivariant Anisotropic-Sheaf Galerkin V-Cycle Neural Operator."""
 
     def __init__(self, cfg: Optional[GeodeConfig] = None) -> None:
         super().__init__()

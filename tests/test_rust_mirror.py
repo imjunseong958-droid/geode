@@ -24,9 +24,11 @@ from geode.spec import (
 
 
 def test_spec_presets_and_manifest_dict() -> None:
+    assert GEODE_MODEL_GENERATION == 1
+    assert GEODE_MODEL_VERSION == "0001"
     for cfg in (GeodeConfig.nano(), GeodeConfig.spd_core(), GeodeConfig.core(), GeodeConfig.pro()):
         d = cfg.to_manifest_dict()
-        assert d["generation"] == GEODE_MODEL_GENERATION == 4
+        assert d["generation"] == GEODE_MODEL_GENERATION == 1
         assert d["node_scalars"] == GEODE_NODE_SCALARS == 15
         assert d["edge_scalars"] == GEODE_EDGE_SCALARS == 15
         assert d["mom_scalars"] == GEODE_MOM_SCALARS == 18
@@ -66,7 +68,7 @@ def test_rust_schema_and_wgsl_mirror_consistency(tmp_path: Path) -> None:
         assert f"// [{idx}] {const_name}" in schema
         assert f"offsets_buf[{idx}u]" in wgsl
 
-    # Verify all 8 GEODE 4.0 compute entry points, <= 5 storage buffers, and output strides exist.
+    # Verify all 8 GEODE compute entry points, <= 5 storage buffers, and output strides exist.
     for ep in (
         "fn geode_edge_l1",
         "fn geode_edge_l2",
