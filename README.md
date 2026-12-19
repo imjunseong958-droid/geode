@@ -36,7 +36,7 @@ GEODE 3.0 is an ultra-compact ($\le 64\text{ KB}$ FP16), structurally SPD, parit
 - **GEODE 3.0 Core + SPD-Core Research Lab** ([notebooks/geode_core_kaggle.ipynb](notebooks/geode_core_kaggle.ipynb)) — trains `GEODE 3.0 Core` (`cuda:0`) and `GEODE 3.0 SPD-Core` + `VanillaNeDO` (`cuda:1`) in parallel on `GPU T4 x2`, runs all 14 forward 4D benchmarks + Linear PCG + Track 9 Saddle MINRES + Track 8 Adaptive RG Scaling + IFT Adjoint + Track 10 Metriplectic SGS + 10-variant ablation, and exports verified `geode_core.kmdl` & `geode_spd_core.kmdl` (`version='3.0.0'`, `dtype='f16'`).
 - **GEODE 3.0 Nano Training Lab** ([notebooks/geode_nano_kaggle.ipynb](notebooks/geode_nano_kaggle.ipynb)) — fast L1-cache `.kmdl` export (`geode_nano.kmdl`, `6.70 KB` FP16) + 14-scene 4D benchmark, Linear PCG, Saddle MINRES, and RG Scaling tables.
 
-Import either `.ipynb` into Kaggle, enable **Session options → Accelerator: `GPU T4 x2`** and **Internet: `ON`**, and add a read-only GitHub PAT as **`GITHUB_TOKEN`** in **Add-ons → Secrets** (for private repo cloning and headless **Save & Run All** runs). Both notebooks automatically target `feat/geode-3-unified-4d` before merge and fall back to the default branch after merge (override anytime via `GEODE_BRANCH`).
+Import either `.ipynb` into Kaggle, enable **Session options → Accelerator: `GPU T4 x2`** and **Internet: `ON`**, and add a read-only GitHub PAT as **`GITHUB_TOKEN`** in **Add-ons → Secrets** (for private repo cloning and headless **Save & Run All** runs). Both notebooks clone `main` by default (override anytime via `GEODE_BRANCH`).
 
 ### 2. Local Verification
 

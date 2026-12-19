@@ -279,7 +279,7 @@ def run_benchmark_suite(
                 name,
                 "GEODE3(P-LBFGS)",
                 geode_solver.num_parameters(),
-                solve_geode_plbfgs(geode_solver, scene, state0, iters=iters, refresh_every=max(iters, 12)),
+                solve_geode_plbfgs(geode_solver, scene, state0, iters=iters, refresh_every=max(iters // 2, 4)),
             )
         )
 
@@ -383,12 +383,13 @@ def run_benchmark_suite(
     # Track 9: Monolithic Added-Mass FSI Saddle-Point MINRES Table
     sad_n = 6 if scale == "paper" else 4
     sad_max = 220 if scale == "paper" else 140
+    sad_tol = 1e-5  # FP32 attainable Lanczos accuracy for kappa ~ 1e5 indefinite saddle systems
     saddle_table: dict[str, dict] = {}
     for label, ratio in (("Saddle_FSI_AddedMass_10x", 10.0), ("Saddle_FSI_AddedMass_100x", 100.0)):
         prob = make_monolithic_fsi_saddle_scene(
             nx=sad_n, ny=sad_n, nz=sad_n, plate_n=3, rho_fluid=ratio, rho_solid=1.0, device=device
         )
-        saddle_table[label] = benchmark_saddle_minres(geode_solver, prob, max_iters=sad_max, tol=pcg_tol)
+        saddle_table[label] = benchmark_saddle_minres(geode_solver, prob, max_iters=sad_max, tol=sad_tol)
 
     # Track 8: Adaptive-RG O(N) Multiscale Depth Scaling Table
     rg_grids = (8, 16, 24) if scale == "paper" else (6, 10, 14)

@@ -806,6 +806,25 @@ def test_track8_adaptive_rg_depth_and_parallel_gpu_aggregation_o3():
         f"Parallel agg O(3) reflection err: {(dq_par_rot - rot_vec(dq_par)).abs().max().item()}"
     )
 
+    # Regression: parallel_agg=True on uniform N > 256 grids must coarsen >= 4 RG levels (no chain starvation!)
+    h_lg_par = build_amg_hierarchy(g_lg, adaptive_levels=True, max_levels=8, min_coarse_nodes=12, parallel_agg=True)
+    assert h_lg_par.num_levels >= 4, f"Parallel agg stalled on 18x18 uniform grid: {[l.num_nodes for l in h_lg_par.levels]}"
+    for lv in range(1, h_lg_par.num_levels):
+        f2c = h_lg_par.levels[lv].fine_to_coarse
+        assert f2c is not None
+        counts = torch.bincount(f2c)
+        assert int(counts.max().item()) <= 6, f"Cluster exceeded max_cluster_size=6: {counts.max().item()}"
+
+    sc_bar_lg, st_bar_lg = make_3d_bending_bar_scene(nx=16, ny=4, nz=4)
+    h_bar_par = build_amg_hierarchy(
+        sc_bar_lg.build_sheaf_graph(st_bar_lg),
+        adaptive_levels=True,
+        max_levels=8,
+        min_coarse_nodes=12,
+        parallel_agg=True,
+    )
+    assert h_bar_par.num_levels >= 4, f"Parallel agg stalled on 4x4x16 bar: {[l.num_nodes for l in h_bar_par.levels]}"
+
     # Adaptive RG scaling benchmark helper smoke check
     rg_rows = benchmark_adaptive_rg_scaling(GeodeSolver(GeodeConfig.nano()), grid_sizes=(6, 12), max_iters=80, tol=1e-5)
     assert len(rg_rows) == 2 and rg_rows[1]["rg_levels"] >= rg_rows[0]["rg_levels"]

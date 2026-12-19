@@ -530,17 +530,24 @@ def _hutchinson_and_unrolled_pcg_loss(
             with torch.no_grad():
                 return op.whiten_grad(hv_d) + 1e-4 * v_tilde
 
-        # 1. Dual-spectrum Hutchinson loss
+        # 1. Dual-spectrum Hutchinson loss (filtered to locally SPD well-posed directions)
         loss_hutch = zero
         raw_errs: list[float] = []
+        z2_is_spd = True
         if lambda_precond > 0.0:
             terms: list[Tensor] = []
-            for z_k in (z1, z2):
+            for k_idx, z_k in enumerate((z1, z2)):
                 hz_k = hvp_whitened(z_k.detach()).detach()
                 if not torch.isfinite(hz_k).all():
+                    if k_idx == 1:
+                        z2_is_spd = False
                     continue
                 rq = float((z_k * hz_k).sum().item())
-                if rq <= 1e-4:
+                hz_norm = float(torch.linalg.norm(hz_k).item())
+                # Skip indefinite / near-singular or non-smooth contact-spike Hessians
+                if rq <= 1e-3 or hz_norm > 250.0:
+                    if k_idx == 1:
+                        z2_is_spd = False
                     continue
                 err = op.apply_whitened(hz_k) - z_k
                 err_sq = (err * err).sum()
@@ -550,24 +557,39 @@ def _hutchinson_and_unrolled_pcg_loss(
             if terms:
                 loss_hutch = sum(terms) / float(len(terms))
 
-        # 2. Track 4 Exact Differentiable Unrolled PCG Loss (K_pcg steps on H_tilde x = b_tilde)
+        # 2. Track 4 Exact Differentiable Unrolled PCG Loss (K_pcg steps on SPD H_tilde x = b_tilde)
         loss_pcg = zero
-        if lambda_pcg > 0.0 and pcg_unroll_iters > 0:
+        if lambda_pcg > 0.0 and pcg_unroll_iters > 0 and z2_is_spd:
             b_pcg = z2.detach()
             r = b_pcg
             r0_sq = (r * r).sum().clamp_min(1e-12)
+            r0_val = float(r0_sq.detach().item())
             z = op.apply_whitened(r)
             p = z
             rz = (r * z).sum()
             pcg_ok = True
+            steps_done = 0
             for _ in range(pcg_unroll_iters):
                 ap = _SymmetricMatvecFn.apply(p, hvp_whitened)
                 pap = (p * ap).sum()
-                if not torch.isfinite(pap) or float(pap.detach().item()) <= 1e-8:
+                p_sq = float((p * p).sum().detach().item())
+                pap_val = float(pap.detach().item())
+                # Relative Rayleigh check in whitened coords: abort cleanly if H_tilde is indefinite
+                if (
+                    not torch.isfinite(pap)
+                    or p_sq <= 1e-18
+                    or (pap_val / max(p_sq, 1e-12)) <= 1e-3
+                ):
                     pcg_ok = False
                     break
                 alpha = rz / pap.clamp_min(1e-8)
-                r = r - alpha * ap
+                r_next = r - alpha * ap
+                r_next_val = float((r_next * r_next).sum().detach().item())
+                if not math.isfinite(r_next_val) or r_next_val > 25.0 * r0_val:
+                    pcg_ok = False
+                    break
+                r = r_next
+                steps_done += 1
                 z = op.apply_whitened(r)
                 rz_new = (r * z).sum()
                 if not torch.isfinite(rz_new) or float(rz_new.detach().item()) <= 1e-18:
@@ -575,10 +597,10 @@ def _hutchinson_and_unrolled_pcg_loss(
                 beta = rz_new / rz.clamp_min(1e-18)
                 p = z + beta * p
                 rz = rz_new
-            if pcg_ok:
+            if pcg_ok and steps_done > 0:
                 r_end_sq = (r * r).sum()
                 if torch.isfinite(r_end_sq):
-                    loss_pcg = 0.5 * torch.log((r_end_sq + 1e-10) / (r0_sq + 1e-10)).clamp(-8.0, 4.0)
+                    loss_pcg = 0.5 * torch.log((r_end_sq + 1e-10) / (r0_sq + 1e-10)).clamp(-8.0, 2.0)
 
     p_err_val = sum(raw_errs) / float(len(raw_errs)) if raw_errs else 0.0
     return loss_hutch, loss_pcg, p_err_val
