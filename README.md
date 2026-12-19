@@ -4,7 +4,7 @@ GEODE 3.0 is an ultra-compact ($\le 64\text{ KB}$ FP16), structurally SPD, parit
 
 - **`ZeroModel`**: exact, local, closed-form, or reversible laws (analytic rigid kinematics, symplectic advection, local constraints, Coulomb cone projections, exact material evaluations).
 - **`GEODE`**: one unified multiscale `.kmdl` capsule (`v3.0.0`) covering all coupled global solves and subgrid closures — cloth, volumetric Neo-Hookean FEM, 3D bending bars, Kirchhoff–Love bending shells, 1D Cosserat rods, native 6-DOF $SE(3)$ rigid/fracture equilibrium, two-way Dirac ports, implicit SPH fluid+buoyancy, Grade-0 $8^3$ coarse-brick fluids (rubble cut-cells + 1000:1 curved multiphase + CSF), implicit MPM Drucker-Prager / $J_2$ elasto-plasticity, monolithic added-mass FSI saddle-point Schur solves, 4D vibro-acoustics, and coarse-grained 3D Metriplectic turbulence closure.
-- **Model-Centric Policy**: `geode` is the architectural source of truth — Industrial Kerf (`kerf-oracle` / `kerf-gpu` / `kerf-sim`) adapts forward whenever GEODE evolves.
+- **Model-Centric Policy**: `geode` is the architectural source of truth — Industrial Kerf (`kerf-geode` / `kerf-kmdl` / `kerf-sim`) adapts forward via `geode/spec.py` + `geode/export_rust_mirror.py` whenever GEODE evolves.
 
 ## Core Design (Tracks 1–10)
 

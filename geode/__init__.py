@@ -1,17 +1,6 @@
 """GEODE 3.0: Gauge-Equivariant Adaptive-RG Metriplectic Unified 4D Multiphysics Operator."""
 
-from geode.model import (
-    GEODE_EDGE_SCALARS,
-    GEODE_NODE_SCALARS,
-    GEODE_RG_GAIN_SCALARS,
-    GEODE_SGS_SCALARS,
-    GeodeConfig,
-    GeodeLinearOperator,
-    GeodeSaddlePointOperator,
-    GeodeSolver,
-    GeodeStepState,
-)
-from geode.sheaf import (
+from geode.spec import (
     EDGE_BENDING,
     EDGE_CONTACT,
     EDGE_COUPLING,
@@ -25,14 +14,32 @@ from geode.sheaf import (
     FIBER_RIGID_LIN,
     FIBER_ROD_FRAME,
     FIBER_SCALAR_FIELD,
-    AmgHierarchy,
-    SheafEdgeBatch,
-    SheafGaugeMap,
-    SheafGraph,
-    build_amg_hierarchy,
-    fuse_rigid_pairs_to_6dof_gauge,
-    refresh_amg_metrics,
+    GEODE_EDGE_SCALARS,
+    GEODE_NODE_SCALARS,
+    GEODE_RG_GAIN_SCALARS,
+    GEODE_SGS_SCALARS,
+    GeodeConfig,
 )
+
+try:
+    from geode.model import (
+        GeodeLinearOperator,
+        GeodeSaddlePointOperator,
+        GeodeSolver,
+        GeodeStepState,
+    )
+    from geode.sheaf import (
+        AmgHierarchy,
+        SheafEdgeBatch,
+        SheafGaugeMap,
+        SheafGraph,
+        build_amg_hierarchy,
+        fuse_rigid_pairs_to_6dof_gauge,
+        refresh_amg_metrics,
+    )
+except ModuleNotFoundError as _exc:  # Allow zero-torch `geode.spec` & `geode.export_rust_mirror`.
+    if _exc.name != "torch":
+        raise
 
 __all__ = [
     "AmgHierarchy",

@@ -562,8 +562,11 @@ def test_falsification_adversarial_extreme_regimes(tmp_path: Path):
     assert info["total_bytes"] < 48_000  # strictly < 48 KB (and well under 64 KB limit!)
     manifest, tensors, sha = verify_and_read_kmdl(out_file)
     assert sha == info["sha256"]
+    assert manifest["family"] == "geode"
     assert manifest["architecture"] == "geode"
     assert manifest["version"] == "3.0.0"
+    assert manifest["config"]["hidden_node"] == 64
+    assert manifest["config"]["max_levels"] == 8
     assert manifest["metadata"]["generation"] == "3"
     assert manifest["max_storage_buffers"] <= 8
     assert tensors["geode_hyper"].shape == (26,)

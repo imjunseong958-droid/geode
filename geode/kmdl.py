@@ -1,19 +1,19 @@
-"""Bit-exact .kmdl v2 binary capsule exporter/verifier matching Industrial Kerf (kerf-oracle).
+"""Bit-exact .kmdl v2 binary capsule exporter/verifier matching Industrial Kerf (`kerf-kmdl`).
 
-Binary layout (little-endian, byte-for-byte compatible with kerf-oracle/src/capsule/mod.rs):
+Binary layout (little-endian, byte-for-byte compatible with `crates/core/kerf-kmdl/src/lib.rs`):
     [0..8]               magic = b"KMDL\\x02\\x00\\x00\\x00"
     [8..12]              manifest_len (u32 LE)
     [12..16]             reserved flags = 0 (u32 LE)
     [16..48]             SHA-256 over (KMDL_MAGIC || u64_le(manifest_len) || manifest_json
                                        || u64_le(slab_len) || tensor_slab)
-    [48..48+m_len]       canonical UTF-8 JSON ModelManifest
+    [48..48+m_len]       canonical UTF-8 JSON KmdlManifest (with free-form `config`)
     [..slab_start]       zero padding up to 64-byte boundary
     [slab_start..]       64-byte-aligned contiguous tensor slab (F16 or F32)
 
 Model-Centric Compatibility Policy:
     This exporter follows `geode`'s evolving model architecture first. Whenever GEODE introduces
     new tensors, feature dimensions, heads, or a new major generation, update Industrial Kerf's
-    `kerf-oracle` / `kerf-gpu` / `kerf-sim` consumers forward to match — never hold GEODE back
+    `kerf-geode` / `kerf-kmdl` / `kerf-sim` consumers forward to match — never hold GEODE back
     to preserve legacy `.kmdl` compatibility.
 """
 
@@ -135,8 +135,10 @@ def export_geode_to_kmdl(
     manifest = {
         "model_id": model_id,
         "version": version,
+        "family": "geode",
         "slot": "variational_step",
         "architecture": "geode",
+        "config": cfg.to_manifest_dict(),
         "schema": {
             "inputs": [
                 {"name": "g_phys", "dtype": "f32", "dims": [-1, 3]},
