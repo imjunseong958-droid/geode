@@ -101,8 +101,8 @@ def _pcg_solve(
     rz = (r * z).sum()
     target = tol * b_norm
     iters = 0
+    r_norm = b_norm
     for it in range(max_iters):
-        r_norm = torch.linalg.norm(r).item()
         if r_norm <= target:
             break
         ap = matvec(p) * mask
@@ -113,8 +113,8 @@ def _pcg_solve(
         x = x + alpha * p
         r = r - alpha * ap
         iters = it + 1
-        r_norm_new = torch.linalg.norm(r).item()
-        if r_norm_new <= target:
+        r_norm = torch.linalg.norm(r).item()
+        if r_norm <= target:
             break
         z = precond(r) * mask
         rz_new = (r * z).sum()
@@ -123,7 +123,7 @@ def _pcg_solve(
         beta = rz_new / rz
         p = z + beta * p
         rz = rz_new
-    return x, iters, torch.linalg.norm(r).item()
+    return x, iters, r_norm
 
 
 def solve_geode(
@@ -150,7 +150,7 @@ def solve_geode(
     cur_E, cur_g = E0, g0
     graph: SheafGraph = scene.build_sheaf_graph(st)
     hier: AmgHierarchy = _build_solver_hierarchy(solver, graph)
-    lane = stalk_lane_mask(scene.fiber_kind, scene.free_mask, st.x.dtype)
+    lane = scene.lane_mask(st.x.dtype)
     last_op: Optional[GeodeLinearOperator] = None
 
     for k in range(iters):
@@ -206,10 +206,11 @@ def solve_geode(
                 op, _, _ = solver.build_operator(graph, hier, cur_g, state=step_state, iteration=iters)
                 last_op = op
 
-            # Matrix-free Gauss-Newton / damped Hessian matvec
+            # Matrix-free Gauss-Newton / damped Hessian matvec (reuses ONE autograd graph)
+            hvp_st = scene.build_cached_hvp(st)
+
             def matvec(v: Tensor) -> Tensor:
-                hv = scene.hessian_vec(st, v)
-                return hv + 1e-3 * v
+                return hvp_st(v) + 1e-3 * v
 
             def precond(r: Tensor) -> Tensor:
                 with torch.no_grad():
@@ -435,12 +436,14 @@ def benchmark_linear_pcg(
     max_iters: int = 250,
     tol: float = 1e-8,
     tikhonov: float = 1e-6,
+    precomputed_baselines: Optional[dict[str, float | int]] = None,
+    cached_hvp: Optional[Callable[[Tensor], Tensor]] = None,
 ) -> dict[str, float | int]:
     """Compare Unpreconditioned CG vs Block-Jacobi PCG vs GEODE 3.0 SPD-PCG to `tol` residual."""
     _, g0 = scene.energy_and_grad(state)
     graph = scene.build_sheaf_graph(state)
     _, D_inv_sqrt, _, R6_inv_sqrt = graph.whiten_blocks()
-    lane = stalk_lane_mask(scene.fiber_kind, scene.free_mask, state.x.dtype)
+    lane = scene.lane_mask(state.x.dtype)
     rhs = -g0.detach() * lane
     if graph.nullspace_zero_mean is not None and graph.nullspace_zero_mean.any():
         zm = graph.nullspace_zero_mean & graph.free_mask
@@ -448,27 +451,37 @@ def benchmark_linear_pcg(
             rhs = rhs.clone()
             rhs[zm, 0] = rhs[zm, 0] - rhs[zm, 0].mean()
 
+    hvp_fn = cached_hvp if cached_hvp is not None else scene.build_cached_hvp(state)
+
     def matvec(v: Tensor) -> Tensor:
-        return scene.hessian_vec(state, v) + tikhonov * v * lane
+        return hvp_fn(v) + tikhonov * v * lane
 
-    # 1. Unpreconditioned CG
-    t0 = time.perf_counter()
-    _, it_cg, res_cg = _pcg_solve(
-        matvec, rhs, lambda r: r, scene.free_mask, max_iters=max_iters, tol=tol, lane_mask=lane
-    )
-    ms_cg = (time.perf_counter() - t0) * 1e3
+    if precomputed_baselines is not None:
+        it_cg = int(precomputed_baselines["cg_iters"])
+        ms_cg = float(precomputed_baselines["cg_ms"])
+        res_cg = float(precomputed_baselines["cg_res"])
+        it_jac = int(precomputed_baselines["jacobi_iters"])
+        ms_jac = float(precomputed_baselines["jacobi_ms"])
+        res_jac = float(precomputed_baselines["jacobi_res"])
+    else:
+        # 1. Unpreconditioned CG
+        t0 = time.perf_counter()
+        _, it_cg, res_cg = _pcg_solve(
+            matvec, rhs, lambda r: r, scene.free_mask, max_iters=max_iters, tol=tol, lane_mask=lane
+        )
+        ms_cg = (time.perf_counter() - t0) * 1e3
 
-    # 2. Block-Jacobi PCG
-    def precond_jac(r: Tensor) -> Tensor:
-        with torch.no_grad():
-            rt = graph.whiten_grad(r, D_inv_sqrt, R6_inv_sqrt)
-            return graph.unwhiten_disp(rt, D_inv_sqrt, R6_inv_sqrt)
+        # 2. Block-Jacobi PCG
+        def precond_jac(r: Tensor) -> Tensor:
+            with torch.no_grad():
+                rt = graph.whiten_grad(r, D_inv_sqrt, R6_inv_sqrt)
+                return graph.unwhiten_disp(rt, D_inv_sqrt, R6_inv_sqrt)
 
-    t1 = time.perf_counter()
-    _, it_jac, res_jac = _pcg_solve(
-        matvec, rhs, precond_jac, scene.free_mask, max_iters=max_iters, tol=tol, lane_mask=lane
-    )
-    ms_jac = (time.perf_counter() - t1) * 1e3
+        t1 = time.perf_counter()
+        _, it_jac, res_jac = _pcg_solve(
+            matvec, rhs, precond_jac, scene.free_mask, max_iters=max_iters, tol=tol, lane_mask=lane
+        )
+        ms_jac = (time.perf_counter() - t1) * 1e3
 
     # 3. GEODE 3.0 SPD-PCG (build P_theta ONCE, apply per CG iter)
     t_build0 = time.perf_counter()
@@ -615,42 +628,53 @@ def benchmark_saddle_minres(
     problem: SaddlePointProblem,
     max_iters: int = 200,
     tol: float = 1e-6,
+    precomputed_baselines: Optional[dict[str, float | int]] = None,
+    cached_matvec: Optional[Callable[[Tensor, Tensor], tuple[Tensor, Tensor]]] = None,
 ) -> dict[str, float | int]:
     """Track 9 Benchmark: Compare Unpreconditioned vs Block-Jacobi vs GEODE 3.0 Schur MINRES."""
     lane_u = problem.lane_u()
     lane_p = problem.lane_p()
     rhs_u = problem.f_rhs * lane_u
     rhs_p = problem.g_rhs * lane_p
+    matvec_fn = cached_matvec if cached_matvec is not None else problem.make_cached_matvec()
 
-    # 1. Unpreconditioned MINRES
-    t0 = time.perf_counter()
-    _, _, it_unp, res_unp = _minres_solve(
-        problem.matvec,
-        rhs_u,
-        rhs_p,
-        lambda ru, rp: (ru * lane_u, rp * lane_p),
-        max_iters=max_iters,
-        tol=tol,
-    )
-    ms_unp = (time.perf_counter() - t0) * 1e3
+    if precomputed_baselines is not None:
+        it_unp = int(precomputed_baselines["minres_iters"])
+        ms_unp = float(precomputed_baselines["minres_ms"])
+        res_unp = float(precomputed_baselines["minres_res"])
+        it_jac = int(precomputed_baselines["jacobi_iters"])
+        ms_jac = float(precomputed_baselines["jacobi_ms"])
+        res_jac = float(precomputed_baselines["jacobi_res"])
+    else:
+        # 1. Unpreconditioned MINRES
+        t0 = time.perf_counter()
+        _, _, it_unp, res_unp = _minres_solve(
+            matvec_fn,
+            rhs_u,
+            rhs_p,
+            lambda ru, rp: (ru * lane_u, rp * lane_p),
+            max_iters=max_iters,
+            tol=tol,
+        )
+        ms_unp = (time.perf_counter() - t0) * 1e3
 
-    # 2. Block-Jacobi MINRES: diag(D_A^{-1}, D_S^{-1})
-    _, D_u_inv, _, R6_u_inv = problem.primal_graph.whiten_blocks()
-    _, D_p_inv, _, R6_p_inv = problem.dual_graph.whiten_blocks()
+        # 2. Block-Jacobi MINRES: diag(D_A^{-1}, D_S^{-1})
+        _, D_u_inv, _, R6_u_inv = problem.primal_graph.whiten_blocks()
+        _, D_p_inv, _, R6_p_inv = problem.dual_graph.whiten_blocks()
 
-    def precond_jac(ru: Tensor, rp: Tensor) -> tuple[Tensor, Tensor]:
-        with torch.no_grad():
-            zu_t = problem.primal_graph.whiten_grad(ru, D_u_inv, R6_u_inv)
-            zu = problem.primal_graph.unwhiten_disp(zu_t, D_u_inv, R6_u_inv)
-            zp_t = problem.dual_graph.whiten_grad(rp, D_p_inv, R6_p_inv)
-            zp = problem.dual_graph.unwhiten_disp(zp_t, D_p_inv, R6_p_inv)
-            return zu * lane_u, zp * lane_p
+        def precond_jac(ru: Tensor, rp: Tensor) -> tuple[Tensor, Tensor]:
+            with torch.no_grad():
+                zu_t = problem.primal_graph.whiten_grad(ru, D_u_inv, R6_u_inv)
+                zu = problem.primal_graph.unwhiten_disp(zu_t, D_u_inv, R6_u_inv)
+                zp_t = problem.dual_graph.whiten_grad(rp, D_p_inv, R6_p_inv)
+                zp = problem.dual_graph.unwhiten_disp(zp_t, D_p_inv, R6_p_inv)
+                return zu * lane_u, zp * lane_p
 
-    t1 = time.perf_counter()
-    _, _, it_jac, res_jac = _minres_solve(
-        problem.matvec, rhs_u, rhs_p, precond_jac, max_iters=max_iters, tol=tol
-    )
-    ms_jac = (time.perf_counter() - t1) * 1e3
+        t1 = time.perf_counter()
+        _, _, it_jac, res_jac = _minres_solve(
+            matvec_fn, rhs_u, rhs_p, precond_jac, max_iters=max_iters, tol=tol
+        )
+        ms_jac = (time.perf_counter() - t1) * 1e3
 
     # 3. GEODE 3.0 Shared-Weight 2-Block SPD Schur Preconditioner MINRES
     t_b0 = time.perf_counter()
@@ -674,7 +698,7 @@ def benchmark_saddle_minres(
 
     t2 = time.perf_counter()
     _, _, it_geo, res_geo = _minres_solve(
-        problem.matvec, rhs_u, rhs_p, precond_geo, max_iters=max_iters, tol=tol
+        matvec_fn, rhs_u, rhs_p, precond_geo, max_iters=max_iters, tol=tol
     )
     ms_geo = (time.perf_counter() - t2) * 1e3
 
@@ -813,6 +837,7 @@ def benchmark_adaptive_rg_scaling(
     device: str | torch.device = "cpu",
     max_iters: int = 250,
     tol: float = 1e-6,
+    precomputed_baselines: Optional[dict[int, dict[str, float | int]]] = None,
 ) -> list[dict[str, float | int]]:
     """Track 8 Benchmark: Verify Adaptive-RG Depth L(N) = ceil(log_4(N / N_min)) + O(1) PCG scaling."""
     rows: list[dict[str, float | int]] = []
@@ -827,14 +852,29 @@ def benchmark_adaptive_rg_scaling(
             with_sphere=False,
             device=device,
         )
-        m = benchmark_linear_pcg(solver, sc, st, max_iters=max_iters, tol=tol)
+        m = benchmark_linear_pcg(
+            solver,
+            sc,
+            st,
+            max_iters=max_iters,
+            tol=tol,
+            precomputed_baselines=(
+                precomputed_baselines.get(gn) if precomputed_baselines is not None else None
+            ),
+        )
         rows.append(
             {
                 "grid_n": gn,
                 "num_nodes": sc.num_nodes,
                 "rg_levels": int(m["geode_levels"]),
+                "cg_iters": int(m["cg_iters"]),
+                "cg_ms": float(m["cg_ms"]),
+                "cg_res": float(m["cg_res"]),
                 "jacobi_iters": int(m["jacobi_iters"]),
+                "jacobi_ms": float(m["jacobi_ms"]),
+                "jacobi_res": float(m["jacobi_res"]),
                 "geode_iters": int(m["geode_iters"]),
+                "geode_solve_ms": float(m["geode_solve_ms"]),
                 "speedup_vs_jacobi": float(m["speedup_vs_jacobi"]),
             }
         )
@@ -849,6 +889,7 @@ def solve_ift_adjoint(
     tikhonov: float = 1e-5,
     max_cg_iters: int = 64,
     tol: float = 1e-7,
+    cached_hvp: Optional[Callable[[Tensor], Tensor]] = None,
 ) -> tuple[Tensor, int, float]:
     """Solve Implicit Function Theorem adjoint (H(q*) + lam I) w = dL/dq.
 
@@ -857,9 +898,10 @@ def solve_ift_adjoint(
     """
     graph = scene.build_sheaf_graph(state_star)
     _, D_inv_sqrt, _, R6_inv_sqrt = graph.whiten_blocks()
+    hvp_fn = cached_hvp if cached_hvp is not None else scene.build_cached_hvp(state_star)
 
     def matvec(v: Tensor) -> Tensor:
-        return scene.hessian_vec(state_star, v) + tikhonov * v
+        return hvp_fn(v) + tikhonov * v
 
     if precond_op is not None:
         def precond(r: Tensor) -> Tensor:
@@ -872,7 +914,7 @@ def solve_ift_adjoint(
                 rt = graph.whiten_grad(r, D_inv_sqrt, R6_inv_sqrt)
                 return graph.unwhiten_disp(rt, D_inv_sqrt, R6_inv_sqrt)
 
-    lane = stalk_lane_mask(scene.fiber_kind, scene.free_mask, state_star.x.dtype)
+    lane = scene.lane_mask(state_star.x.dtype)
     return _pcg_solve(
         matvec, dloss_dq, precond, scene.free_mask, max_iters=max_cg_iters, tol=tol, lane_mask=lane
     )
@@ -1073,15 +1115,17 @@ def solve_newton_pcg(
         graph = scene.build_sheaf_graph(st)
         _, D_inv_sqrt, _, R6_inv_sqrt = graph.whiten_blocks()
 
+        hvp_st = scene.build_cached_hvp(st)
+
         def matvec(v: Tensor) -> Tensor:
-            return scene.hessian_vec(st, v) + 1e-3 * v
+            return hvp_st(v) + 1e-3 * v
 
         def precond(r: Tensor) -> Tensor:
             with torch.no_grad():
                 rt = graph.whiten_grad(r, D_inv_sqrt, R6_inv_sqrt)
                 return graph.unwhiten_disp(rt, D_inv_sqrt, R6_inv_sqrt)
 
-        lane_np = stalk_lane_mask(scene.fiber_kind, scene.free_mask, st.x.dtype)
+        lane_np = scene.lane_mask(st.x.dtype)
         dq, _, _ = _pcg_solve(
             matvec, -cur_g, precond, scene.free_mask, max_iters=cg_iters, tol=1e-3, lane_mask=lane_np
         )

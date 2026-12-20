@@ -1691,3 +1691,232 @@ def test_track15_rg_fixed_point_bounds_head1_stage1_decoupling_and_kaporin():
     assert math.isclose(float(lp1.item()), float(lp5.item()), rel_tol=1e-6, abs_tol=1e-6)
 
 
+def test_cyclic_jacobi_3x3_and_6x6_exactness_and_o3_equivariance():
+    """Verify sync-free 3x3 and Brent-Luk 6x6 Cyclic Jacobi eigensolvers match LAPACK to FP64 machine precision
+    across ill-conditioned (1e11 spread), rank-1, zero, and repeated spectra, and preserve O(3) equivariance."""
+    from geode.math_utils import _jacobi_sym_eigh_3x3, _jacobi_sym_eigh_6x6, _safe_sym_eigh
+
+    torch.manual_seed(17)
+    for d, jfn in ((3, _jacobi_sym_eigh_3x3), (6, _jacobi_sym_eigh_6x6)):
+        mats = []
+        # Random SPD with condition numbers up to 1e11
+        for exp in (0.0, 4.0, 8.0, 11.0):
+            Q, _ = torch.linalg.qr(torch.randn(16, d, d, dtype=torch.float64))
+            ev = torch.logspace(0.0, -exp, d, dtype=torch.float64).unsqueeze(0).expand(16, d)
+            mats.append(Q @ torch.diag_embed(ev) @ Q.transpose(-1, -2))
+        # Rank-1, repeated eigenvalues, zero matrix, pure diagonal
+        v1 = torch.randn(8, d, 1, dtype=torch.float64)
+        mats.append(v1 @ v1.transpose(-1, -2))
+        mats.append(torch.eye(d, dtype=torch.float64).unsqueeze(0).expand(4, d, d) * 3.5)
+        mats.append(torch.zeros(4, d, d, dtype=torch.float64))
+        A = torch.cat(mats, dim=0)
+        A = 0.5 * (A + A.transpose(-1, -2))
+
+        evals_j, evecs_j = jfn(A)
+        evals_ref, _ = torch.linalg.eigh(A)
+        # Check eigenvalues sorted ascending and matching LAPACK
+        ev_err = (evals_j - evals_ref).abs().max().item()
+        rec = evecs_j @ torch.diag_embed(evals_j) @ evecs_j.transpose(-1, -2)
+        rec_err = (rec - A).abs().max().item() / A.abs().max().clamp_min(1.0).item()
+        eye_d = torch.eye(d, dtype=torch.float64).unsqueeze(0)
+        orth_err = (evecs_j.transpose(-1, -2) @ evecs_j - eye_d).abs().max().item()
+        assert ev_err < 1e-12, f"d={d} eval mismatch: {ev_err}"
+        assert rec_err < 1e-12, f"d={d} recon mismatch: {rec_err}"
+        assert orth_err < 1e-12, f"d={d} orth mismatch: {orth_err}"
+
+        # Improper reflection O(3) equivariance on _safe_sym_eigh(..., use_jacobi=True)
+        R_ref, _ = torch.linalg.qr(torch.randn(3, 3, dtype=torch.float64))
+        if torch.linalg.det(R_ref) > 0:
+            R_ref[:, 0] = -R_ref[:, 0]
+        Q_big = R_ref if d == 3 else torch.block_diag(R_ref, R_ref)
+        A_rot = Q_big @ A[:8] @ Q_big.T
+        ev_orig, V_orig = _safe_sym_eigh(A[:8], use_jacobi=True)
+        ev_rot, V_rot = _safe_sym_eigh(A_rot, use_jacobi=True)
+        assert (ev_orig - ev_rot).abs().max().item() < 1e-12
+        # Reconstructed matrix square-root must satisfy sqrt(Q A Q^T) == Q sqrt(A) Q^T
+        S_orig = V_orig @ torch.diag_embed(ev_orig.clamp_min(0.0).sqrt()) @ V_orig.transpose(-1, -2)
+        S_rot = V_rot @ torch.diag_embed(ev_rot.clamp_min(0.0).sqrt()) @ V_rot.transpose(-1, -2)
+        assert (S_rot - Q_big @ S_orig @ Q_big.T).abs().max().item() < 1e-11
+
+
+def test_multirhs_vcycle_and_pcg_loss_exactness():
+    """Verify 3D Multi-RHS (N, d, K) V-cycle, cached HVP, and unrolled PCG loss+gradients match 2D serial."""
+    from geode.train import _unrolled_pcg_spectral_loss
+
+    torch.manual_seed(11)
+    solver = GeodeSolver(GeodeConfig.nano())
+    for sc, st in (
+        make_cloth_scene(grid_n=5, layers=1, stiffness_mu=1e3, stiffness_lam=3e3, with_sphere=False),
+        make_coupled_multiphysics_scene(cloth_n=4, rigid_mass=20.0),
+    ):
+        g = sc.build_sheaf_graph(st)
+        h = build_amg_hierarchy(g, num_levels=3)
+        op, _, _ = solver.build_operator(g, h)
+        N0, d0 = h.levels[0].num_nodes, h.levels[0].dof_dim
+        v3 = torch.randn((N0, d0, 2), dtype=st.x.dtype)
+        z_bat = op.apply_whitened(v3)
+        z_ser = torch.stack([op.apply_whitened(v3[:, :, k]) for k in range(2)], dim=-1)
+        assert (z_bat - z_ser).abs().max().item() < 1e-5
+
+        hvp_fn = sc.build_cached_hvp(st)
+        lane = sc.lane_mask(st.x.dtype)
+
+        def hvp_w(v_t: torch.Tensor) -> torch.Tensor:
+            with torch.no_grad():
+                vp = op.unwhiten_disp(v_t)
+            hv = hvp_fn(vp).detach()
+            with torch.no_grad():
+                return op.whiten_grad(hv) + 1e-7 * v_t
+
+        x0 = torch.randn((N0, d0), dtype=st.x.dtype)
+        x1 = torch.randn((N0, d0), dtype=st.x.dtype)
+        b0 = hvp_w(x0).detach()
+        b1 = hvp_w(x1).detach()
+
+        solver.zero_grad()
+        ls0, lp0, _ = _unrolled_pcg_spectral_loss(x0, b0, op, hvp_w, max_iters=5)
+        ls1, lp1, _ = _unrolled_pcg_spectral_loss(x1, b1, op, hvp_w, max_iters=3)
+        assert ls0 is not None and lp0 is not None and ls1 is not None and lp1 is not None
+        loss_ser = 0.5 * (ls0 + ls1) + 0.5 * (lp0 + lp1)
+        loss_ser.backward()
+        g_ser = {k: p.grad.clone() for k, p in solver.named_parameters() if p.grad is not None}
+
+        solver.zero_grad()
+        op2, _, _ = solver.build_operator(g, h)
+        ls_b, lp_b, _ = _unrolled_pcg_spectral_loss(
+            torch.stack([x0, x1], dim=-1),
+            torch.stack([b0, b1], dim=-1),
+            op2,
+            hvp_w,
+            max_iters=5,
+            step_limits=(5, 3),
+            return_float=False,
+        )
+        assert ls_b is not None and lp_b is not None
+        (ls_b + lp_b).backward()
+        g_bat = {k: p.grad.clone() for k, p in solver.named_parameters() if p.grad is not None}
+
+        assert abs((ls_b + lp_b).item() - loss_ser.item()) < 1e-5
+        max_rel_g = max(
+            (g_ser[k] - g_bat[k]).abs().max().item() / max(g_ser[k].abs().max().item(), 1.0) for k in g_ser
+        )
+        assert max_rel_g < 1e-4
+
+
+def test_disjoint_union_supergraph_exactness():
+    """Verify Disjoint-Union Super-Graph batching produces exact forward+backward match vs individual graphs."""
+    import random
+    from geode.sheaf import hierarchy_batch_signature, merge_amg_hierarchies
+    from geode.train import (
+        _eval_supergraph_spectral_loss,
+        _prepare_supergraph_spectral_context,
+        _sample_procedural_scene,
+    )
+
+    torch.manual_seed(3)
+    rng = random.Random(19)
+    solver = GeodeSolver(GeodeConfig.core())
+    with torch.no_grad():
+        for p in solver.parameters():
+            p.add_(0.04 * torch.randn_like(p))
+
+    buckets: dict[tuple, list] = {}
+    for _ in range(28):
+        ent = _sample_procedural_scene(2, rng, torch.device("cpu"), 3)
+        buckets.setdefault(hierarchy_batch_signature(ent.hierarchy), []).append(ent)
+    big_bucket = max(buckets.values(), key=len)[:4]
+    assert len(big_bucket) >= 2
+    items = [(e.scene, e.state, e.graph, e.hierarchy) for e in big_bucket]
+
+    # 1. Exact operator forward equivalence
+    vs = [torch.randn((e.hierarchy.levels[0].num_nodes, e.hierarchy.levels[0].dof_dim, 2)) for e in big_bucket]
+    outs_ser = [solver.build_operator(e.graph, e.hierarchy)[0].apply_whitened(v) for e, v in zip(big_bucket, vs)]
+    sg, sh = merge_amg_hierarchies([e.graph for e in big_bucket], [e.hierarchy for e in big_bucket])
+    out_sup = solver.build_operator(sg, sh)[0].apply_whitened(torch.cat(vs, dim=0))
+    assert (out_sup - torch.cat(outs_ser, dim=0)).abs().max().item() < 1e-5
+
+    # 2. Exact Super-Graph unrolled PCG loss & backward gradient equivalence
+    ctx_sup = _prepare_supergraph_spectral_context(items, random.Random(55), pcg_unroll_iters=5)
+    solver.zero_grad()
+    ls_sup, lp_sup, _ = _eval_supergraph_spectral_loss(solver, ctx_sup, pcg_unroll_iters=5)
+    (ls_sup + lp_sup).backward()
+    g_sup = {k: p.grad.clone() for k, p in solver.named_parameters() if p.grad is not None}
+
+    offsets = ctx_sup.super_hier.levels[0].batch_node_offsets
+    assert offsets is not None
+    solver.zero_grad()
+    loss_ser = torch.zeros(())
+    for b, it_b in enumerate(items):
+        s_i, e_i = offsets[b], offsets[b + 1]
+        ctx_b = _prepare_supergraph_spectral_context([it_b], random.Random(55), pcg_unroll_iters=5)
+        ctx_b.X_batch = ctx_sup.X_batch[s_i:e_i]
+        ctx_b.B_batch = ctx_sup.B_batch[s_i:e_i]
+        ls_b, lp_b, _ = _eval_supergraph_spectral_loss(solver, ctx_b, pcg_unroll_iters=5)
+        loss_ser = loss_ser + (ls_b + lp_b) / float(len(items))
+    loss_ser.backward()
+    g_ser = {k: p.grad.clone() for k, p in solver.named_parameters() if p.grad is not None}
+
+    assert abs((ls_sup + lp_sup).item() - loss_ser.item()) < 1e-5
+    max_rel = max(
+        (g_sup[k] - g_ser[k]).abs().max().item() / max(g_ser[k].abs().max().item(), 1.0) for k in g_ser
+    )
+    assert max_rel < 1e-4
+
+
+def test_multi_tier_cotraining_and_kaggle_runtime(tmp_path):
+    """Verify configure_kaggle_runtime and train_geode_multi_tier co-train Nano+Core cleanly."""
+    from geode.train import TrainConfig, configure_kaggle_runtime, train_geode_multi_tier
+
+    rt = configure_kaggle_runtime(num_workers=2)
+    assert rt["torch_threads"] >= 1
+
+    core = GeodeSolver(GeodeConfig.core())
+    nano = GeodeSolver(GeodeConfig.nano())
+    hists = train_geode_multi_tier(
+        {"core": core, "nano": nano},
+        TrainConfig(
+            total_steps=3,
+            batch_size=2,
+            accum_steps=1,
+            unroll_iters=2,
+            pcg_unroll_iters=3,
+            pool_size=6,
+            val_every=3,
+            log_every=0,
+            seed=42,
+            device="cpu",
+        ),
+    )
+    for tier, model in (("core", core), ("nano", nano)):
+        assert len(hists[tier]["step"]) >= 1
+        assert len(hists[tier]["val_gmean_iters"]) == 2
+        assert all(math.isfinite(x) for x in hists[tier]["loss"])
+        kmdl_p = tmp_path / f"geode_{tier}.kmdl"
+        export_geode_to_kmdl(model, kmdl_p, model_id=f"kerf.geode.{tier}", version="0002", dtype="f16")
+        manifest, _, _ = verify_and_read_kmdl(kmdl_p)
+        assert manifest["version"] == "0002"
+
+
+def test_multi_model_benchmark_suite_shared_baselines(tmp_path):
+    """Verify run_multi_model_benchmark_suite evaluates Nano & Core with shared classical baselines."""
+    from geode.benchmarks import (
+        format_multi_model_ascii,
+        format_multi_model_markdown,
+        run_multi_model_benchmark_suite,
+    )
+
+    out_json = tmp_path / "suite_bench.json"
+    payload = run_multi_model_benchmark_suite(
+        {"Nano": GeodeSolver(GeodeConfig.nano()), "Core": GeodeSolver(GeodeConfig.core())},
+        device="cpu",
+        scale="fast",
+        iters=2,
+        out_json=out_json,
+    )
+    assert out_json.exists()
+    assert payload["tiers"] == ["Nano", "Core"]
+    assert "Nano" in payload["summary"] and "Core" in payload["summary"]
+    md = format_multi_model_markdown(payload)
+    asc = format_multi_model_ascii(payload)
+    assert "GEODE 0002 Lineup Summary" in md and "VanillaNeDO" not in md
+    assert "GEODE 0002 Multi-Tier Benchmark Summary" in asc

@@ -42,7 +42,7 @@ Model-Centric Contract:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import torch
@@ -87,32 +87,23 @@ def stalk_lane_mask(
 ) -> Tensor:
     """Return active component mask `(N, dof_dim)` respecting parity-graded stalk geometry.
 
+    100% branchless (zero CPU-GPU `.any()` syncs on CUDA):
     - `dof_dim == 3`: `[1,1,1]` for polar/axial, `[1,0,0]` for scalar.
     - `dof_dim == 6`: `[1,1,1,0,0,0]` for 3-DOF polar, `[0,0,0,1,1,1]` for 3-DOF axial,
                       `[1,0,0,0,0,0]` for Grade-0 scalar, `[1,1,1,1,1,1]` for native 6-DOF rigid.
     """
-    N = fiber_kind.shape[0]
-    device = fiber_kind.device
     if dof_dim == 3:
-        mask = torch.ones((N, 3), dtype=dtype, device=device)
-        is_scalar = fiber_kind == FIBER_SCALAR_FIELD
-        if is_scalar.any():
-            mask[is_scalar, 1] = 0.0
-            mask[is_scalar, 2] = 0.0
+        non_scalar = (fiber_kind != FIBER_SCALAR_FIELD).to(dtype)
+        ones = torch.ones_like(non_scalar)
+        mask = torch.stack([ones, non_scalar, non_scalar], dim=-1)
     elif dof_dim == 6:
-        mask = torch.zeros((N, 6), dtype=dtype, device=device)
-        is_scalar = fiber_kind == FIBER_SCALAR_FIELD
         is_polar = (fiber_kind == FIBER_DEFORMABLE) | (fiber_kind == FIBER_RIGID_LIN)
         is_axial = (fiber_kind == FIBER_RIGID_ANG) | (fiber_kind == FIBER_ROD_FRAME)
         is_6dof = fiber_kind == FIBER_RIGID_6DOF
-        if is_scalar.any():
-            mask[is_scalar, 0] = 1.0
-        if is_polar.any():
-            mask[is_polar, :3] = 1.0
-        if is_axial.any():
-            mask[is_axial, 3:] = 1.0
-        if is_6dof.any():
-            mask[is_6dof, :] = 1.0
+        l0 = ((fiber_kind == FIBER_SCALAR_FIELD) | is_polar | is_6dof).to(dtype)
+        l12 = (is_polar | is_6dof).to(dtype)
+        l345 = (is_axial | is_6dof).to(dtype)
+        mask = torch.stack([l0, l12, l12, l345, l345, l345], dim=-1)
     else:
         raise ValueError(f"Unsupported stalk dof_dim={dof_dim}, expected 3 or 6")
 
@@ -185,76 +176,116 @@ class SheafGaugeMap:
     ext_ang_scale: Optional[Tensor] = None  # (N_ext,) float > 0 (r_gyr on rigid angular lanes, else 1)
     is_native_6dof: bool = False  # True when external layout is already (N, 6) physical [x, theta]
     ext_lane_free_mask: Optional[Tensor] = None  # (N_ext, 6) optional per-lane mask for native 6-DOF
+    _lo_idx: Optional[Tensor] = field(default=None, init=False, repr=False)
+    _hi_idx: Optional[Tensor] = field(default=None, init=False, repr=False)
+    _lo_gauge: Optional[Tensor] = field(default=None, init=False, repr=False)
+    _hi_gauge: Optional[Tensor] = field(default=None, init=False, repr=False)
+    _hi_scale: Optional[Tensor] = field(default=None, init=False, repr=False)
+    _hi_inv_scale: Optional[Tensor] = field(default=None, init=False, repr=False)
+    _ext_lane_cache: dict[torch.dtype, Tensor] = field(default_factory=dict, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.is_native_6dof:
+            self._lo_idx = torch.nonzero(~self.ext_is_upper_half, as_tuple=False).squeeze(-1)
+            self._hi_idx = torch.nonzero(self.ext_is_upper_half, as_tuple=False).squeeze(-1)
+            self._lo_gauge = self.ext_to_gauge[self._lo_idx] if self._lo_idx.numel() > 0 else None
+            self._hi_gauge = self.ext_to_gauge[self._hi_idx] if self._hi_idx.numel() > 0 else None
+            if self.ext_ang_scale is not None and self._hi_idx.numel() > 0:
+                s = self.ext_ang_scale[self._hi_idx].unsqueeze(-1)
+                self._hi_scale = s
+                self._hi_inv_scale = 1.0 / s.clamp_min(1e-8)
+
+    def _get_ext_lane_mask(self, dtype: torch.dtype) -> Tensor:
+        cached = self._ext_lane_cache.get(dtype)
+        if cached is not None:
+            return cached
+        mask = stalk_lane_mask(
+            self.ext_fiber_kind,
+            self.ext_free_mask,
+            dtype,
+            dof_dim=6 if self.is_native_6dof else 3,
+            lane_free_mask=self.ext_lane_free_mask if self.is_native_6dof else None,
+        )
+        self._ext_lane_cache[dtype] = mask
+        return mask
 
     @property
     def ext_dof_dim(self) -> int:
         return 6 if self.is_native_6dof else 3
 
     def matches_external(self, t: Tensor) -> bool:
-        return t.shape[-1] == self.ext_dof_dim and t.shape[0] == self.num_ext_nodes
+        return t.shape[0] == self.num_ext_nodes and t.shape[1] == self.ext_dof_dim
 
     def pack_force(self, f_ext: Tensor) -> Tensor:
-        """Covector embedding `E f_ext`: `(N_ext, 3|6)` -> `(N_gauge, 6)` with uniform force units."""
+        """Covector embedding `E f_ext`: `(N_ext, 3|6[, K])` -> `(N_gauge, 6[, K])` with uniform force units."""
+        is_3d = f_ext.ndim == 3
         if self.is_native_6dof:
-            out = f_ext.clone()
-            if self.ext_ang_scale is not None:
-                out[:, 3:] = out[:, 3:] / self.ext_ang_scale.unsqueeze(-1).clamp_min(1e-8)
-            return out
-        out = torch.zeros((self.num_gauge_nodes, 6), dtype=f_ext.dtype, device=f_ext.device)
-        lo = ~self.ext_is_upper_half
-        hi = self.ext_is_upper_half
-        if lo.any():
-            out[self.ext_to_gauge[lo], :3] = f_ext[lo]
-        if hi.any():
-            f_hi = f_ext[hi]
-            if self.ext_ang_scale is not None:
-                f_hi = f_hi / self.ext_ang_scale[hi].unsqueeze(-1).clamp_min(1e-8)
-            out[self.ext_to_gauge[hi], 3:] = f_hi
+            if self.ext_ang_scale is None:
+                return f_ext.clone()
+            inv_s = 1.0 / self.ext_ang_scale.to(f_ext.dtype).unsqueeze(-1).clamp_min(1e-8)
+            if is_3d:
+                inv_s = inv_s.unsqueeze(-1)
+            return torch.cat([f_ext[:, :3], f_ext[:, 3:] * inv_s], dim=1)
+        out_shape = (self.num_gauge_nodes, 6, f_ext.shape[2]) if is_3d else (self.num_gauge_nodes, 6)
+        out = torch.zeros(out_shape, dtype=f_ext.dtype, device=f_ext.device)
+        if self._lo_idx is not None and self._lo_gauge is not None and self._lo_idx.numel() > 0:
+            out[self._lo_gauge, :3] = f_ext[self._lo_idx]
+        if self._hi_idx is not None and self._hi_gauge is not None and self._hi_idx.numel() > 0:
+            f_hi = f_ext[self._hi_idx]
+            if self._hi_inv_scale is not None:
+                s = self._hi_inv_scale.to(f_ext.dtype)
+                f_hi = f_hi * (s.unsqueeze(-1) if is_3d else s)
+            out[self._hi_gauge, 3:] = f_hi
         return out
 
     def pack_disp(self, dq_ext: Tensor) -> Tensor:
-        """Primal displacement embedding `E^{-1} dq_ext`: `(N_ext, 3|6)` -> `(N_gauge, 6)` (`(u, r_gyr * theta)`)."""
+        """Primal displacement embedding `E^{-1} dq_ext`: `(N_ext, 3|6[, K])` -> `(N_gauge, 6[, K])` (`(u, r_gyr * theta)`)."""
+        is_3d = dq_ext.ndim == 3
         if self.is_native_6dof:
-            out = dq_ext.clone()
-            if self.ext_ang_scale is not None:
-                out[:, 3:] = out[:, 3:] * self.ext_ang_scale.unsqueeze(-1)
-            return out
-        out = torch.zeros((self.num_gauge_nodes, 6), dtype=dq_ext.dtype, device=dq_ext.device)
-        lo = ~self.ext_is_upper_half
-        hi = self.ext_is_upper_half
-        if lo.any():
-            out[self.ext_to_gauge[lo], :3] = dq_ext[lo]
-        if hi.any():
-            d_hi = dq_ext[hi]
-            if self.ext_ang_scale is not None:
-                d_hi = d_hi * self.ext_ang_scale[hi].unsqueeze(-1)
-            out[self.ext_to_gauge[hi], 3:] = d_hi
+            if self.ext_ang_scale is None:
+                return dq_ext.clone()
+            s = self.ext_ang_scale.to(dq_ext.dtype).unsqueeze(-1)
+            if is_3d:
+                s = s.unsqueeze(-1)
+            return torch.cat([dq_ext[:, :3], dq_ext[:, 3:] * s], dim=1)
+        out_shape = (self.num_gauge_nodes, 6, dq_ext.shape[2]) if is_3d else (self.num_gauge_nodes, 6)
+        out = torch.zeros(out_shape, dtype=dq_ext.dtype, device=dq_ext.device)
+        if self._lo_idx is not None and self._lo_gauge is not None and self._lo_idx.numel() > 0:
+            out[self._lo_gauge, :3] = dq_ext[self._lo_idx]
+        if self._hi_idx is not None and self._hi_gauge is not None and self._hi_idx.numel() > 0:
+            d_hi = dq_ext[self._hi_idx]
+            if self._hi_scale is not None:
+                s = self._hi_scale.to(dq_ext.dtype)
+                d_hi = d_hi * (s.unsqueeze(-1) if is_3d else s)
+            out[self._hi_gauge, 3:] = d_hi
         return out
 
     def unpack_disp(self, dq_gauge: Tensor) -> Tensor:
-        """Exact transpose adjoint `E^T dq_gauge`: `(N_gauge, 6)` -> `(N_ext, 3|6)`."""
+        """Exact transpose adjoint `E^T dq_gauge`: `(N_gauge, 6[, K])` -> `(N_ext, 3|6[, K])`."""
+        is_3d = dq_gauge.ndim == 3
+        ext_mask = self._get_ext_lane_mask(dq_gauge.dtype)
+        if is_3d:
+            ext_mask = ext_mask.unsqueeze(-1)
         if self.is_native_6dof:
-            out = dq_gauge.clone()
             if self.ext_ang_scale is not None:
-                out[:, 3:] = out[:, 3:] / self.ext_ang_scale.unsqueeze(-1).clamp_min(1e-8)
-            return out * stalk_lane_mask(
-                self.ext_fiber_kind,
-                self.ext_free_mask,
-                dq_gauge.dtype,
-                dof_dim=6,
-                lane_free_mask=self.ext_lane_free_mask,
-            )
-        out = torch.zeros((self.num_ext_nodes, 3), dtype=dq_gauge.dtype, device=dq_gauge.device)
-        lo = ~self.ext_is_upper_half
-        hi = self.ext_is_upper_half
-        if lo.any():
-            out[lo] = dq_gauge[self.ext_to_gauge[lo], :3]
-        if hi.any():
-            d_hi = dq_gauge[self.ext_to_gauge[hi], 3:]
-            if self.ext_ang_scale is not None:
-                d_hi = d_hi / self.ext_ang_scale[hi].unsqueeze(-1).clamp_min(1e-8)
-            out[hi] = d_hi
-        return out * stalk_lane_mask(self.ext_fiber_kind, self.ext_free_mask, dq_gauge.dtype, dof_dim=3)
+                inv_s = 1.0 / self.ext_ang_scale.to(dq_gauge.dtype).unsqueeze(-1).clamp_min(1e-8)
+                if is_3d:
+                    inv_s = inv_s.unsqueeze(-1)
+                out = torch.cat([dq_gauge[:, :3], dq_gauge[:, 3:] * inv_s], dim=1)
+            else:
+                out = dq_gauge
+            return out * ext_mask
+        out_shape = (self.num_ext_nodes, 3, dq_gauge.shape[2]) if is_3d else (self.num_ext_nodes, 3)
+        out = torch.zeros(out_shape, dtype=dq_gauge.dtype, device=dq_gauge.device)
+        if self._lo_idx is not None and self._lo_gauge is not None and self._lo_idx.numel() > 0:
+            out[self._lo_idx] = dq_gauge[self._lo_gauge, :3]
+        if self._hi_idx is not None and self._hi_gauge is not None and self._hi_idx.numel() > 0:
+            d_hi = dq_gauge[self._hi_gauge, 3:]
+            if self._hi_inv_scale is not None:
+                s = self._hi_inv_scale.to(dq_gauge.dtype)
+                d_hi = d_hi * (s.unsqueeze(-1) if is_3d else s)
+            out[self._hi_idx] = d_hi
+        return out * ext_mask
 
     def pack(self, v_ext: Tensor) -> Tensor:
         """Alias for `pack_force` (exact transpose pair with `unpack`)."""
@@ -300,6 +331,14 @@ class AmgLevel:
     edge_W_sqrt_hat: Optional[Tensor] = None  # (E, d_e, d_e) normalized W_hat^{1/2} (guarantees A_hat <= 2 P_act)
     edge_k_eff_ratio: Optional[Tensor] = None  # (E,) dimensionless tr(W_tilde) / tr(W_raw) in [0, 1]
     edge_k_norm: Optional[Tensor] = None  # (E,) dimensionless normalized endpoint coupling strength
+    # Cached eigensolver & topology artifacts (avoid redundant FP64 eigh / torch.unique on refresh)
+    Phi_inv_sqrt_capped: Optional[Tensor] = None  # (N_l, d, d) exact (max(Phi, 1e-3))^{-1/2} on eig > 1e-3
+    _coarse_edge_cache: Optional[tuple] = field(default=None, repr=False)
+    # Disjoint-Union Super-Graph batch metadata (None for single-graph hierarchies)
+    batch_node_counts: Optional[tuple[int, ...]] = None
+    batch_node_offsets: Optional[tuple[int, ...]] = None
+    batch_graph_id: Optional[Tensor] = None  # (N_l,) int64 in {0..B-1}
+    batch_level0_counts: Optional[tuple[int, ...]] = None
 
 
 @dataclass
@@ -337,15 +376,40 @@ class SheafGraph:
     # GEODE 3.0 native 6-DOF & Steiner radius extensions
     node_radius: Optional[Tensor] = None  # (N,) float >= 0 intrinsic body gyration radius
     lane_free_mask: Optional[Tensor] = None  # (N, d) bool optional per-lane mask
+    _whiten_cache: Optional[tuple[float, Tensor, Tensor, Optional[Tensor], Optional[Tensor]]] = field(
+        default=None, init=False, repr=False
+    )
+    _lane_mask_cache: dict[torch.dtype, Tensor] = field(default_factory=dict, init=False, repr=False)
 
     @property
     def dof_dim(self) -> int:
         return int(self.D_phys.shape[-1])
 
+    def _get_lane_mask(self, dtype: torch.dtype) -> Tensor:
+        cached = self._lane_mask_cache.get(dtype)
+        if cached is not None:
+            return cached
+        mask = stalk_lane_mask(
+            self.fiber_kind,
+            self.free_mask,
+            dtype,
+            dof_dim=self.dof_dim,
+            lane_free_mask=self.lane_free_mask,
+        )
+        self._lane_mask_cache[dtype] = mask
+        return mask
+
     def whiten_blocks(
         self, eps: float = 1e-8
     ) -> tuple[Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
         """Compute exact O(3)-equivariant (D^{1/2}, D^{-1/2}) for all stalks (3x3 or 6x6)."""
+        can_cache = (not self.D_phys.requires_grad) and (
+            self.D_rigid6 is None or not self.D_rigid6.requires_grad
+        )
+        if can_cache and self._whiten_cache is not None and self._whiten_cache[0] == eps:
+            _, ds, dis, r6s, r6is = self._whiten_cache
+            return ds, dis, r6s, r6is
+
         d = self.dof_dim
         P0 = stalk_active_proj(
             self.fiber_kind,
@@ -359,6 +423,8 @@ class SheafGraph:
             D_sqrt, D_inv_sqrt, _ = sym_pinv_sqrt(D_masked, rel_tol=1e-6, abs_eps=eps)
             D_sqrt = torch.bmm(P0, torch.bmm(D_sqrt, P0))
             D_inv_sqrt = torch.bmm(P0, torch.bmm(D_inv_sqrt, P0))
+            if can_cache:
+                self._whiten_cache = (eps, D_sqrt, D_inv_sqrt, None, None)
             return D_sqrt, D_inv_sqrt, None, None
 
         D_sqrt, D_inv_sqrt = sym_sqrt_and_inv_sqrt(self.D_phys, eps=eps)
@@ -368,6 +434,8 @@ class SheafGraph:
         R6_inv_sqrt = None
         if self.rigid_pairs is not None and self.D_rigid6 is not None and self.rigid_pairs.numel() > 0:
             R6_sqrt, R6_inv_sqrt = sym_sqrt_and_inv_sqrt(self.D_rigid6, eps=eps)
+        if can_cache:
+            self._whiten_cache = (eps, D_sqrt, D_inv_sqrt, R6_sqrt, R6_inv_sqrt)
         return D_sqrt, D_inv_sqrt, R6_sqrt, R6_inv_sqrt
 
     def whiten_grad(
@@ -378,7 +446,8 @@ class SheafGraph:
     ) -> Tensor:
         """Transform physical cotangent force g -> whitened residual g_tilde = D^{-1/2} g."""
         d = self.dof_dim
-        g_tilde = torch.bmm(D_inv_sqrt, g_phys.unsqueeze(-1)).squeeze(-1)
+        is_3d = g_phys.ndim == 3
+        g_tilde = torch.bmm(D_inv_sqrt, g_phys) if is_3d else torch.bmm(D_inv_sqrt, g_phys.unsqueeze(-1)).squeeze(-1)
         if (
             d == 3
             and self.rigid_pairs is not None
@@ -387,14 +456,13 @@ class SheafGraph:
         ):
             lin_idx = self.rigid_pairs[:, 0]
             ang_idx = self.rigid_pairs[:, 1]
-            g6 = torch.cat([g_phys[lin_idx], g_phys[ang_idx]], dim=-1)
-            g6_t = torch.bmm(R6_inv_sqrt, g6.unsqueeze(-1)).squeeze(-1)
+            g6 = torch.cat([g_phys[lin_idx], g_phys[ang_idx]], dim=1)
+            g6_t = torch.bmm(R6_inv_sqrt, g6) if is_3d else torch.bmm(R6_inv_sqrt, g6.unsqueeze(-1)).squeeze(-1)
             g_tilde = g_tilde.clone()
             g_tilde[lin_idx] = g6_t[:, :3]
             g_tilde[ang_idx] = g6_t[:, 3:]
-        return g_tilde * stalk_lane_mask(
-            self.fiber_kind, self.free_mask, g_tilde.dtype, dof_dim=d, lane_free_mask=self.lane_free_mask
-        )
+        mask = self._get_lane_mask(g_tilde.dtype)
+        return g_tilde * (mask.unsqueeze(-1) if is_3d else mask)
 
     def whiten_disp(
         self,
@@ -404,7 +472,8 @@ class SheafGraph:
     ) -> Tensor:
         """Transform physical displacement dq -> whitened displacement s_tilde = D^{1/2} dq."""
         d = self.dof_dim
-        s_tilde = torch.bmm(D_sqrt, dq_phys.unsqueeze(-1)).squeeze(-1)
+        is_3d = dq_phys.ndim == 3
+        s_tilde = torch.bmm(D_sqrt, dq_phys) if is_3d else torch.bmm(D_sqrt, dq_phys.unsqueeze(-1)).squeeze(-1)
         if (
             d == 3
             and self.rigid_pairs is not None
@@ -413,14 +482,13 @@ class SheafGraph:
         ):
             lin_idx = self.rigid_pairs[:, 0]
             ang_idx = self.rigid_pairs[:, 1]
-            dq6 = torch.cat([dq_phys[lin_idx], dq_phys[ang_idx]], dim=-1)
-            s6 = torch.bmm(R6_sqrt, dq6.unsqueeze(-1)).squeeze(-1)
+            dq6 = torch.cat([dq_phys[lin_idx], dq_phys[ang_idx]], dim=1)
+            s6 = torch.bmm(R6_sqrt, dq6) if is_3d else torch.bmm(R6_sqrt, dq6.unsqueeze(-1)).squeeze(-1)
             s_tilde = s_tilde.clone()
             s_tilde[lin_idx] = s6[:, :3]
             s_tilde[ang_idx] = s6[:, 3:]
-        return s_tilde * stalk_lane_mask(
-            self.fiber_kind, self.free_mask, s_tilde.dtype, dof_dim=d, lane_free_mask=self.lane_free_mask
-        )
+        mask = self._get_lane_mask(s_tilde.dtype)
+        return s_tilde * (mask.unsqueeze(-1) if is_3d else mask)
 
     def unwhiten_disp(
         self,
@@ -430,7 +498,8 @@ class SheafGraph:
     ) -> Tensor:
         """Transform whitened step delta_tilde -> physical displacement dq = D^{-1/2} delta_tilde."""
         d = self.dof_dim
-        dq = torch.bmm(D_inv_sqrt, delta_tilde.unsqueeze(-1)).squeeze(-1)
+        is_3d = delta_tilde.ndim == 3
+        dq = torch.bmm(D_inv_sqrt, delta_tilde) if is_3d else torch.bmm(D_inv_sqrt, delta_tilde.unsqueeze(-1)).squeeze(-1)
         if (
             d == 3
             and self.rigid_pairs is not None
@@ -439,14 +508,13 @@ class SheafGraph:
         ):
             lin_idx = self.rigid_pairs[:, 0]
             ang_idx = self.rigid_pairs[:, 1]
-            d6 = torch.cat([delta_tilde[lin_idx], delta_tilde[ang_idx]], dim=-1)
-            dq6 = torch.bmm(R6_inv_sqrt, d6.unsqueeze(-1)).squeeze(-1)
+            d6 = torch.cat([delta_tilde[lin_idx], delta_tilde[ang_idx]], dim=1)
+            dq6 = torch.bmm(R6_inv_sqrt, d6) if is_3d else torch.bmm(R6_inv_sqrt, d6.unsqueeze(-1)).squeeze(-1)
             dq = dq.clone()
             dq[lin_idx] = dq6[:, :3]
             dq[ang_idx] = dq6[:, 3:]
-        return dq * stalk_lane_mask(
-            self.fiber_kind, self.free_mask, dq.dtype, dof_dim=d, lane_free_mask=self.lane_free_mask
-        )
+        mask = self._get_lane_mask(dq.dtype)
+        return dq * (mask.unsqueeze(-1) if is_3d else mask)
 
 
 def fuse_rigid_pairs_to_6dof_gauge(
@@ -1275,7 +1343,7 @@ def _strength_of_connection_aggregate(
     using energy-aware quantized affinity buckets. Supports both exact greedy CPU matching
     and 100% GPU-vectorized parallel heavy-edge matching (`parallel=True`).
     """
-    if parallel or (D_trace.is_cuda and num_nodes > 256):
+    if parallel or (D_trace.is_cuda and num_nodes > 16):
         return _parallel_heavy_edge_aggregate(
             num_nodes,
             edges,
@@ -1365,14 +1433,15 @@ def _compute_mass_and_phi_blocks(
     D_inv_sqrt: Tensor,
     D_mass: Optional[Tensor],
     P_active: Optional[Tensor] = None,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Compute exact O(d)-equivariant commuting `(M_tilde, Phi, Phi_sqrt, Phi_inv_safe, Q_inv_sqrt)`.
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Compute exact O(d)-equivariant commuting `(M_tilde, Phi, Phi_sqrt, Phi_inv_safe, Q_inv_sqrt, Phi_inv_sqrt_capped)`.
 
     Uses the spectral-gap shift `S = P_active + M_tilde` (inactive eigenvalues = 0,
-    active eigenvalues in `[1, 2]`) so all five operators commute identically on `range(P_active)`:
+    active eigenvalues in `[1, 2]`) so all six operators commute identically on `range(P_active)`:
         0 <= M_tilde <= P_active,   Phi = P_active - M_tilde >= 0,
         Phi_sqrt^2 = Phi,           Phi_inv_safe = (max(Phi, 1e-8))^+ on range(P_active),
-        Q_inv_sqrt = (P_active - 0.5 * M_tilde)^{+1/2}.
+        Q_inv_sqrt = (P_active - 0.5 * M_tilde)^{+1/2},
+        Phi_inv_sqrt_capped = (Phi > 1e-3) ? Phi^{-1/2} : 0 (reused in edge tensor normalization).
     """
     d = D_inv_sqrt.shape[-1]
     orig_dtype = D_inv_sqrt.dtype
@@ -1383,10 +1452,10 @@ def _compute_mass_and_phi_blocks(
             .expand_as(D_inv_sqrt)
             .clone()
         )
-    if D_mass is None or not bool((D_mass != 0.0).any().item()):
+    if D_mass is None:
         z = torch.zeros_like(D_inv_sqrt)
         p = P_active.clone()
-        return z, p, p.clone(), p.clone(), p.clone()
+        return z, p, p.clone(), p.clone(), p.clone(), p.clone()
 
     M_raw = torch.bmm(D_inv_sqrt, torch.bmm(D_mass, D_inv_sqrt))
     M_raw = torch.bmm(P_active, torch.bmm(M_raw, P_active))
@@ -1406,6 +1475,11 @@ def _compute_mass_and_phi_blocks(
     q_inv_sqrt_ev = torch.where(
         is_act, 1.0 / torch.sqrt((1.0 - 0.5 * mu).clamp_min(0.25)), torch.zeros_like(eig)
     )
+    phi_is_cap_ev = torch.where(
+        is_act & (phi_ev > 1e-3),
+        1.0 / torch.sqrt(phi_ev.clamp_min(1e-3)),
+        torch.zeros_like(eig),
+    )
 
     def _reconstruct(ev: Tensor) -> Tensor:
         mat = (Q * ev.unsqueeze(-2)) @ Qt
@@ -1417,6 +1491,7 @@ def _compute_mass_and_phi_blocks(
         _reconstruct(phi_sqrt_ev),
         _reconstruct(phi_inv_ev),
         _reconstruct(q_inv_sqrt_ev),
+        _reconstruct(phi_is_cap_ev),
     )
 
 
@@ -1560,10 +1635,13 @@ def compute_anisotropic_sheaf_edge_tensors(
         # nodes with Phi << 1 are never inflated above their physical stiffness fraction Phi).
         if level.Phi_inv_safe is not None and level.M_tilde is not None:
             # Cap Phi_inv at 1e3 (Phi >= 1e-3) so pure inertial zero-stiffness modes don't distort rho_v
-            phi_eig, phi_Q = _safe_sym_eigh(level.Phi_blocks.to(torch.float64))
-            act_p = phi_eig > 1e-3
-            phi_is = torch.where(act_p, 1.0 / torch.sqrt(phi_eig.clamp_min(1e-3)), torch.zeros_like(phi_eig))
-            Phi_is_mat = ((phi_Q * phi_is.unsqueeze(-2)) @ phi_Q.transpose(-1, -2)).to(dtype)
+            if level.Phi_inv_sqrt_capped is not None:
+                Phi_is_mat = level.Phi_inv_sqrt_capped
+            else:
+                phi_eig, phi_Q = _safe_sym_eigh(level.Phi_blocks.to(torch.float64))
+                act_p = phi_eig > 1e-3
+                phi_is = torch.where(act_p, 1.0 / torch.sqrt(phi_eig.clamp_min(1e-3)), torch.zeros_like(phi_eig))
+                Phi_is_mat = ((phi_Q * phi_is.unsqueeze(-2)) @ phi_Q.transpose(-1, -2)).to(dtype)
             G_phi = torch.bmm(Phi_is_mat, torch.bmm(DKD, Phi_is_mat))
             G_phi = 0.5 * (G_phi + G_phi.transpose(-1, -2))
             rho_phi = sym_psd_spectral_radius_bound(G_phi, squarings=5)
@@ -1692,39 +1770,52 @@ def _build_6dof_transfer_basis(
     is_axial = (kind_f == FIBER_RIGID_ANG) | (kind_f == FIBER_ROD_FRAME)
     is_scalar = kind_f == FIBER_SCALAR_FIELD
 
+    eye3_b = eye3.unsqueeze(0)
+    e0_b = e0_outer.unsqueeze(0)
+    z3_b = torch.zeros((n_fine, 3, 3), dtype=dtype, device=device)
+
     if d_fine == 3:
-        B = torch.zeros((n_fine, 3, 6), dtype=dtype, device=device)
-        if is_polar.any():
-            B[is_polar, :, :3] = eye3
-            B[is_polar, :, 3:] = neg_skew_r[is_polar]
-        if is_axial.any():
-            B[is_axial, :, 3:] = eye3
-        if is_scalar.any():
-            B[is_scalar, :, :3] = e0_outer
+        left = torch.where(
+            is_polar[:, None, None],
+            eye3_b,
+            torch.where(is_scalar[:, None, None], e0_b, z3_b),
+        )
+        right = torch.where(
+            is_polar[:, None, None],
+            neg_skew_r,
+            torch.where(is_axial[:, None, None], eye3_b, z3_b),
+        )
+        B = torch.cat([left, right], dim=-1)
     else:
-        B = torch.zeros((n_fine, 6, 6), dtype=dtype, device=device)
         # Unified dimensionless Steiner transfer for BOTH Level-0 Steiner-scaled 6-DOF (prev_L = r_gyr)
         # and coarse Level l >= 1 (prev_L = L_l), with prev_L = 0 on Level-0 pure polar stalks!
         is_kin6 = is_polar | is_6dof
-        if is_kin6.any():
-            prev_L = (
-                prev.coarse_radius
-                if prev.coarse_radius is not None
-                else torch.zeros(n_fine, dtype=dtype, device=device)
-            )
-            parent_spread = has_spread[f2c[is_kin6]]
-            l_ratio = torch.where(
-                parent_spread,
-                prev_L[is_kin6] / L_div[f2c[is_kin6]],
-                torch.zeros_like(prev_L[is_kin6]),
-            )
-            B[is_kin6, :3, :3] = eye3
-            B[is_kin6, :3, 3:] = neg_skew_r[is_kin6]
-            B[is_kin6, 3:, 3:] = l_ratio[:, None, None] * eye3
-        if is_axial.any():
-            B[is_axial, 3:, 3:] = eye3
-        if is_scalar.any():
-            B[is_scalar, :3, :3] = e0_outer
+        prev_L = (
+            prev.coarse_radius
+            if prev.coarse_radius is not None
+            else torch.zeros(n_fine, dtype=dtype, device=device)
+        )
+        parent_spread = has_spread[f2c]
+        l_ratio = torch.where(
+            parent_spread,
+            prev_L / L_div[f2c],
+            torch.zeros_like(prev_L),
+        )
+        b00 = torch.where(
+            is_kin6[:, None, None],
+            eye3_b,
+            torch.where(is_scalar[:, None, None], e0_b, z3_b),
+        )
+        b01 = torch.where(is_kin6[:, None, None], neg_skew_r, z3_b)
+        b11 = torch.where(
+            is_kin6[:, None, None],
+            l_ratio[:, None, None] * eye3_b,
+            torch.where(is_axial[:, None, None], eye3_b, z3_b),
+        )
+        B = torch.cat(
+            [torch.cat([b00, b01], dim=-1), torch.cat([z3_b, b11], dim=-1)],
+            dim=-2,
+        )
 
     return B, p_c, L_c
 
@@ -1753,10 +1844,9 @@ def _build_coarse_6dof_edge_maps(
     n_ce = int(ce_src.numel())
     device = ce_src.device
     dtype = p_c.dtype
-    J_src = torch.zeros((n_ce, 6, 6), dtype=dtype, device=device)
-    J_dst = torch.zeros((n_ce, 6, 6), dtype=dtype, device=device)
     if n_ce == 0:
-        return J_src, J_dst
+        z = torch.zeros((0, 6, 6), dtype=dtype, device=device)
+        return z, z.clone()
 
     ku = kind_c[ce_src]
     kv = kind_c[ce_dst]
@@ -1768,6 +1858,11 @@ def _build_coarse_6dof_edge_maps(
     v_sc = kv == FIBER_SCALAR_FIELD
 
     eye3 = torch.eye(3, dtype=dtype, device=device)
+    eye3_b = eye3.unsqueeze(0)
+    e0_outer = torch.zeros((3, 3), dtype=dtype, device=device)
+    e0_outer[0, 0] = 1.0
+    e0_b = e0_outer.unsqueeze(0)
+    z3_b = torch.zeros((n_ce, 3, 3), dtype=dtype, device=device)
 
     if P_active_c is not None and P_active_c.shape[-1] == 6:
         P_rot_all = P_active_c[:, 3:6, 3:6]
@@ -1776,119 +1871,123 @@ def _build_coarse_6dof_edge_maps(
         is_collinear = is_free & (L_c > 0.0) & (rot_rank > 1.5) & (rot_rank < 2.5)
         is_full6 = (~is_free) | (rot_rank >= 2.5)
     else:
-        P_rot_all = eye3.unsqueeze(0).expand(p_c.shape[0], 3, 3)
+        P_rot_all = eye3_b.expand(p_c.shape[0], 3, 3)
         is_collinear = torch.zeros_like(L_c, dtype=torch.bool)
         is_full6 = torch.ones_like(L_c, dtype=torch.bool)
 
     both_pol = u_pol & v_pol
-    if both_pol.any():
-        idx_bp = torch.nonzero(both_pol, as_tuple=False).squeeze(-1)
-        su = ce_src[idx_bp]
-        sv = ce_dst[idx_bp]
-        mid = ce_mid[idx_bp]
-        Lu = L_c[su]
-        Lv = L_c[sv]
-        hu = Lu > 0.0
-        hv = Lv > 0.0
-
-        J_src[idx_bp, :3, :3] = eye3
-        J_dst[idx_bp, :3, :3] = eye3
-
-        both_rot = hu & hv
-        if both_rot.any():
-            ib = idx_bp[both_rot]
-            su_b = su[both_rot]
-            sv_b = sv[both_rot]
-            lu_b = Lu[both_rot]
-            lv_b = Lv[both_rot]
-            l_bar = torch.sqrt(lu_b * lv_b)
-            q_pt = mid[both_rot].clone()
-            P_rot_e = eye3.unsqueeze(0).expand(ib.numel(), 3, 3).clone()
-
-            # Collinear rank-5 u paired with full rank-6 v: project q_pt onto u's line a_u and match on P_rot_u
-            c_u_only = is_collinear[su_b] & is_full6[sv_b]
-            if c_u_only.any():
-                Pu = P_rot_all[su_b[c_u_only]]
-                Qu = eye3.unsqueeze(0) - Pu
-                q_pt[c_u_only] = p_c[su_b[c_u_only]] + torch.bmm(
-                    Qu, (mid[both_rot][c_u_only] - p_c[su_b[c_u_only]]).unsqueeze(-1)
-                ).squeeze(-1)
-                P_rot_e[c_u_only] = Pu
-
-            # Full rank-6 u paired with collinear rank-5 v: project q_pt onto v's line a_v and match on P_rot_v
-            c_v_only = is_full6[su_b] & is_collinear[sv_b]
-            if c_v_only.any():
-                Pv = P_rot_all[sv_b[c_v_only]]
-                Qv = eye3.unsqueeze(0) - Pv
-                q_pt[c_v_only] = p_c[sv_b[c_v_only]] + torch.bmm(
-                    Qv, (mid[both_rot][c_v_only] - p_c[sv_b[c_v_only]]).unsqueeze(-1)
-                ).squeeze(-1)
-                P_rot_e[c_v_only] = Pv
-
-            ru = (q_pt - p_c[su_b]) / lu_b.unsqueeze(-1)
-            rv = (q_pt - p_c[sv_b]) / lv_b.unsqueeze(-1)
-            J_src[ib, :3, 3:] = -skew(ru)
-            J_src[ib, 3:, 3:] = (rot_weight * (l_bar / lu_b))[:, None, None] * P_rot_e
-            J_dst[ib, :3, 3:] = -skew(rv)
-            J_dst[ib, 3:, 3:] = (rot_weight * (l_bar / lv_b))[:, None, None] * P_rot_e
-
-        u_sing_v_rot = (~hu) & hv
-        if u_sing_v_rot.any():
-            ib = idx_bp[u_sing_v_rot]
-            lv_b = Lv[u_sing_v_rot]
-            rv = (p_c[su[u_sing_v_rot]] - p_c[sv[u_sing_v_rot]]) / lv_b.unsqueeze(-1)
-            J_dst[ib, :3, 3:] = -skew(rv)
-
-        u_rot_v_sing = hu & (~hv)
-        if u_rot_v_sing.any():
-            ib = idx_bp[u_rot_v_sing]
-            lu_b = Lu[u_rot_v_sing]
-            ru = (p_c[sv[u_rot_v_sing]] - p_c[su[u_rot_v_sing]]) / lu_b.unsqueeze(-1)
-            J_src[ib, :3, 3:] = -skew(ru)
-
     both_ax = u_ax & v_ax
-    if both_ax.any():
-        J_src[both_ax, 3:, 3:] = eye3
-        J_dst[both_ax, 3:, 3:] = eye3
-
     both_sc = u_sc & v_sc
-    if both_sc.any():
-        J_src[both_sc, 0, 0] = 1.0
-        J_dst[both_sc, 0, 0] = 1.0
-
     sc_to_pol = u_sc & v_pol
-    if sc_to_pol.any():
-        sv = ce_dst[sc_to_pol]
-        n_e = ce_dir[sc_to_pol]
-        lv = L_c[sv]
-        has_rv = lv > 0.0
-        lv_safe = torch.where(has_rv, lv, torch.ones_like(lv))
-        rv = torch.where(
-            has_rv.unsqueeze(-1),
-            (ce_mid[sc_to_pol] - p_c[sv]) / lv_safe.unsqueeze(-1),
-            torch.zeros_like(n_e),
-        )
-        n_cross = -torch.bmm(n_e.unsqueeze(1), skew(rv)).squeeze(1)
-        J_src[sc_to_pol, 0, 0] = 1.0
-        J_dst[sc_to_pol, 0, :3] = n_e
-        J_dst[sc_to_pol, 0, 3:] = n_cross
-
     pol_to_sc = u_pol & v_sc
-    if pol_to_sc.any():
-        su = ce_src[pol_to_sc]
-        n_e = -ce_dir[pol_to_sc]
-        lu = L_c[su]
-        has_ru = lu > 0.0
-        lu_safe = torch.where(has_ru, lu, torch.ones_like(lu))
-        ru = torch.where(
-            has_ru.unsqueeze(-1),
-            (ce_mid[pol_to_sc] - p_c[su]) / lu_safe.unsqueeze(-1),
-            torch.zeros_like(n_e),
-        )
-        n_cross = -torch.bmm(n_e.unsqueeze(1), skew(ru)).squeeze(1)
-        J_src[pol_to_sc, 0, :3] = n_e
-        J_src[pol_to_sc, 0, 3:] = n_cross
-        J_dst[pol_to_sc, 0, 0] = 1.0
+
+    pu = p_c[ce_src]
+    pv = p_c[ce_dst]
+    Lu = L_c[ce_src]
+    Lv = L_c[ce_dst]
+    hu = Lu > 0.0
+    hv = Lv > 0.0
+    lu_safe = torch.where(hu, Lu, torch.ones_like(Lu))
+    lv_safe = torch.where(hv, Lv, torch.ones_like(Lv))
+
+    both_rot = both_pol & hu & hv
+    u_sing_v_rot = both_pol & (~hu) & hv
+    u_rot_v_sing = both_pol & hu & (~hv)
+
+    l_bar = torch.sqrt((Lu * Lv).clamp_min(0.0))
+    c_u_only = is_collinear[ce_src] & is_full6[ce_dst]
+    c_v_only = is_full6[ce_src] & is_collinear[ce_dst]
+    Pu = P_rot_all[ce_src]
+    Pv = P_rot_all[ce_dst]
+    q_u = pu + torch.bmm(eye3_b - Pu, (ce_mid - pu).unsqueeze(-1)).squeeze(-1)
+    q_v = pv + torch.bmm(eye3_b - Pv, (ce_mid - pv).unsqueeze(-1)).squeeze(-1)
+    q_pt = torch.where(
+        c_v_only[:, None], q_v, torch.where(c_u_only[:, None], q_u, ce_mid)
+    )
+    P_rot_e = torch.where(
+        c_v_only[:, None, None], Pv, torch.where(c_u_only[:, None, None], Pu, eye3_b)
+    )
+
+    ru_br = (q_pt - pu) / lu_safe.unsqueeze(-1)
+    rv_br = (q_pt - pv) / lv_safe.unsqueeze(-1)
+    ru_rs = (pv - pu) / lu_safe.unsqueeze(-1)
+    rv_sr = (pu - pv) / lv_safe.unsqueeze(-1)
+
+    ru_sc = torch.where(
+        hu.unsqueeze(-1), (ce_mid - pu) / lu_safe.unsqueeze(-1), torch.zeros_like(ce_mid)
+    )
+    rv_sc = torch.where(
+        hv.unsqueeze(-1), (ce_mid - pv) / lv_safe.unsqueeze(-1), torch.zeros_like(ce_mid)
+    )
+
+    # Row-0 outer blocks for cross-grade scalar <-> polar FSI interfaces
+    n_pos = ce_dir
+    n_neg = -ce_dir
+    n_pos_mat = z3_b.clone()
+    n_pos_mat[:, 0, :] = n_pos
+    n_neg_mat = z3_b.clone()
+    n_neg_mat[:, 0, :] = n_neg
+
+    nc_dst_mat = z3_b.clone()
+    nc_dst_mat[:, 0, :] = -torch.bmm(n_pos.unsqueeze(1), skew(rv_sc)).squeeze(1)
+    nc_src_mat = z3_b.clone()
+    nc_src_mat[:, 0, :] = -torch.bmm(n_neg.unsqueeze(1), skew(ru_sc)).squeeze(1)
+
+    js_00 = torch.where(
+        both_pol[:, None, None],
+        eye3_b,
+        torch.where(
+            (both_sc | sc_to_pol)[:, None, None],
+            e0_b,
+            torch.where(pol_to_sc[:, None, None], n_neg_mat, z3_b),
+        ),
+    )
+    js_01 = torch.where(
+        both_rot[:, None, None],
+        -skew(ru_br),
+        torch.where(
+            u_rot_v_sing[:, None, None],
+            -skew(ru_rs),
+            torch.where(pol_to_sc[:, None, None], nc_src_mat, z3_b),
+        ),
+    )
+    js_11 = torch.where(
+        both_rot[:, None, None],
+        (rot_weight * (l_bar / lu_safe))[:, None, None] * P_rot_e,
+        torch.where(both_ax[:, None, None], eye3_b, z3_b),
+    )
+    J_src = torch.cat(
+        [torch.cat([js_00, js_01], dim=-1), torch.cat([z3_b, js_11], dim=-1)],
+        dim=-2,
+    )
+
+    jd_00 = torch.where(
+        both_pol[:, None, None],
+        eye3_b,
+        torch.where(
+            (both_sc | pol_to_sc)[:, None, None],
+            e0_b,
+            torch.where(sc_to_pol[:, None, None], n_pos_mat, z3_b),
+        ),
+    )
+    jd_01 = torch.where(
+        both_rot[:, None, None],
+        -skew(rv_br),
+        torch.where(
+            u_sing_v_rot[:, None, None],
+            -skew(rv_sr),
+            torch.where(sc_to_pol[:, None, None], nc_dst_mat, z3_b),
+        ),
+    )
+    jd_11 = torch.where(
+        both_rot[:, None, None],
+        (rot_weight * (l_bar / lv_safe))[:, None, None] * P_rot_e,
+        torch.where(both_ax[:, None, None], eye3_b, z3_b),
+    )
+    J_dst = torch.cat(
+        [torch.cat([jd_00, jd_01], dim=-1), torch.cat([z3_b, jd_11], dim=-1)],
+        dim=-2,
+    )
 
     return J_src, J_dst
 
@@ -1903,6 +2002,7 @@ def _coarsen_level_with_f2c(
     use_true_sheaf: bool = True,
     use_aniso_tensor_sheaf: bool = True,
     use_galerkin_coarse: bool = True,
+    reuse_edge_cache: Optional[tuple] = None,
 ) -> AmgLevel:
     """Coarsen one `AmgLevel` given fixed aggregation `f2c` (shared by `build` and `refresh`).
 
@@ -1942,6 +2042,8 @@ def _coarsen_level_with_f2c(
         else prev.D_phys
     )
 
+    D_sum_sqrt: Optional[Tensor] = None
+    D_sum_inv_sqrt: Optional[Tensor] = None
     if c_dof == 6 and prev.node_pos is not None:
         B_tr: Optional[Tensor]
         B_tr, p_c, L_c = _build_6dof_transfer_basis(
@@ -1962,9 +2064,7 @@ def _coarsen_level_with_f2c(
         G_kin = torch.zeros((n_coarse, 6, 6), dtype=torch.float64, device=device)
         G_kin.index_add_(0, f2c, torch.bmm(Bt64, torch.bmm(P_f64, B64)))
         _, _, Pc_act64 = sym_pinv_sqrt(G_kin, rel_tol=1e-6, abs_eps=1e-12)
-        Pc_act = Pc_act64.to(dtype)
-        if not free_mask_c.all():
-            Pc_act = Pc_act * free_mask_c.to(dtype).view(-1, 1, 1)
+        Pc_act = Pc_act64.to(dtype) * free_mask_c.to(dtype).view(-1, 1, 1)
 
         D_sum64 = torch.zeros((n_coarse, 6, 6), dtype=torch.float64, device=device)
         D_sum64.index_add_(0, f2c, torch.bmm(Bt64, torch.bmm(D_f_act.to(torch.float64), B64)))
@@ -1972,11 +2072,12 @@ def _coarsen_level_with_f2c(
         D_sum64 = torch.bmm(Pc64_m, torch.bmm(D_sum64, Pc64_m))
         D_sum64 = 0.5 * (D_sum64 + D_sum64.transpose(-1, -2))
         D_sum = D_sum64.to(dtype)
-        D_sum_sqrt64, D_sum_inv_sqrt64, _ = sym_pinv_sqrt(
-            D_sum64, rel_tol=1e-12, abs_eps=min(abs_pinv_eps, 1e-30)
-        )
-        D_sum_sqrt = torch.bmm(Pc64_m, torch.bmm(D_sum_sqrt64, Pc64_m)).to(dtype)
-        D_sum_inv_sqrt = torch.bmm(Pc64_m, torch.bmm(D_sum_inv_sqrt64, Pc64_m)).to(dtype)
+        if not use_galerkin_coarse:
+            D_sum_sqrt64, D_sum_inv_sqrt64, _ = sym_pinv_sqrt(
+                D_sum64, rel_tol=1e-12, abs_eps=min(abs_pinv_eps, 1e-30)
+            )
+            D_sum_sqrt = torch.bmm(Pc64_m, torch.bmm(D_sum_sqrt64, Pc64_m)).to(dtype)
+            D_sum_inv_sqrt = torch.bmm(Pc64_m, torch.bmm(D_sum_inv_sqrt64, Pc64_m)).to(dtype)
 
         D_mass_c: Optional[Tensor] = None
         if prev.D_mass is not None:
@@ -2020,9 +2121,10 @@ def _coarsen_level_with_f2c(
         D_sum64 = D_sum.to(torch.float64)
         Pc_act = stalk_active_proj(kind_c, free_mask_c, dtype, dof_dim=3)
         Pc64_m = Pc_act.to(torch.float64)
-        D_sum_sqrt, D_sum_inv_sqrt = sym_sqrt_and_inv_sqrt(D_sum, eps=eps)
-        D_sum_sqrt = torch.bmm(Pc_act, torch.bmm(D_sum_sqrt, Pc_act))
-        D_sum_inv_sqrt = torch.bmm(Pc_act, torch.bmm(D_sum_inv_sqrt, Pc_act))
+        if not use_galerkin_coarse:
+            D_sum_sqrt_raw, D_sum_inv_sqrt_raw = sym_sqrt_and_inv_sqrt(D_sum, eps=eps)
+            D_sum_sqrt = torch.bmm(Pc_act, torch.bmm(D_sum_sqrt_raw, Pc_act))
+            D_sum_inv_sqrt = torch.bmm(Pc_act, torch.bmm(D_sum_inv_sqrt_raw, Pc_act))
 
         D_mass_c = None
         if prev.D_mass is not None:
@@ -2034,10 +2136,61 @@ def _coarsen_level_with_f2c(
             D_ext_c = torch.zeros((n_coarse, 3, 3), dtype=dtype, device=device)
             D_ext_c.index_add_(0, f2c, prev.D_ext)
 
-    # Coarsen inter-cluster edges with exact Galerkin edge-tensor projection
-    c_src = f2c[prev.edges.src]
-    c_dst = f2c[prev.edges.dst]
-    inter = c_src != c_dst
+    # Coarsen inter-cluster edges with exact Galerkin edge-tensor projection.
+    # Reuse cached (inter_idx, intra_idx, inv, ce_src, ce_dst, flipped_sign) on refresh_amg_metrics
+    # when fine edge topology tensor identity is unchanged (zero torch.unique / nonzero syncs!).
+    if (
+        reuse_edge_cache is not None
+        and reuse_edge_cache[0] is prev.edges.src
+        and reuse_edge_cache[1] is prev.edges.dst
+    ):
+        (
+            _,
+            _,
+            inter_idx,
+            intra_idx,
+            flipped_sign,
+            inv,
+            ce_src,
+            ce_dst,
+            n_ce,
+        ) = reuse_edge_cache
+        edge_cache = reuse_edge_cache
+    else:
+        c_src_all = f2c[prev.edges.src]
+        c_dst_all = f2c[prev.edges.dst]
+        inter_mask = c_src_all != c_dst_all
+        inter_idx = torch.nonzero(inter_mask, as_tuple=False).squeeze(-1)
+        intra_idx = torch.nonzero(~inter_mask, as_tuple=False).squeeze(-1)
+        if inter_idx.numel() > 0:
+            c_src_i = c_src_all[inter_idx]
+            c_dst_i = c_dst_all[inter_idx]
+            u = torch.minimum(c_src_i, c_dst_i)
+            v = torch.maximum(c_src_i, c_dst_i)
+            flipped_sign = (1.0 - 2.0 * (c_src_i > c_dst_i).to(dtype)).unsqueeze(-1)
+            keys = u * n_coarse + v
+            uniq_keys, inv = torch.unique(keys, return_inverse=True)
+            n_ce = int(uniq_keys.numel())
+            ce_src = torch.div(uniq_keys, n_coarse, rounding_mode="floor")
+            ce_dst = uniq_keys - ce_src * n_coarse
+        else:
+            flipped_sign = None
+            inv = None
+            ce_src = None
+            ce_dst = None
+            n_ce = 0
+        edge_cache = (
+            prev.edges.src,
+            prev.edges.dst,
+            inter_idx,
+            intra_idx,
+            flipped_sign,
+            inv,
+            ce_src,
+            ce_dst,
+            n_ce,
+        )
+
     K_deg_c_inter64 = torch.zeros((n_coarse, c_dof, c_dof), dtype=torch.float64, device=device)
     precomputed_W_gal: Optional[Tensor] = None
     W_gal_src_all = prev.edge_W_hat if prev.edge_W_hat is not None else prev.edge_W_tilde
@@ -2056,34 +2209,32 @@ def _coarsen_level_with_f2c(
         and c_dof == 6
         and B64 is not None
         and W_gal_src_all is not None
-        and prev.edges.num_edges > 0
+        and intra_idx.numel() > 0
     ):
-        intra = ~inter
-        if bool(intra.any().item()):
-            u_in = prev.edges.src[intra]
-            v_in = prev.edges.dst[intra]
-            c_in = c_src[intra]
-            W_in64 = W_gal_src_all[intra].to(torch.float64)
-            if prev_use_j_all:
-                assert prev.edges.J_src is not None and prev.edges.J_dst is not None
-                G_in = torch.bmm(prev.edges.J_src[intra].to(torch.float64), B64[u_in]) - torch.bmm(
-                    prev.edges.J_dst[intra].to(torch.float64), B64[v_in]
-                )
+        u_in = prev.edges.src[intra_idx]
+        v_in = prev.edges.dst[intra_idx]
+        c_in = f2c[u_in]
+        W_in64 = W_gal_src_all[intra_idx].to(torch.float64)
+        if prev_use_j_all:
+            assert prev.edges.J_src is not None and prev.edges.J_dst is not None
+            G_in = torch.bmm(prev.edges.J_src[intra_idx].to(torch.float64), B64[u_in]) - torch.bmm(
+                prev.edges.J_dst[intra_idx].to(torch.float64), B64[v_in]
+            )
+        else:
+            G_in = B64[u_in] - B64[v_in]
+        K_intra64 = torch.bmm(G_in.transpose(-1, -2), torch.bmm(W_in64, G_in))
+        K_intra64 = 0.5 * (K_intra64 + K_intra64.transpose(-1, -2))
+        D_intra64 = torch.zeros((n_coarse, 6, 6), dtype=torch.float64, device=device)
+        D_intra64.index_add_(0, c_in, K_intra64)
+        D_intra64 = torch.bmm(Pc64_m, torch.bmm(D_intra64, Pc64_m))
+        D_intra64 = 0.5 * (D_intra64 + D_intra64.transpose(-1, -2))
+        if (D_mass_c is not None) or (D_ext_c is not None) or bool((D_intra64.abs() > 1e-18).any().item()):
+            if D_ext_c is None:
+                D_ext_c = D_intra64.to(dtype)
             else:
-                G_in = B64[u_in] - B64[v_in]
-            K_intra64 = torch.bmm(G_in.transpose(-1, -2), torch.bmm(W_in64, G_in))
-            K_intra64 = 0.5 * (K_intra64 + K_intra64.transpose(-1, -2))
-            D_intra64 = torch.zeros((n_coarse, 6, 6), dtype=torch.float64, device=device)
-            D_intra64.index_add_(0, c_in, K_intra64)
-            D_intra64 = torch.bmm(Pc64_m, torch.bmm(D_intra64, Pc64_m))
-            D_intra64 = 0.5 * (D_intra64 + D_intra64.transpose(-1, -2))
-            if bool((D_intra64.abs() > 1e-18).any().item()):
-                if D_ext_c is None:
-                    D_ext_c = D_intra64.to(dtype)
-                else:
-                    D_ext_c = (D_ext_c.to(torch.float64) + D_intra64).to(dtype)
+                D_ext_c = (D_ext_c.to(torch.float64) + D_intra64).to(dtype)
 
-    if not inter.any():
+    if n_ce == 0:
         coarse_edges = SheafEdgeBatch(
             src=torch.empty(0, dtype=torch.long, device=device),
             dst=torch.empty(0, dtype=torch.long, device=device),
@@ -2097,36 +2248,27 @@ def _coarsen_level_with_f2c(
             edge_aniso=torch.empty(0, dtype=dtype, device=device),
         )
     else:
-        u = torch.minimum(c_src[inter], c_dst[inter])
-        v = torch.maximum(c_src[inter], c_dst[inter])
-        k_e = prev.edges.stiffness[inter]
-        l_e = prev.edges.rest_len[inter]
-        d_e = prev.edges.edge_dir[inter]
-        flipped = (c_src[inter] > c_dst[inter]).to(dtype).unsqueeze(-1)
-        d_e = d_e * (1.0 - 2.0 * flipped)
-        s_e = prev.edges.strain[inter]
-        ek_e = prev.edges.edge_kind[inter]
+        assert flipped_sign is not None and inv is not None and ce_src is not None and ce_dst is not None
+        k_e = prev.edges.stiffness[inter_idx]
+        l_e = prev.edges.rest_len[inter_idx]
+        d_e = prev.edges.edge_dir[inter_idx] * flipped_sign
+        s_e = prev.edges.strain[inter_idx]
+        ek_e = prev.edges.edge_kind[inter_idx]
         iso_e = (
-            prev.edges.iso_ratio[inter]
+            prev.edges.iso_ratio[inter_idx]
             if prev.edges.iso_ratio is not None
             else torch.full_like(k_e, 0.5)
         )
         k_rot_e = (
-            prev.edges.stiffness_rot[inter]
+            prev.edges.stiffness_rot[inter_idx]
             if prev.edges.stiffness_rot is not None
             else torch.zeros_like(k_e)
         )
         aniso_e = (
-            prev.edges.edge_aniso[inter]
+            prev.edges.edge_aniso[inter_idx]
             if prev.edges.edge_aniso is not None
             else torch.zeros_like(k_e)
         )
-
-        keys = u * n_coarse + v
-        uniq_keys, inv = torch.unique(keys, return_inverse=True)
-        n_ce = int(uniq_keys.numel())
-        ce_src = torch.div(uniq_keys, n_coarse, rounding_mode="floor")
-        ce_dst = uniq_keys - ce_src * n_coarse
 
         ce_k_raw = torch.zeros(n_ce, dtype=dtype, device=device)
         ce_k_raw.index_add_(0, inv, k_e)
@@ -2172,17 +2314,18 @@ def _coarsen_level_with_f2c(
         ce_k = ce_k_raw
         ce_k_rot = ce_k_rot_raw
 
-        # Accumulate exact anisotropic inter-cluster Galerkin diagonal K_deg_c_inter = diag(B^T A_f^inter B)
+        # Accumulate inter-cluster Galerkin diagonal when legacy non-anisotropic sheaf is selected
+        # (when use_aniso_tensor_sheaf=True, K_deg_c_inter64 is overwritten directly from W_gal_c64 below).
         W_gal_src = W_gal_src_all
-        u_f = prev.edges.src[inter]
-        v_f = prev.edges.dst[inter]
+        u_f = prev.edges.src[inter_idx]
+        v_f = prev.edges.dst[inter_idx]
         prev_use_j = prev_use_j_all
-        if use_galerkin_coarse and W_gal_src is not None:
-            W_i64 = W_gal_src[inter].to(torch.float64)
+        if use_galerkin_coarse and (not use_aniso_tensor_sheaf) and W_gal_src is not None:
+            W_i64 = W_gal_src[inter_idx].to(torch.float64)
             if prev_use_j:
                 assert prev.edges.J_src is not None and prev.edges.J_dst is not None
-                J_uf64 = prev.edges.J_src[inter].to(torch.float64)
-                J_vf64 = prev.edges.J_dst[inter].to(torch.float64)
+                J_uf64 = prev.edges.J_src[inter_idx].to(torch.float64)
+                J_vf64 = prev.edges.J_dst[inter_idx].to(torch.float64)
                 K_u_f = torch.bmm(J_uf64.transpose(-1, -2), torch.bmm(W_i64, J_uf64))
                 K_v_f = torch.bmm(J_vf64.transpose(-1, -2), torch.bmm(W_i64, J_vf64))
             else:
@@ -2194,8 +2337,8 @@ def _coarsen_level_with_f2c(
             else:
                 K_u_c = K_u_f
                 K_v_c = K_v_f
-            K_deg_c_inter64.index_add_(0, c_src[inter], K_u_c)
-            K_deg_c_inter64.index_add_(0, c_dst[inter], K_v_c)
+            K_deg_c_inter64.index_add_(0, f2c[u_f], K_u_c)
+            K_deg_c_inter64.index_add_(0, f2c[v_f], K_v_c)
 
         J_src_c: Optional[Tensor] = None
         J_dst_c: Optional[Tensor] = None
@@ -2210,7 +2353,7 @@ def _coarsen_level_with_f2c(
             and L_c is not None
         ):
             mid_f = (
-                prev.edges.edge_mid[inter]
+                prev.edges.edge_mid[inter_idx]
                 if prev.edges.edge_mid is not None
                 else 0.5 * (prev.node_pos[u_f] + prev.node_pos[v_f])
             )
@@ -2219,7 +2362,7 @@ def _coarsen_level_with_f2c(
             # Weight interface centroid by fine W_hat trace when available (exact Steiner centroid!)
             if W_gal_src is not None:
                 w_mid64 = (
-                    torch.diagonal(W_gal_src[inter][:, :3, :3].to(torch.float64), dim1=-2, dim2=-1)
+                    torch.diagonal(W_gal_src[inter_idx][:, :3, :3].to(torch.float64), dim1=-2, dim2=-1)
                     .sum(dim=-1)
                     .clamp_min(1e-30)
                 )
@@ -2276,7 +2419,7 @@ def _coarsen_level_with_f2c(
         # and set K_deg_c_inter64 to the EXACT block diagonal of the coarse sheaf operator
         # sum_E J_c^T W_gal_c J_c so G_q == Phi_c <= P_active (inv_rho == 1.000 on all 6 DOFs)!
         if use_galerkin_coarse and use_aniso_tensor_sheaf and W_gal_src is not None:
-            W_i64 = W_gal_src[inter].to(torch.float64)
+            W_i64 = W_gal_src[inter_idx].to(torch.float64)
             d_e_f = int(W_i64.shape[-1])
             W_gal_c64 = torch.zeros((n_ce, c_dof, c_dof), dtype=torch.float64, device=device)
             if c_dof == 3:
@@ -2289,13 +2432,11 @@ def _coarsen_level_with_f2c(
                     & ((kv_f == FIBER_RIGID_ANG) | (kv_f == FIBER_ROD_FRAME))
                 )
                 non_ax_i = ~both_ax_i
-                if non_ax_i.any():
-                    W_gal_c64[:, :3, :3].index_add_(0, inv[non_ax_i], W_i64[non_ax_i, :3, :3])
-                if both_ax_i.any():
-                    if d_e_f == 3:
-                        W_gal_c64[:, 3:6, 3:6].index_add_(0, inv[both_ax_i], W_i64[both_ax_i])
-                    else:
-                        W_gal_c64[:, 3:6, 3:6].index_add_(0, inv[both_ax_i], W_i64[both_ax_i, 3:6, 3:6])
+                non_ax_f = non_ax_i.to(torch.float64)[:, None, None]
+                both_ax_f = both_ax_i.to(torch.float64)[:, None, None]
+                W_gal_c64[:, :3, :3].index_add_(0, inv, non_ax_f * W_i64[:, :3, :3])
+                W_ax_src = W_i64 if d_e_f == 3 else W_i64[:, 3:6, 3:6]
+                W_gal_c64[:, 3:6, 3:6].index_add_(0, inv, both_ax_f * W_ax_src)
                 if J_src_c is not None and J_dst_c is not None and L_c is not None:
                     J_ur_c = J_src_c[:, 3:6, 3:6].to(torch.float64)
                     J_vr_c = J_dst_c[:, 3:6, 3:6].to(torch.float64)
@@ -2314,48 +2455,46 @@ def _coarsen_level_with_f2c(
                     s_uc_all = s_uc_ce[inv]
                     s_vc_all = s_vc_ce[inv]
                     pol_rot = non_ax_i & (s_uc_all > 1e-8) & (s_vc_all > 1e-8)
-                    if pol_rot.any():
-                        idx_pr = torch.nonzero(pol_rot, as_tuple=False).squeeze(-1)
-                        inv_pr = inv[idx_pr]
-                        s_uc = s_uc_all[idx_pr]
-                        s_vc = s_vc_all[idx_pr]
-                        if d_e_f == 6 and B64 is not None:
-                            if prev_use_j:
-                                assert prev.edges.J_src is not None and prev.edges.J_dst is not None
-                                J_uf_r = prev.edges.J_src[inter][idx_pr, 3:6, 3:6].to(torch.float64)
-                                J_vf_r = prev.edges.J_dst[inter][idx_pr, 3:6, 3:6].to(torch.float64)
-                                tr_uf = torch.diagonal(J_uf_r, dim1=-2, dim2=-1).sum(dim=-1)
-                                tr_vf = torch.diagonal(J_vf_r, dim1=-2, dim2=-1).sum(dim=-1)
-                                ju_sc = torch.where(
-                                    tr_uf > 1e-12,
-                                    (J_uf_r * J_uf_r).sum(dim=(-1, -2)) / tr_uf.clamp_min(1e-12),
-                                    torch.zeros_like(tr_uf),
-                                )
-                                jv_sc = torch.where(
-                                    tr_vf > 1e-12,
-                                    (J_vf_r * J_vf_r).sum(dim=(-1, -2)) / tr_vf.clamp_min(1e-12),
-                                    torch.zeros_like(tr_vf),
-                                )
-                                s_uf = (ju_sc * B64[u_f[idx_pr], 3, 3]).abs()
-                                s_vf = (jv_sc * B64[v_f[idx_pr], 3, 3]).abs()
-                            else:
-                                s_uf = B64[u_f[idx_pr], 3, 3].abs()
-                                s_vf = B64[v_f[idx_pr], 3, 3].abs()
-                            rot_sc = (0.5 * ((s_uf / s_uc) ** 2 + (s_vf / s_vc) ** 2)).clamp(0.0, 4.0)
-                            W_gal_c64[:, 3:6, 3:6].index_add_(
-                                0, inv_pr, rot_sc[:, None, None] * W_i64[idx_pr, 3:6, 3:6]
+                    pol_rot_f = pol_rot.to(torch.float64)
+                    s_uc_safe = torch.where(pol_rot, s_uc_all, torch.ones_like(s_uc_all))
+                    s_vc_safe = torch.where(pol_rot, s_vc_all, torch.ones_like(s_vc_all))
+                    if d_e_f == 6 and B64 is not None:
+                        if prev_use_j:
+                            assert prev.edges.J_src is not None and prev.edges.J_dst is not None
+                            J_uf_r = prev.edges.J_src[inter_idx][:, 3:6, 3:6].to(torch.float64)
+                            J_vf_r = prev.edges.J_dst[inter_idx][:, 3:6, 3:6].to(torch.float64)
+                            tr_uf = torch.diagonal(J_uf_r, dim1=-2, dim2=-1).sum(dim=-1)
+                            tr_vf = torch.diagonal(J_vf_r, dim1=-2, dim2=-1).sum(dim=-1)
+                            ju_sc = torch.where(
+                                tr_uf > 1e-12,
+                                (J_uf_r * J_uf_r).sum(dim=(-1, -2)) / tr_uf.clamp_min(1e-12),
+                                torch.zeros_like(tr_uf),
                             )
-                        if mid64 is not None and ce_mid64 is not None:
-                            l_eff = (
-                                L_c[ce_src[inv_pr]].to(torch.float64) * s_uc
-                            ).clamp_min(1e-12)
-                            dr_e = (mid64[idx_pr] - ce_mid64[inv_pr]) / l_eff.unsqueeze(-1)
-                            S_dr = skew(dr_e)
-                            W_st = torch.bmm(
-                                S_dr.transpose(-1, -2),
-                                torch.bmm(W_i64[idx_pr, :3, :3], S_dr),
+                            jv_sc = torch.where(
+                                tr_vf > 1e-12,
+                                (J_vf_r * J_vf_r).sum(dim=(-1, -2)) / tr_vf.clamp_min(1e-12),
+                                torch.zeros_like(tr_vf),
                             )
-                            W_gal_c64[:, 3:6, 3:6].index_add_(0, inv_pr, W_st)
+                            s_uf = (ju_sc * B64[u_f, 3, 3]).abs()
+                            s_vf = (jv_sc * B64[v_f, 3, 3]).abs()
+                        else:
+                            s_uf = B64[u_f, 3, 3].abs()
+                            s_vf = B64[v_f, 3, 3].abs()
+                        rot_sc = (0.5 * ((s_uf / s_uc_safe) ** 2 + (s_vf / s_vc_safe) ** 2)).clamp(0.0, 4.0) * pol_rot_f
+                        W_gal_c64[:, 3:6, 3:6].index_add_(
+                            0, inv, rot_sc[:, None, None] * W_i64[:, 3:6, 3:6]
+                        )
+                    if mid64 is not None and ce_mid64 is not None:
+                        l_eff = (
+                            L_c[ce_src[inv]].to(torch.float64) * s_uc_safe
+                        ).clamp_min(1e-12)
+                        dr_e = (mid64 - ce_mid64[inv]) / l_eff.unsqueeze(-1)
+                        S_dr = skew(dr_e)
+                        W_st = torch.bmm(
+                            S_dr.transpose(-1, -2),
+                            torch.bmm(W_i64[:, :3, :3], S_dr),
+                        ) * pol_rot_f[:, None, None]
+                        W_gal_c64[:, 3:6, 3:6].index_add_(0, inv, W_st)
             W_gal_c64 = 0.5 * (W_gal_c64 + W_gal_c64.transpose(-1, -2))
             precomputed_W_gal = W_gal_c64.to(dtype)
 
@@ -2404,11 +2543,12 @@ def _coarsen_level_with_f2c(
         Dc_sqrt = torch.bmm(Pc64_m, torch.bmm(Dc_sqrt64, Pc64_m)).to(dtype)
         Dc_inv_sqrt = torch.bmm(Pc64_m, torch.bmm(Dc_inv_sqrt64, Pc64_m)).to(dtype)
     else:
+        assert D_sum_sqrt is not None and D_sum_inv_sqrt is not None
         D_coarse = D_sum
         Dc_sqrt = D_sum_sqrt
         Dc_inv_sqrt = D_sum_inv_sqrt
 
-    Mc_tilde, Phic, Phic_sqrt, Phic_inv_safe, Qc_inv_sqrt = _compute_mass_and_phi_blocks(
+    Mc_tilde, Phic, Phic_sqrt, Phic_inv_safe, Qc_inv_sqrt, Phic_is_cap = _compute_mass_and_phi_blocks(
         Dc_inv_sqrt, _combine_nodal_metric(D_mass_c, D_ext_c), Pc_act
     )
     if use_galerkin_coarse:
@@ -2452,6 +2592,8 @@ def _coarsen_level_with_f2c(
         stiff_ratio=stiff_c,
         free_mask=free_mask_c,
         nullspace_zero_mean=zm_c,
+        Phi_inv_sqrt_capped=Phic_is_cap,
+        _coarse_edge_cache=edge_cache,
     )
     compute_anisotropic_sheaf_edge_tensors(
         lvl,
@@ -2504,7 +2646,7 @@ def build_amg_hierarchy(
         dof_dim=d0,
         lane_free_mask=work_graph.lane_free_mask,
     )
-    M_tilde0, Phi0, Phi_sqrt0, Phi_inv0, Q_inv_sqrt0 = _compute_mass_and_phi_blocks(
+    M_tilde0, Phi0, Phi_sqrt0, Phi_inv0, Q_inv_sqrt0, Phi_is_cap0 = _compute_mass_and_phi_blocks(
         D_inv_sqrt0, _combine_nodal_metric(work_graph.D_mass, work_graph.D_ext), P_act0
     )
     lvl0 = AmgLevel(
@@ -2533,6 +2675,7 @@ def build_amg_hierarchy(
         free_mask=work_graph.free_mask,
         lane_free_mask=work_graph.lane_free_mask,
         nullspace_zero_mean=work_graph.nullspace_zero_mean,
+        Phi_inv_sqrt_capped=Phi_is_cap0,
     )
     compute_anisotropic_sheaf_edge_tensors(
         lvl0,
@@ -2636,22 +2779,32 @@ def build_amg_hierarchy(
 
 
 def restrict_vec(vec_fine: Tensor, level_coarse: AmgLevel) -> Tensor:
-    """Exact whitened restriction v_c = sum_{i in c} R_i v_i (works for 3->3, 3->6, and 6->6)."""
+    """Exact whitened restriction v_c = sum_{i in c} R_i v_i (works for 3->3, 3->6, 6->6, and 3D Multi-RHS)."""
     assert level_coarse.fine_to_coarse is not None and level_coarse.R_blocks is not None
-    rv = torch.bmm(level_coarse.R_blocks, vec_fine.unsqueeze(-1)).squeeze(-1)
-    out = torch.zeros(
-        (level_coarse.num_nodes, level_coarse.dof_dim),
-        dtype=vec_fine.dtype,
-        device=vec_fine.device,
-    )
+    if vec_fine.ndim == 3:
+        rv = torch.bmm(level_coarse.R_blocks, vec_fine)
+        out = torch.zeros(
+            (level_coarse.num_nodes, level_coarse.dof_dim, vec_fine.shape[2]),
+            dtype=vec_fine.dtype,
+            device=vec_fine.device,
+        )
+    else:
+        rv = torch.bmm(level_coarse.R_blocks, vec_fine.unsqueeze(-1)).squeeze(-1)
+        out = torch.zeros(
+            (level_coarse.num_nodes, level_coarse.dof_dim),
+            dtype=vec_fine.dtype,
+            device=vec_fine.device,
+        )
     out.index_add_(0, level_coarse.fine_to_coarse, rv)
     return out
 
 
 def prolongate_vec(vec_coarse: Tensor, level_coarse: AmgLevel) -> Tensor:
-    """Exact transpose adjoint prolongation v_f = R_i^T v_c[c(i)] (works for 3<-3, 3<-6, 6<-6)."""
+    """Exact transpose adjoint prolongation v_f = R_i^T v_c[c(i)] (works for 3<-3, 3<-6, 6<-6, and 3D Multi-RHS)."""
     assert level_coarse.fine_to_coarse is not None and level_coarse.R_blocks is not None
     vc = vec_coarse[level_coarse.fine_to_coarse]
+    if vc.ndim == 3:
+        return torch.bmm(level_coarse.R_blocks.transpose(-1, -2), vc)
     return torch.bmm(level_coarse.R_blocks.transpose(-1, -2), vc.unsqueeze(-1)).squeeze(-1)
 
 
@@ -2692,7 +2845,7 @@ def refresh_amg_metrics(
         dof_dim=d0,
         lane_free_mask=work_graph.lane_free_mask,
     )
-    M_tilde0, Phi0, Phi_sqrt0, Phi_inv0, Q_inv_sqrt0 = _compute_mass_and_phi_blocks(
+    M_tilde0, Phi0, Phi_sqrt0, Phi_inv0, Q_inv_sqrt0, Phi_is_cap0 = _compute_mass_and_phi_blocks(
         D_inv_sqrt0, _combine_nodal_metric(work_graph.D_mass, work_graph.D_ext), P_act0
     )
     lvl0 = AmgLevel(
@@ -2721,6 +2874,7 @@ def refresh_amg_metrics(
         free_mask=work_graph.free_mask,
         lane_free_mask=work_graph.lane_free_mask,
         nullspace_zero_mean=work_graph.nullspace_zero_mean,
+        Phi_inv_sqrt_capped=Phi_is_cap0,
     )
     compute_anisotropic_sheaf_edge_tensors(
         lvl0,
@@ -2743,6 +2897,7 @@ def refresh_amg_metrics(
             use_true_sheaf=use_true_sheaf,
             use_aniso_tensor_sheaf=use_aniso,
             use_galerkin_coarse=use_galerkin,
+            reuse_edge_cache=old_lvl._coarse_edge_cache,
         )
         new_levels.append(lvl_next)
 
@@ -2753,3 +2908,434 @@ def refresh_amg_metrics(
         use_aniso_tensor_sheaf=use_aniso,
         use_galerkin_coarse=use_galerkin,
     )
+
+
+def hierarchy_batch_signature(hier: AmgHierarchy) -> tuple:
+    """Return structural compatibility key for Disjoint-Union Super-Graph batching."""
+    gm = hier.gauge_map
+    gm_sig = ("none",) if gm is None else ("gauge", bool(gm.is_native_6dof))
+    lvl_sig = tuple(
+        (
+            lv.dof_dim,
+            lv.edges.J_src.shape[1] if (lv.edges.J_src is not None and lv.edges.num_edges > 0) else lv.dof_dim,
+        )
+        for lv in hier.levels
+    )
+    coarsest = hier.levels[-1]
+    n_free_c = int(coarsest.free_mask.sum().item()) if coarsest.free_mask is not None else coarsest.num_nodes
+    coarsest_chol_ok = (n_free_c > 0) and (n_free_c * coarsest.dof_dim <= 96)
+    return (
+        hier.num_levels,
+        gm_sig,
+        hier.use_true_sheaf,
+        hier.use_aniso_tensor_sheaf,
+        hier.use_galerkin_coarse,
+        lvl_sig,
+        coarsest_chol_ok,
+    )
+
+
+def _merge_edge_batches(
+    edge_batches: list[SheafEdgeBatch],
+    node_offsets: list[int],
+    dof_dim: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> SheafEdgeBatch:
+    """Concatenate B disjoint SheafEdgeBatches with shifted node indices."""
+    non_empty = [(b, eb) for b, eb in enumerate(edge_batches) if eb.num_edges > 0]
+    if not non_empty:
+        empty_i = torch.empty(0, dtype=torch.long, device=device)
+        empty_f = torch.empty(0, dtype=dtype, device=device)
+        return SheafEdgeBatch(
+            src=empty_i,
+            dst=empty_i,
+            stiffness=empty_f,
+            rest_len=empty_f,
+            edge_dir=torch.empty((0, 3), dtype=dtype, device=device),
+            strain=empty_f,
+            edge_kind=empty_i,
+        )
+
+    src = torch.cat([eb.src + node_offsets[b] for b, eb in non_empty], dim=0)
+    dst = torch.cat([eb.dst + node_offsets[b] for b, eb in non_empty], dim=0)
+    stiffness = torch.cat([eb.stiffness for _, eb in non_empty], dim=0)
+    rest_len = torch.cat([eb.rest_len for _, eb in non_empty], dim=0)
+    edge_dir = torch.cat([eb.edge_dir for _, eb in non_empty], dim=0)
+    strain = torch.cat([eb.strain for _, eb in non_empty], dim=0)
+    edge_kind = torch.cat([eb.edge_kind for _, eb in non_empty], dim=0)
+
+    has_j = any(eb.J_src is not None and eb.J_dst is not None for _, eb in non_empty)
+    if has_j:
+        eye_d = torch.eye(dof_dim, dtype=dtype, device=device).unsqueeze(0)
+        J_src = torch.cat(
+            [
+                eb.J_src if eb.J_src is not None else eye_d.expand(eb.num_edges, dof_dim, dof_dim)
+                for _, eb in non_empty
+            ],
+            dim=0,
+        )
+        J_dst = torch.cat(
+            [
+                eb.J_dst if eb.J_dst is not None else eye_d.expand(eb.num_edges, dof_dim, dof_dim)
+                for _, eb in non_empty
+            ],
+            dim=0,
+        )
+    else:
+        J_src = None
+        J_dst = None
+
+    has_iso = any(eb.iso_ratio is not None for _, eb in non_empty)
+    iso_ratio = (
+        torch.cat(
+            [
+                eb.iso_ratio
+                if eb.iso_ratio is not None
+                else torch.full((eb.num_edges,), 0.5, dtype=dtype, device=device)
+                for _, eb in non_empty
+            ],
+            dim=0,
+        )
+        if has_iso
+        else None
+    )
+    has_rot = any(eb.stiffness_rot is not None for _, eb in non_empty)
+    stiffness_rot = (
+        torch.cat(
+            [
+                eb.stiffness_rot
+                if eb.stiffness_rot is not None
+                else torch.zeros(eb.num_edges, dtype=dtype, device=device)
+                for _, eb in non_empty
+            ],
+            dim=0,
+        )
+        if has_rot
+        else None
+    )
+    has_aniso = any(eb.edge_aniso is not None for _, eb in non_empty)
+    edge_aniso = (
+        torch.cat(
+            [
+                eb.edge_aniso
+                if eb.edge_aniso is not None
+                else torch.zeros(eb.num_edges, dtype=dtype, device=device)
+                for _, eb in non_empty
+            ],
+            dim=0,
+        )
+        if has_aniso
+        else None
+    )
+    has_mid = any(eb.edge_mid is not None for _, eb in non_empty)
+    edge_mid = (
+        torch.cat(
+            [
+                eb.edge_mid
+                if eb.edge_mid is not None
+                else torch.zeros((eb.num_edges, 3), dtype=dtype, device=device)
+                for _, eb in non_empty
+            ],
+            dim=0,
+        )
+        if has_mid
+        else None
+    )
+    return SheafEdgeBatch(
+        src=src,
+        dst=dst,
+        stiffness=stiffness,
+        rest_len=rest_len,
+        edge_dir=edge_dir,
+        strain=strain,
+        edge_kind=edge_kind,
+        J_src=J_src,
+        J_dst=J_dst,
+        iso_ratio=iso_ratio,
+        stiffness_rot=stiffness_rot,
+        edge_aniso=edge_aniso,
+        edge_mid=edge_mid,
+    )
+
+
+def _cat_opt_node_tensor(
+    items: list[Optional[Tensor]],
+    counts: list[int],
+    tail_shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> Optional[Tensor]:
+    if not any(t is not None for t in items):
+        return None
+    parts = [
+        t if t is not None else torch.zeros((n, *tail_shape), dtype=dtype, device=device)
+        for t, n in zip(items, counts)
+    ]
+    return torch.cat(parts, dim=0)
+
+
+@torch.no_grad()
+def merge_amg_hierarchies(
+    graphs: list[SheafGraph],
+    hierarchies: list[AmgHierarchy],
+) -> tuple[SheafGraph, AmgHierarchy]:
+    """Merge B structurally compatible `(SheafGraph, AmgHierarchy)` pairs into a single
+    block-diagonal Disjoint-Union Super-Graph so `build_operator()` and `apply_whitened()` execute
+    all B graphs simultaneously with zero cross-graph coupling and exact mathematical equivalence.
+    """
+    B = len(hierarchies)
+    if B == 0:
+        raise ValueError("merge_amg_hierarchies requires at least one hierarchy")
+    if B == 1:
+        return graphs[0], hierarchies[0]
+
+    h0 = hierarchies[0]
+    n_lvls = h0.num_levels
+    dtype = graphs[0].D_phys.dtype
+    device = graphs[0].D_phys.device
+
+    # Merge Level-0 external SheafGraph
+    g_counts = [g.num_nodes for g in graphs]
+    g_offsets = [0]
+    for n in g_counts:
+        g_offsets.append(g_offsets[-1] + n)
+    g_dof = graphs[0].dof_dim
+    super_edges0 = _merge_edge_batches([g.edges for g in graphs], g_offsets, g_dof, dtype, device)
+    has_g_lfm = any(g.lane_free_mask is not None for g in graphs)
+    super_g_lfm = (
+        torch.cat(
+            [
+                g.lane_free_mask
+                if g.lane_free_mask is not None
+                else g.free_mask.unsqueeze(-1).expand(g.num_nodes, g_dof)
+                for g in graphs
+            ],
+            dim=0,
+        )
+        if has_g_lfm
+        else None
+    )
+    super_graph = SheafGraph(
+        num_nodes=g_offsets[-1],
+        fiber_kind=torch.cat([g.fiber_kind for g in graphs], dim=0),
+        free_mask=torch.cat([g.free_mask for g in graphs], dim=0),
+        D_phys=torch.cat([g.D_phys for g in graphs], dim=0),
+        stiff_ratio=torch.cat([g.stiff_ratio for g in graphs], dim=0),
+        edges=super_edges0,
+        D_mass=_cat_opt_node_tensor([g.D_mass for g in graphs], g_counts, (g_dof, g_dof), dtype, device),
+        D_ext=_cat_opt_node_tensor([g.D_ext for g in graphs], g_counts, (g_dof, g_dof), dtype, device),
+        node_pos=_cat_opt_node_tensor([g.node_pos for g in graphs], g_counts, (3,), dtype, device),
+        nullspace_zero_mean=_cat_opt_node_tensor(
+            [g.nullspace_zero_mean for g in graphs], g_counts, (), torch.bool, device
+        ),
+        node_radius=_cat_opt_node_tensor([g.node_radius for g in graphs], g_counts, (), dtype, device),
+        lane_free_mask=super_g_lfm,
+    )
+
+    # Merge SheafGaugeMap if present
+    merged_gm: Optional[SheafGaugeMap] = None
+    if h0.gauge_map is not None:
+        gms = [h.gauge_map for h in hierarchies]
+        assert all(gm is not None for gm in gms)
+        gm_list: list[SheafGaugeMap] = [gm for gm in gms if gm is not None]
+        gauge_offsets = [0]
+        for gm in gm_list:
+            gauge_offsets.append(gauge_offsets[-1] + gm.num_gauge_nodes)
+        has_ang_scale = any(gm.ext_ang_scale is not None for gm in gm_list)
+        ext_ang_scale = (
+            torch.cat(
+                [
+                    gm.ext_ang_scale
+                    if gm.ext_ang_scale is not None
+                    else torch.ones(gm.num_ext_nodes, dtype=dtype, device=device)
+                    for gm in gm_list
+                ],
+                dim=0,
+            )
+            if has_ang_scale
+            else None
+        )
+        has_gm_lfm = any(gm.ext_lane_free_mask is not None for gm in gm_list)
+        ext_lfm = (
+            torch.cat(
+                [
+                    gm.ext_lane_free_mask
+                    if gm.ext_lane_free_mask is not None
+                    else gm.ext_free_mask.unsqueeze(-1).expand(gm.num_ext_nodes, 6)
+                    for gm in gm_list
+                ],
+                dim=0,
+            )
+            if has_gm_lfm
+            else None
+        )
+        merged_gm = SheafGaugeMap(
+            num_ext_nodes=sum(gm.num_ext_nodes for gm in gm_list),
+            num_gauge_nodes=gauge_offsets[-1],
+            ext_to_gauge=torch.cat(
+                [gm.ext_to_gauge + gauge_offsets[b] for b, gm in enumerate(gm_list)], dim=0
+            ),
+            ext_is_upper_half=torch.cat([gm.ext_is_upper_half for gm in gm_list], dim=0),
+            ext_fiber_kind=torch.cat([gm.ext_fiber_kind for gm in gm_list], dim=0),
+            ext_free_mask=torch.cat([gm.ext_free_mask for gm in gm_list], dim=0),
+            ext_ang_scale=ext_ang_scale,
+            is_native_6dof=h0.gauge_map.is_native_6dof,
+            ext_lane_free_mask=ext_lfm,
+        )
+
+    # Merge each AMG level l = 0..L-1
+    lvl0_counts = tuple(h.levels[0].num_nodes for h in hierarchies)
+    merged_levels: list[AmgLevel] = []
+    for l_idx in range(n_lvls):
+        lvls = [h.levels[l_idx] for h in hierarchies]
+        d_l = lvls[0].dof_dim
+        counts = [lv.num_nodes for lv in lvls]
+        offsets = [0]
+        for n in counts:
+            offsets.append(offsets[-1] + n)
+        graph_id = torch.repeat_interleave(
+            torch.arange(B, dtype=torch.long, device=device),
+            torch.tensor(counts, dtype=torch.long, device=device),
+        )
+
+        # Ensure Track 11 edge tensors are ready on all non-empty sub-levels
+        for lv in lvls:
+            if lv.edges.num_edges > 0 and lv.edge_W_sqrt_hat is None:
+                compute_anisotropic_sheaf_edge_tensors(
+                    lv,
+                    use_true_sheaf=h0.use_true_sheaf,
+                    use_aniso_tensor_sheaf=h0.use_aniso_tensor_sheaf,
+                )
+
+        merged_edges = _merge_edge_batches([lv.edges for lv in lvls], offsets, d_l, dtype, device)
+        non_empty_lvls = [lv for lv in lvls if lv.edges.num_edges > 0]
+        if non_empty_lvls and all(lv.edge_W_sqrt_hat is not None for lv in non_empty_lvls):
+            e_W_tilde = (
+                torch.cat([lv.edge_W_tilde for lv in non_empty_lvls if lv.edge_W_tilde is not None], dim=0)
+                if all(lv.edge_W_tilde is not None for lv in non_empty_lvls)
+                else None
+            )
+            e_W_hat = (
+                torch.cat([lv.edge_W_hat for lv in non_empty_lvls if lv.edge_W_hat is not None], dim=0)
+                if all(lv.edge_W_hat is not None for lv in non_empty_lvls)
+                else None
+            )
+            e_W_sqrt_hat = torch.cat(
+                [lv.edge_W_sqrt_hat for lv in non_empty_lvls if lv.edge_W_sqrt_hat is not None], dim=0
+            )
+            e_k_eff = torch.cat(
+                [lv.edge_k_eff_ratio for lv in non_empty_lvls if lv.edge_k_eff_ratio is not None], dim=0
+            )
+            e_k_norm = torch.cat(
+                [lv.edge_k_norm for lv in non_empty_lvls if lv.edge_k_norm is not None], dim=0
+            )
+        else:
+            e_W_tilde = None
+            e_W_hat = None
+            e_W_sqrt_hat = None
+            e_k_eff = None
+            e_k_norm = None
+
+        f2c: Optional[Tensor] = None
+        R_blocks: Optional[Tensor] = None
+        B_transfer: Optional[Tensor] = None
+        if l_idx > 0:
+            f2c = torch.cat(
+                [lv.fine_to_coarse + offsets[b] for b, lv in enumerate(lvls) if lv.fine_to_coarse is not None],
+                dim=0,
+            )
+            if all(lv.R_blocks is not None for lv in lvls):
+                R_blocks = torch.cat([lv.R_blocks for lv in lvls if lv.R_blocks is not None], dim=0)
+            if all(lv.B_transfer is not None for lv in lvls):
+                B_transfer = torch.cat([lv.B_transfer for lv in lvls if lv.B_transfer is not None], dim=0)
+
+        has_lfm = any(lv.lane_free_mask is not None for lv in lvls)
+        lfm = (
+            torch.cat(
+                [
+                    lv.lane_free_mask
+                    if lv.lane_free_mask is not None
+                    else lv.free_mask.unsqueeze(-1).expand(lv.num_nodes, d_l)
+                    for lv in lvls
+                ],
+                dim=0,
+            )
+            if has_lfm
+            else None
+        )
+
+        merged_levels.append(
+            AmgLevel(
+                num_nodes=offsets[-1],
+                edges=merged_edges,
+                dof_dim=d_l,
+                fine_to_coarse=f2c,
+                D_phys=_cat_opt_node_tensor([lv.D_phys for lv in lvls], counts, (d_l, d_l), dtype, device),
+                D_mass=_cat_opt_node_tensor([lv.D_mass for lv in lvls], counts, (d_l, d_l), dtype, device),
+                D_ext=_cat_opt_node_tensor([lv.D_ext for lv in lvls], counts, (d_l, d_l), dtype, device),
+                D_sum=_cat_opt_node_tensor([lv.D_sum for lv in lvls], counts, (d_l, d_l), dtype, device),
+                D_sqrt=_cat_opt_node_tensor([lv.D_sqrt for lv in lvls], counts, (d_l, d_l), dtype, device),
+                D_inv_sqrt=_cat_opt_node_tensor(
+                    [lv.D_inv_sqrt for lv in lvls], counts, (d_l, d_l), dtype, device
+                ),
+                P_active=_cat_opt_node_tensor([lv.P_active for lv in lvls], counts, (d_l, d_l), dtype, device),
+                M_tilde=_cat_opt_node_tensor([lv.M_tilde for lv in lvls], counts, (d_l, d_l), dtype, device),
+                Phi_blocks=_cat_opt_node_tensor(
+                    [lv.Phi_blocks for lv in lvls], counts, (d_l, d_l), dtype, device
+                ),
+                Phi_sqrt=_cat_opt_node_tensor([lv.Phi_sqrt for lv in lvls], counts, (d_l, d_l), dtype, device),
+                Phi_inv_safe=_cat_opt_node_tensor(
+                    [lv.Phi_inv_safe for lv in lvls], counts, (d_l, d_l), dtype, device
+                ),
+                Q_inv_sqrt=_cat_opt_node_tensor(
+                    [lv.Q_inv_sqrt for lv in lvls], counts, (d_l, d_l), dtype, device
+                ),
+                R_blocks=R_blocks,
+                B_transfer=B_transfer,
+                node_pos=_cat_opt_node_tensor([lv.node_pos for lv in lvls], counts, (3,), dtype, device),
+                coarse_radius=_cat_opt_node_tensor(
+                    [lv.coarse_radius for lv in lvls], counts, (), dtype, device
+                ),
+                fiber_kind=_cat_opt_node_tensor(
+                    [lv.fiber_kind for lv in lvls], counts, (), torch.long, device
+                ),
+                stiff_ratio=_cat_opt_node_tensor([lv.stiff_ratio for lv in lvls], counts, (), dtype, device),
+                free_mask=_cat_opt_node_tensor([lv.free_mask for lv in lvls], counts, (), torch.bool, device),
+                lane_free_mask=lfm,
+                nullspace_zero_mean=_cat_opt_node_tensor(
+                    [lv.nullspace_zero_mean for lv in lvls], counts, (), torch.bool, device
+                ),
+                edge_W_tilde=e_W_tilde,
+                edge_W_hat=e_W_hat,
+                edge_W_sqrt_hat=e_W_sqrt_hat,
+                edge_k_eff_ratio=e_k_eff,
+                edge_k_norm=e_k_norm,
+                Phi_inv_sqrt_capped=_cat_opt_node_tensor(
+                    [lv.Phi_inv_sqrt_capped for lv in lvls], counts, (d_l, d_l), dtype, device
+                ),
+                batch_node_counts=tuple(counts),
+                batch_node_offsets=tuple(offsets),
+                batch_graph_id=graph_id,
+                batch_level0_counts=lvl0_counts,
+            )
+        )
+
+    # Pre-populate Level-0 whiten cache on super_graph when gauge_map is None (zero redundant eigh!)
+    if merged_gm is None and merged_levels[0].D_sqrt is not None and merged_levels[0].D_inv_sqrt is not None:
+        super_graph._whiten_cache = (
+            1e-8,
+            merged_levels[0].D_sqrt,
+            merged_levels[0].D_inv_sqrt,
+            None,
+            None,
+        )
+
+    super_hier = AmgHierarchy(
+        levels=merged_levels,
+        gauge_map=merged_gm,
+        use_true_sheaf=h0.use_true_sheaf,
+        use_aniso_tensor_sheaf=h0.use_aniso_tensor_sheaf,
+        use_galerkin_coarse=h0.use_galerkin_coarse,
+    )
+    return super_graph, super_hier
