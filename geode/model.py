@@ -49,6 +49,7 @@ Model-Centric Evolution Policy:
 from __future__ import annotations
 
 import math
+import types
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -161,6 +162,21 @@ def _apply_jt_scatter(
     return out
 
 
+def _cholesky_solve_safe(rhs: Tensor, L_chol: Tensor) -> Tensor:
+    """Solve `(L L^T) X = rhs` via two triangular solves (`L Y = rhs`, `L^T X = Y`).
+
+    On CUDA, PyTorch 2.9–2.11 dispatches batched `torch.cholesky_solve` (`B > 1`) to MAGMA by
+    default, which fails with `CUDA error: no kernel image is available for execution on the
+    device` on Turing (`sm_75`, Tesla T4) in CUDA 12.8+/13.0 builds and falls back to sequential
+    loops for `nrhs > 1` under cuSOLVER. For `M <= 512` (our coarsest level always has `M <= 96`),
+    `torch.linalg.solve_triangular` dispatches exclusively to cuBLAS (`trsm` / `trsmBatched`) for
+    all batch sizes `B >= 1` and RHS counts `K >= 1`, matching PyTorch upstream's own replacement
+    for batched `cholesky_solve` with full autograd support and zero MAGMA usage.
+    """
+    y = torch.linalg.solve_triangular(L_chol, rhs, upper=False)
+    return torch.linalg.solve_triangular(L_chol.transpose(-1, -2), y, upper=True)
+
+
 def _surrogate_sheaf_kernel(
     v: Tensor,
     mask_2d: Tensor,
@@ -183,7 +199,7 @@ def _surrogate_sheaf_kernel(
     include_mass: bool,
     d: int,
 ) -> Tensor:
-    """Pure-tensor inner kernel for `_apply_surrogate_sheaf_op` (compatible with `torch.compile`)."""
+    """Pure-tensor eager inner kernel for `_apply_surrogate_sheaf_op`."""
     is_3d = v.ndim == 3
     mask = mask_2d.unsqueeze(-1) if is_3d else mask_2d
     v_act = v * mask
@@ -257,7 +273,7 @@ def _apply_W_kernel(
     use_phi: bool,
     d: int,
 ) -> Tensor:
-    """Pure-tensor inner kernel for `GeodeLinearOperator._apply_W` (compatible with `torch.compile`)."""
+    """Pure-tensor eager inner kernel for `GeodeLinearOperator._apply_W`."""
     is_3d = x.ndim == 3
     mask = mask_2d.unsqueeze(-1) if is_3d else mask_2d
     x_act = x * mask
@@ -293,33 +309,248 @@ def _apply_W_kernel(
 
 
 _USE_COMPILED_KERNELS: bool = False
-_COMPILED_SHEAF_KERNEL = None
-_COMPILED_W_KERNEL = None
+_COMPILED_BACKEND: Optional[str] = None
+_COMPILED_ALLOW_CPU: bool = False
+_COMPILED_SHEAF_KERNELS: dict[tuple[int, int, bool, bool, torch.dtype], object] = {}
+_COMPILED_W_KERNELS: dict[tuple[int, bool, torch.dtype], object] = {}
+_SCALAR_FLAG_CACHE: dict[tuple[torch.device, torch.dtype], tuple[Tensor, Tensor]] = {}
 
 
-def set_compiled_kernels(enabled: bool = True) -> bool:
-    """Enable or disable `torch.compile(dynamic=True)` on pure-tensor V-cycle sheaf/smoother kernels.
+def _get_scalar_flags(device: torch.device, dtype: torch.dtype) -> tuple[Tensor, Tensor]:
+    """Return cached 0D `(zero, one)` scalar tensors on `(device, dtype)` for branchless kernels."""
+    key = (device, dtype)
+    pair = _SCALAR_FLAG_CACHE.get(key)
+    if pair is None:
+        pair = (
+            torch.zeros((), dtype=dtype, device=device),
+            torch.ones((), dtype=dtype, device=device),
+        )
+        _SCALAR_FLAG_CACHE[key] = pair
+    return pair
 
-    Returns True if compiled kernels are active, False if running eager (e.g. disabled or no Triton/inductor).
+
+def _clone_fn_with_unique_code(fn, name: str):
+    """Give a closure its own distinct `PyCodeObject` so `torch._dynamo` tracks per-signature
+    cache limits independently instead of sharing one `recompile_limit` across all closures.
     """
-    global _USE_COMPILED_KERNELS, _COMPILED_SHEAF_KERNEL, _COMPILED_W_KERNEL
+    code = fn.__code__
+    rep_kwargs = {"co_name": name}
+    if hasattr(code, "co_qualname"):
+        rep_kwargs["co_qualname"] = name
+    new_code = code.replace(**rep_kwargs)
+    return types.FunctionType(new_code, fn.__globals__, name, fn.__defaults__, fn.__closure__)
+
+
+def _make_compiled_sheaf_true_kernel(d: int, d_e: int, has_j: bool, is_3d: bool, dtype_tag: str):
+    """Build a branch-free true-sheaf kernel specialized to `(d, d_e, has_j, is_3d, dtype)`.
+
+    Separating static structural axes into dedicated `PyCodeObject` closures, packing `(w_par,
+    w_perp, w_rot)` into one `(3, E)` tensor (preventing Dynamo duplicate-tensor aliasing guards),
+    and passing `mass_scale` / `aniso_scale` as 0D tensors guarantees zero `recompile_limit` hits.
+    """
+    dim_tag = "3d" if is_3d else "2d"
+    if has_j:
+        def _sheaf_j(
+            v: Tensor,
+            mask_2d: Tensor,
+            P_active: Tensor,
+            M_tilde: Tensor,
+            D_inv_sqrt: Tensor,
+            edge_W_sqrt_hat: Tensor,
+            src: Tensor,
+            dst: Tensor,
+            e_hat: Tensor,
+            J_src: Tensor,
+            J_dst: Tensor,
+            w_edge: Tensor,
+            sp_m: Tensor,
+            mass_scale: Tensor,
+            aniso_scale: Tensor,
+        ) -> Tensor:
+            mask = mask_2d.unsqueeze(-1) if is_3d else mask_2d
+            v_act = _bmv(P_active, v * mask)
+            out = _bmv(M_tilde, v_act) * mass_scale
+            u_phys = _bmv(D_inv_sqrt, v_act)
+            b_v = _bmv(J_src, u_phys[src]) - _bmv(J_dst, u_phys[dst])
+            y_e = _bmv(edge_W_sqrt_hat, b_v)
+
+            wp = w_edge[0].unsqueeze(-1).unsqueeze(-1) if is_3d else w_edge[0].unsqueeze(-1)
+            wt = w_edge[1].unsqueeze(-1).unsqueeze(-1) if is_3d else w_edge[1].unsqueeze(-1)
+            eh = e_hat.unsqueeze(-1) if is_3d else e_hat
+            sp_v = (sp_m.unsqueeze(-1) if is_3d else sp_m) * aniso_scale
+            y_pol = y_e if d_e == 3 else y_e[:, :3]
+            y_par = (y_pol * eh).sum(dim=1, keepdim=True) * eh
+            y_perp = y_pol - y_par
+            my_pol = sp_v * (wp * y_par + wt * y_perp) + (1.0 - sp_v) * (wp * y_pol)
+            if d_e > 3:
+                wr = w_edge[2].unsqueeze(-1).unsqueeze(-1) if is_3d else w_edge[2].unsqueeze(-1)
+                my_e = torch.cat([my_pol, wr * y_e[:, 3:]], dim=1)
+            else:
+                my_e = my_pol
+
+            z_e = _bmv(edge_W_sqrt_hat, my_e)
+            c_src = _bmv(J_src.transpose(-1, -2), z_e)
+            c_dst = _bmv(J_dst.transpose(-1, -2), z_e)
+            out_shape = (v.shape[0], d, z_e.shape[2]) if is_3d else (v.shape[0], d)
+            lap_raw = torch.zeros(out_shape, dtype=z_e.dtype, device=z_e.device)
+            lap_raw = lap_raw.index_add(0, src, c_src).index_add(0, dst, -c_dst)
+            lap = _bmv(D_inv_sqrt, lap_raw)
+            return _bmv(P_active, (out + lap) * mask)
+
+        return _clone_fn_with_unique_code(_sheaf_j, f"_sheaf_j_d{d}_de{d_e}_{dim_tag}_{dtype_tag}")
+
+    def _sheaf_noj(
+        v: Tensor,
+        mask_2d: Tensor,
+        P_active: Tensor,
+        M_tilde: Tensor,
+        D_inv_sqrt: Tensor,
+        edge_W_sqrt_hat: Tensor,
+        src: Tensor,
+        dst: Tensor,
+        e_hat: Tensor,
+        w_edge: Tensor,
+        sp_m: Tensor,
+        mass_scale: Tensor,
+        aniso_scale: Tensor,
+    ) -> Tensor:
+        mask = mask_2d.unsqueeze(-1) if is_3d else mask_2d
+        v_act = _bmv(P_active, v * mask)
+        out = _bmv(M_tilde, v_act) * mass_scale
+        u_phys = _bmv(D_inv_sqrt, v_act)
+        b_v = u_phys[src] - u_phys[dst]
+        y_e = _bmv(edge_W_sqrt_hat, b_v)
+
+        wp = w_edge[0].unsqueeze(-1).unsqueeze(-1) if is_3d else w_edge[0].unsqueeze(-1)
+        wt = w_edge[1].unsqueeze(-1).unsqueeze(-1) if is_3d else w_edge[1].unsqueeze(-1)
+        eh = e_hat.unsqueeze(-1) if is_3d else e_hat
+        sp_v = (sp_m.unsqueeze(-1) if is_3d else sp_m) * aniso_scale
+        y_pol = y_e if d_e == 3 else y_e[:, :3]
+        y_par = (y_pol * eh).sum(dim=1, keepdim=True) * eh
+        y_perp = y_pol - y_par
+        my_pol = sp_v * (wp * y_par + wt * y_perp) + (1.0 - sp_v) * (wp * y_pol)
+        if d_e > 3:
+            wr = w_edge[2].unsqueeze(-1).unsqueeze(-1) if is_3d else w_edge[2].unsqueeze(-1)
+            my_e = torch.cat([my_pol, wr * y_e[:, 3:]], dim=1)
+        else:
+            my_e = my_pol
+
+        z_e = _bmv(edge_W_sqrt_hat, my_e)
+        out_shape = (v.shape[0], d, z_e.shape[2]) if is_3d else (v.shape[0], d)
+        lap_raw = torch.zeros(out_shape, dtype=z_e.dtype, device=z_e.device)
+        lap_raw = lap_raw.index_add(0, src, z_e).index_add(0, dst, -z_e)
+        lap = _bmv(D_inv_sqrt, lap_raw)
+        return _bmv(P_active, (out + lap) * mask)
+
+    return _clone_fn_with_unique_code(_sheaf_noj, f"_sheaf_noj_d{d}_de{d_e}_{dim_tag}_{dtype_tag}")
+
+
+def _make_compiled_W_phi_kernel(d: int, is_3d: bool, dtype_tag: str):
+    """Build a branch-free phi-gated smoother W kernel specialized to `(d, is_3d, dtype)`."""
+    dim_tag = "3d" if is_3d else "2d"
+    if d == 3:
+        def _w3(
+            x: Tensor,
+            mask_2d: Tensor,
+            P_active: Tensor,
+            M_tilde: Tensor,
+            Phi_blocks: Tensor,
+            omega_pol: Tensor,
+            omega_mass: Tensor,
+        ) -> Tensor:
+            mask = mask_2d.unsqueeze(-1) if is_3d else mask_2d
+            x_act = _bmv(P_active, x * mask)
+            w_pol = omega_pol.unsqueeze(-1).unsqueeze(-1) if is_3d else omega_pol.unsqueeze(-1)
+            w_mass = omega_mass.unsqueeze(-1).unsqueeze(-1) if is_3d else omega_mass.unsqueeze(-1)
+            out = (w_pol * _bmv(Phi_blocks, x_act) + w_mass * _bmv(M_tilde, x_act)) * mask
+            return _bmv(P_active, out)
+
+        return _clone_fn_with_unique_code(_w3, f"_w_d3_{dim_tag}_{dtype_tag}")
+
+    def _w6(
+        x: Tensor,
+        mask_2d: Tensor,
+        P_active: Tensor,
+        M_tilde: Tensor,
+        Phi_s: Tensor,
+        omega_pol: Tensor,
+        omega_rot: Tensor,
+        omega_mass: Tensor,
+    ) -> Tensor:
+        mask = mask_2d.unsqueeze(-1) if is_3d else mask_2d
+        x_act = _bmv(P_active, x * mask)
+        w_pol = omega_pol.unsqueeze(-1).unsqueeze(-1) if is_3d else omega_pol.unsqueeze(-1)
+        w_rot = omega_rot.unsqueeze(-1).unsqueeze(-1) if is_3d else omega_rot.unsqueeze(-1)
+        w_mass = omega_mass.unsqueeze(-1).unsqueeze(-1) if is_3d else omega_mass.unsqueeze(-1)
+        m_part = w_mass * _bmv(M_tilde, x_act)
+        z = _bmv(Phi_s, x_act)
+        z_sc = torch.cat([w_pol * z[:, :3], w_rot * z[:, 3:]], dim=1)
+        p_part = _bmv(Phi_s, z_sc)
+        return _bmv(P_active, (p_part + m_part) * mask)
+
+    return _clone_fn_with_unique_code(_w6, f"_w_d{d}_{dim_tag}_{dtype_tag}")
+
+
+def _get_compiled_sheaf_kernel(d: int, d_e: int, has_j: bool, is_3d: bool, dtype: torch.dtype):
+    key = (d, d_e, has_j, is_3d, dtype)
+    fn = _COMPILED_SHEAF_KERNELS.get(key)
+    if fn is None:
+        dtype_tag = str(dtype).split(".")[-1]
+        raw = _make_compiled_sheaf_true_kernel(d, d_e, has_j, is_3d, dtype_tag)
+        try:
+            kwargs = {"dynamic": True}
+            if _COMPILED_BACKEND is not None:
+                kwargs["backend"] = _COMPILED_BACKEND
+            fn = torch.compile(raw, **kwargs)
+        except Exception:
+            fn = raw
+        _COMPILED_SHEAF_KERNELS[key] = fn
+    return fn
+
+
+def _get_compiled_W_kernel(d: int, is_3d: bool, dtype: torch.dtype):
+    key = (d, is_3d, dtype)
+    fn = _COMPILED_W_KERNELS.get(key)
+    if fn is None:
+        dtype_tag = str(dtype).split(".")[-1]
+        raw = _make_compiled_W_phi_kernel(d, is_3d, dtype_tag)
+        try:
+            kwargs = {"dynamic": True}
+            if _COMPILED_BACKEND is not None:
+                kwargs["backend"] = _COMPILED_BACKEND
+            fn = torch.compile(raw, **kwargs)
+        except Exception:
+            fn = raw
+        _COMPILED_W_KERNELS[key] = fn
+    return fn
+
+
+def set_compiled_kernels(
+    enabled: bool = True,
+    *,
+    backend: Optional[str] = None,
+    allow_cpu: bool = False,
+) -> bool:
+    """Enable or disable per-signature `torch.compile(dynamic=True)` on V-cycle sheaf/smoother kernels.
+
+    Each static structural signature (`(d, d_e, has_j, is_3d, dtype)` for sheaf and `(d, is_3d, dtype)`
+    for smoother `W`) compiles its own branch-free closure with a unique `PyCodeObject` so Dynamo
+    never hits `recompile_limit`. Returns True if compiled kernels are active, False if eager.
+    """
+    global _USE_COMPILED_KERNELS, _COMPILED_BACKEND, _COMPILED_ALLOW_CPU
     if not enabled:
         _USE_COMPILED_KERNELS = False
         return False
-    if _COMPILED_SHEAF_KERNEL is not None and _COMPILED_W_KERNEL is not None:
-        _USE_COMPILED_KERNELS = True
-        return True
     if not hasattr(torch, "compile"):
         _USE_COMPILED_KERNELS = False
         return False
-    try:
-        _COMPILED_SHEAF_KERNEL = torch.compile(_surrogate_sheaf_kernel, dynamic=True)
-        _COMPILED_W_KERNEL = torch.compile(_apply_W_kernel, dynamic=True)
-        _USE_COMPILED_KERNELS = True
-        return True
-    except Exception:
-        _USE_COMPILED_KERNELS = False
-        return False
+    if backend != _COMPILED_BACKEND:
+        _COMPILED_SHEAF_KERNELS.clear()
+        _COMPILED_W_KERNELS.clear()
+        _COMPILED_BACKEND = backend
+    _COMPILED_ALLOW_CPU = bool(allow_cpu)
+    _USE_COMPILED_KERNELS = True
+    return True
 
 
 def _apply_surrogate_sheaf_op(
@@ -383,8 +614,79 @@ def _apply_surrogate_sheaf_op(
         )
         sp_m = is_spatial.unsqueeze(-1).to(v.dtype)
 
-    fn = _COMPILED_SHEAF_KERNEL if (_USE_COMPILED_KERNELS and _COMPILED_SHEAF_KERNEL is not None and v.is_cuda) else _surrogate_sheaf_kernel
-    return fn(
+    if (
+        _USE_COMPILED_KERNELS
+        and (v.is_cuda or _COMPILED_ALLOW_CPU)
+        and use_true_sheaf
+        and level.P_active is not None
+        and level.M_tilde is not None
+        and level.D_inv_sqrt is not None
+        and level.edge_W_sqrt_hat is not None
+    ):
+        has_j = (edges.J_src is not None) and (edges.J_dst is not None)
+        is_3d = v.ndim == 3
+        d_e = int(level.edge_W_sqrt_hat.shape[-1])
+        sp_arg = (
+            sp_m
+            if sp_m is not None
+            else (
+                edge_sp_mask
+                if (edge_sp_mask is not None and edge_sp_mask.dtype == v.dtype)
+                else torch.zeros((edges.num_edges, 1), dtype=v.dtype, device=v.device)
+            )
+        )
+        zero_s, one_s = _get_scalar_flags(v.device, v.dtype)
+        mass_scale = one_s if include_mass else zero_s
+        aniso_scale = one_s if do_aniso else zero_s
+        w_edge = torch.stack([w_par, w_perp, w_rot], dim=0)
+        v_c = v.contiguous()
+        src_c = edges.src.contiguous()
+        dst_c = edges.dst.contiguous()
+        e_hat_c = e_hat.contiguous()
+        sp_c = sp_arg.contiguous()
+        fn = _get_compiled_sheaf_kernel(level.dof_dim, d_e, has_j, is_3d, v.dtype)
+        if has_j:
+            assert edges.J_src is not None and edges.J_dst is not None
+            J_src_c = edges.J_src.contiguous()
+            J_dst_c = (
+                edges.J_dst.clone()
+                if (edges.J_dst is edges.J_src or edges.J_dst.data_ptr() == edges.J_src.data_ptr())
+                else edges.J_dst.contiguous()
+            )
+            return fn(
+                v_c,
+                mask_2d,
+                level.P_active,
+                level.M_tilde,
+                level.D_inv_sqrt,
+                level.edge_W_sqrt_hat,
+                src_c,
+                dst_c,
+                e_hat_c,
+                J_src_c,
+                J_dst_c,
+                w_edge,
+                sp_c,
+                mass_scale,
+                aniso_scale,
+            )
+        return fn(
+            v_c,
+            mask_2d,
+            level.P_active,
+            level.M_tilde,
+            level.D_inv_sqrt,
+            level.edge_W_sqrt_hat,
+            src_c,
+            dst_c,
+            e_hat_c,
+            w_edge,
+            sp_c,
+            mass_scale,
+            aniso_scale,
+        )
+
+    return _surrogate_sheaf_kernel(
         v,
         mask_2d,
         level.P_active,
@@ -778,8 +1080,38 @@ class GeodeLinearOperator:
             else lvl.free_mask.unsqueeze(-1).to(x.dtype)
         )
         use_phi = cfg.use_phi_gating and (lvl.M_tilde is not None) and (lvl.Phi_blocks is not None)
-        fn = _COMPILED_W_KERNEL if (_USE_COMPILED_KERNELS and _COMPILED_W_KERNEL is not None and x.is_cuda) else _apply_W_kernel
-        return fn(
+        if (
+            _USE_COMPILED_KERNELS
+            and (x.is_cuda or _COMPILED_ALLOW_CPU)
+            and use_phi
+            and lvl.P_active is not None
+            and lvl.M_tilde is not None
+            and lvl.Phi_blocks is not None
+        ):
+            fn = _get_compiled_W_kernel(lvl.dof_dim, x.ndim == 3, x.dtype)
+            x_c = x.contiguous()
+            if lvl.dof_dim == 3:
+                return fn(
+                    x_c,
+                    mask_2d,
+                    lvl.P_active,
+                    lvl.M_tilde,
+                    lvl.Phi_blocks,
+                    cache.omega_pol,
+                    cache.omega_mass,
+                )
+            Phi_s = lvl.Phi_sqrt if lvl.Phi_sqrt is not None else lvl.Phi_blocks
+            return fn(
+                x_c,
+                mask_2d,
+                lvl.P_active,
+                lvl.M_tilde,
+                Phi_s,
+                cache.omega_pol,
+                cache.omega_rot,
+                cache.omega_mass,
+            )
+        return _apply_W_kernel(
             x,
             mask_2d,
             lvl.P_active,
@@ -849,6 +1181,7 @@ class GeodeLinearOperator:
             use_true_sheaf=self.solver.cfg.use_true_sheaf,
             include_mass=False,
             free_mask_f=cache.free_mask_f,
+            edge_sp_mask=cache.edge_sp_mask,
             has_aniso_spatial=False,
         )
         out = (x_act - lap) * mask
@@ -902,7 +1235,7 @@ class GeodeLinearOperator:
                 v_f = v_f.unsqueeze(-1)
             v_pad = torch.zeros((B * N_f_max, lvl.dof_dim, K), dtype=torch.float64, device=v_act.device)
             v_pad = v_pad.index_copy(0, slot_idx, v_f)
-            sol_pad = torch.cholesky_solve(
+            sol_pad = _cholesky_solve_safe(
                 v_pad.reshape(B, N_f_max * lvl.dof_dim, K), cache.coarsest_chol
             ).reshape(B * N_f_max, lvl.dof_dim, K)
             sol_f = sol_pad[slot_idx].to(v_act.dtype)
@@ -913,13 +1246,13 @@ class GeodeLinearOperator:
         elif cache.coarsest_free_idx is not None:
             f_idx = cache.coarsest_free_idx
             v64 = v_act[f_idx].to(torch.float64).reshape(-1, K)
-            sol_f = torch.cholesky_solve(v64, cache.coarsest_chol)
+            sol_f = _cholesky_solve_safe(v64, cache.coarsest_chol)
             sol_f = sol_f.reshape(-1, lvl.dof_dim, K) if is_3d else sol_f.reshape(-1, lvl.dof_dim)
             sol = torch.zeros_like(v_act)
             sol = sol.index_copy(0, f_idx, sol_f.to(v_act.dtype))
         else:
             v64 = v_act.to(torch.float64).reshape(-1, K)
-            sol = torch.cholesky_solve(v64, cache.coarsest_chol).reshape_as(v_act).to(v_act.dtype)
+            sol = _cholesky_solve_safe(v64, cache.coarsest_chol).reshape_as(v_act).to(v_act.dtype)
         out = sol * mask
         if lvl.P_active is not None:
             out = self._bmv(lvl.P_active, out)
@@ -1614,6 +1947,9 @@ class GeodeSolver(nn.Module):
                 & (dir_norm_c > 0.25)
             ).unsqueeze(-1).to(dtype)
             has_aniso_spatial = True
+        elif edges_c.num_edges > 0:
+            edge_sp_mask = torch.zeros((edges_c.num_edges, 1), dtype=dtype, device=device)
+            has_aniso_spatial = False
         else:
             edge_sp_mask = None
             has_aniso_spatial = False

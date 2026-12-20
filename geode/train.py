@@ -1598,6 +1598,8 @@ def train_geode(
     """Train GEODE 0002 unsupervised via Decoupled Spectral Operator-Fusion + 14-Domain Curriculum."""
     cfg = cfg or TrainConfig()
     device = torch.device(cfg.device)
+    if device.type == "cuda":
+        _ensure_safe_cuda_linalg_backend(device)
     solver.to(device)
     solver.train()
 
@@ -1904,8 +1906,34 @@ def train_geode(
     return history
 
 
-def configure_kaggle_runtime(num_workers: int = 1) -> dict[str, int]:
-    """Configure CPU thread pinning for Kaggle T4 x2 (4 vCPU Xeon) to prevent OpenMP oversubscription.
+def _ensure_safe_cuda_linalg_backend(device: Optional[torch.device] = None) -> str:
+    """Prefer cuSOLVER over MAGMA on CUDA to avoid missing `sm_75` (Tesla T4) MAGMA kernels.
+
+    In CUDA 12.8+/13.0 PyTorch wheels on Kaggle T4 x2, MAGMA lacks `sm_75` device images for
+    certain `torch.linalg` kernels (`cudaErrorNoKernelImageForDevice`), whereas cuSOLVER and
+    cuBLAS retain full Turing support. Setting both `TORCH_LINALG_PREFER_CUSOLVER=1` (inherited
+    by child GPU workers) and `torch.backends.cuda.preferred_linalg_library('cusolver')` provides
+    defense in depth alongside our cuBLAS `solve_triangular` coarsest solve.
+    """
+    os.environ.setdefault("TORCH_LINALG_PREFER_CUSOLVER", "1")
+    if device is not None and device.type != "cuda":
+        return "cpu"
+    if not torch.cuda.is_available():
+        return "cpu"
+    try:
+        if hasattr(torch.backends, "cuda") and hasattr(
+            torch.backends.cuda, "preferred_linalg_library"
+        ):
+            torch.backends.cuda.preferred_linalg_library("cusolver")
+            lib = torch.backends.cuda.preferred_linalg_library()
+            return getattr(lib, "name", str(lib)).lower()
+    except Exception:
+        pass
+    return "default"
+
+
+def configure_kaggle_runtime(num_workers: int = 1) -> dict[str, int | str]:
+    """Configure CPU thread pinning and safe CUDA linalg backend for Kaggle T4 x2 (4 vCPU Xeon).
 
     When running 2 concurrent GPU worker processes (e.g. Pro on cuda:0 + Core/Nano co-training on cuda:1),
     pinning each process to 2 intra-op threads and 1 inter-op thread eliminates 8-thread spin contention
@@ -1921,7 +1949,13 @@ def configure_kaggle_runtime(num_workers: int = 1) -> dict[str, int]:
         torch.set_num_interop_threads(1)
     except RuntimeError:
         pass
-    return {"cpu_count": cpu_cnt, "num_workers": workers, "torch_threads": threads}
+    linalg_backend = _ensure_safe_cuda_linalg_backend()
+    return {
+        "cpu_count": cpu_cnt,
+        "num_workers": workers,
+        "torch_threads": threads,
+        "linalg_backend": linalg_backend,
+    }
 
 
 def _make_geode_optimizer(
@@ -1995,6 +2029,8 @@ def train_geode_multi_tier(
 
     cfg = cfg or TrainConfig()
     device = torch.device(cfg.device)
+    if device.type == "cuda":
+        _ensure_safe_cuda_linalg_backend(device)
     tier_names = list(solvers.keys())
     lead_name = tier_names[0]
     lead_solver = solvers[lead_name]

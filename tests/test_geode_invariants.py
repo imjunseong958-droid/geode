@@ -1920,3 +1920,176 @@ def test_multi_model_benchmark_suite_shared_baselines(tmp_path):
     asc = format_multi_model_ascii(payload)
     assert "GEODE 0002 Lineup Summary" in md and "VanillaNeDO" not in md
     assert "GEODE 0002 Multi-Tier Benchmark Summary" in asc
+
+
+def test_cholesky_solve_safe_exactness_and_no_cholesky_solve_call(monkeypatch):
+    """Verify _cholesky_solve_safe matches torch.cholesky_solve to FP64 precision (forward + backward)
+    and that single-graph and B=4 Super-Graph coarsest solves never invoke torch.cholesky_solve
+    (avoiding CUDA MAGMA sm_75 kernel image errors on Tesla T4)."""
+    import os
+    import random
+    from geode.model import _cholesky_solve_safe
+    from geode.sheaf import hierarchy_batch_signature
+    from geode.train import (
+        _ensure_safe_cuda_linalg_backend,
+        _eval_supergraph_spectral_loss,
+        _prepare_supergraph_spectral_context,
+        _sample_procedural_scene,
+        configure_kaggle_runtime,
+    )
+
+    torch.manual_seed(123)
+    for shape_prefix, M in (((), 24), ((4,), 36)):
+        for K in (1, 2):
+            A_raw = torch.randn((*shape_prefix, M, M), dtype=torch.float64)
+            A = A_raw @ A_raw.transpose(-1, -2) + 0.5 * torch.eye(M, dtype=torch.float64)
+            L_ref = torch.linalg.cholesky(A).detach().requires_grad_(True)
+            rhs_ref = torch.randn((*shape_prefix, M, K), dtype=torch.float64, requires_grad=True)
+            sol_ref = torch.cholesky_solve(rhs_ref, L_ref)
+            (sol_ref.pow(2).sum()).backward()
+
+            L_safe = L_ref.detach().clone().requires_grad_(True)
+            rhs_safe = rhs_ref.detach().clone().requires_grad_(True)
+            sol_safe = _cholesky_solve_safe(rhs_safe, L_safe)
+            (sol_safe.pow(2).sum()).backward()
+
+            assert (sol_safe - sol_ref).abs().max().item() < 1e-12
+            assert L_safe.grad is not None and L_ref.grad is not None
+            assert rhs_safe.grad is not None and rhs_ref.grad is not None
+            assert (L_safe.grad - L_ref.grad).abs().max().item() < 1e-11
+            assert (rhs_safe.grad - rhs_ref.grad).abs().max().item() < 1e-11
+
+    # Verify runtime helper sets cuSOLVER env preference safely on CPU
+    rt = configure_kaggle_runtime(num_workers=2)
+    assert "linalg_backend" in rt
+    assert _ensure_safe_cuda_linalg_backend(torch.device("cpu")) == "cpu"
+    assert os.environ.get("TORCH_LINALG_PREFER_CUSOLVER") == "1"
+
+    # Forbid torch.cholesky_solve globally and run single-graph + B=4 Super-Graph forward/backward
+    def _forbid_cholesky_solve(*args, **kwargs):
+        raise RuntimeError("torch.cholesky_solve must not be called (MAGMA sm_75 hazard)")
+
+    monkeypatch.setattr(torch, "cholesky_solve", _forbid_cholesky_solve)
+
+    solver = GeodeSolver(GeodeConfig.core())
+    rng = random.Random(29)
+    buckets: dict[tuple, list] = {}
+    for _ in range(28):
+        ent = _sample_procedural_scene(0, rng, torch.device("cpu"), 3)
+        buckets.setdefault(hierarchy_batch_signature(ent.hierarchy), []).append(ent)
+    big_bucket = max(buckets.values(), key=len)[:4]
+    assert len(big_bucket) >= 2
+
+    # Single-graph 2D + 3D coarsest solve
+    e0 = big_bucket[0]
+    op0, _, _ = solver.build_operator(e0.graph, e0.hierarchy)
+    assert op0.caches[-1].coarsest_chol is not None
+    v2 = torch.randn((e0.hierarchy.levels[0].num_nodes, e0.hierarchy.levels[0].dof_dim))
+    v3 = torch.randn((e0.hierarchy.levels[0].num_nodes, e0.hierarchy.levels[0].dof_dim, 2))
+    assert torch.isfinite(op0.apply_whitened(v2)).all()
+    assert torch.isfinite(op0.apply_whitened(v3)).all()
+
+    # Batched Disjoint-Union Super-Graph coarsest solve + backward
+    items = [(e.scene, e.state, e.graph, e.hierarchy) for e in big_bucket]
+    ctx = _prepare_supergraph_spectral_context(items, random.Random(7), pcg_unroll_iters=4)
+    solver.zero_grad()
+    lp, lpcg, _ = _eval_supergraph_spectral_loss(solver, ctx, pcg_unroll_iters=4)
+    (lp + lpcg).backward()
+    assert torch.isfinite(lp) and torch.isfinite(lpcg)
+
+
+def test_compiled_kernels_per_signature_exactness_and_zero_recompile_limit():
+    """Verify per-signature torch.compile(dynamic=True) sheaf & W kernels match eager forward+backward
+    across mixed d=3/6, J=None/Tensor (including aliased J_src is J_dst), stride-2 edge indices,
+    and 2D no_grad + 3D grad calls without ever hitting Dynamo's config.recompile_limit."""
+    import torch._dynamo
+    from geode.model import set_compiled_kernels
+
+    torch.manual_seed(41)
+    torch._dynamo.reset()
+    torch._dynamo.utils.counters.clear()
+
+    scenes = [
+        make_cloth_scene(grid_n=5, layers=1, stiffness_mu=1e3, stiffness_lam=3e3, with_sphere=False),
+        make_3d_bending_bar_scene(nx=6, ny=2, nz=2),
+        make_coupled_multiphysics_scene(cloth_n=4, rigid_mass=20.0),
+    ]
+    built = []
+    for sc, st in scenes:
+        g = sc.build_sheaf_graph(st)
+        h = build_amg_hierarchy(g, num_levels=3)
+        built.append((g, h))
+
+    # Exercise stride-2 non-contiguous edge indices (as produced by pair-array slicing)
+    g_stride, h_stride = built[0]
+    for lvl in h_stride.levels:
+        if lvl.edges.num_edges > 0:
+            pairs = torch.stack([lvl.edges.src, lvl.edges.dst], dim=-1).contiguous()
+            lvl.edges.src = pairs[:, 0]
+            lvl.edges.dst = pairs[:, 1]
+            assert lvl.edges.dst.stride(0) == 2
+
+    solver = GeodeSolver(GeodeConfig.core())
+    with torch.no_grad():
+        for p in solver.parameters():
+            p.add_(0.02 * torch.randn_like(p))
+
+    inputs = [
+        (
+            torch.randn((h.levels[0].num_nodes, h.levels[0].dof_dim)),
+            torch.randn((h.levels[0].num_nodes, h.levels[0].dof_dim, 2)),
+        )
+        for _, h in built
+    ]
+
+    # Eager reference (2D no_grad + 3D grad with backward)
+    set_compiled_kernels(False)
+    eager_2d = []
+    eager_3d = []
+    solver.zero_grad()
+    eager_loss = torch.zeros(())
+    for (g, h), (v2, v3) in zip(built, inputs):
+        with torch.no_grad():
+            op_ng, _, _ = solver.build_operator(g, h)
+            eager_2d.append(op_ng.apply_whitened(v2))
+        op, _, _ = solver.build_operator(g, h)
+        z3 = op.apply_whitened(v3)
+        eager_3d.append(z3.detach())
+        eager_loss = eager_loss + z3.pow(2).mean()
+    eager_loss.backward()
+    g_eager = {k: p.grad.clone() for k, p in solver.named_parameters() if p.grad is not None}
+
+    # Compiled execution with aot_eager on CPU
+    try:
+        assert set_compiled_kernels(True, backend="aot_eager", allow_cpu=True)
+        comp_2d = []
+        comp_3d = []
+        solver.zero_grad()
+        comp_loss = torch.zeros(())
+        for (g, h), (v2, v3) in zip(built, inputs):
+            with torch.no_grad():
+                op_ng, _, _ = solver.build_operator(g, h)
+                comp_2d.append(op_ng.apply_whitened(v2))
+            op, _, _ = solver.build_operator(g, h)
+            z3 = op.apply_whitened(v3)
+            comp_3d.append(z3.detach())
+            comp_loss = comp_loss + z3.pow(2).mean()
+        comp_loss.backward()
+        g_comp = {k: p.grad.clone() for k, p in solver.named_parameters() if p.grad is not None}
+    finally:
+        set_compiled_kernels(False)
+
+    for z_e, z_c in zip(eager_2d, comp_2d):
+        assert (z_e - z_c).abs().max().item() < 1e-5
+    for z_e, z_c in zip(eager_3d, comp_3d):
+        assert (z_e - z_c).abs().max().item() < 1e-5
+    max_rel_g = max(
+        (g_eager[k] - g_comp[k]).abs().max().item() / max(g_eager[k].abs().max().item(), 1.0)
+        for k in g_eager
+    )
+    assert max_rel_g < 1e-4
+
+    unimpl = dict(torch._dynamo.utils.counters.get("unimplemented", {}))
+    assert not any("recompile_limit" in k or "recompile limit" in k.lower() for k in unimpl), (
+        f"Unexpected Dynamo recompile_limit hit: {unimpl}"
+    )
