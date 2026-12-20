@@ -41,8 +41,9 @@ from torch import Tensor
 
 from geode.baselines import (
     VanillaNedoBaseline,
-    benchmark_linear_pcg,
-    benchmark_saddle_minres,
+    _build_solver_hierarchy,
+    _minres_solve,
+    _pcg_solve,
 )
 from geode.model import GeodeLinearOperator, GeodeSolver, GeodeStepState
 from geode.physics import (
@@ -844,10 +845,14 @@ def _sgs_flux_loss(
 
 
 def _build_validation_suite(
+    solver: GeodeSolver,
     device: torch.device,
-) -> tuple[list[tuple[str, UnifiedScene, UnifiedState]], list[tuple[str, SaddlePointProblem]]]:
-    """Fixed deterministic multi-domain validation suite for non-regressing Head-1 checkpoint selection."""
-    pcg_cases: list[tuple[str, UnifiedScene, UnifiedState]] = [
+) -> tuple[
+    list[tuple[str, UnifiedScene, UnifiedState, SheafGraph, AmgHierarchy, Tensor, Tensor]],
+    list[tuple[str, SaddlePointProblem, AmgHierarchy, AmgHierarchy, Tensor, Tensor, Tensor, Tensor]],
+]:
+    """Fixed deterministic multi-domain validation suite (pre-built graphs & AMG hierarchies)."""
+    raw_pcg: list[tuple[str, UnifiedScene, UnifiedState]] = [
         (
             "cloth_100k",
             *make_cloth_scene(
@@ -871,41 +876,108 @@ def _build_validation_suite(
             *make_multiphase_variable_density_scene(nx=5, ny=5, nz=5, seed=77, device=device),
         ),
     ]
-    saddle_cases: list[tuple[str, SaddlePointProblem]] = [
+    pcg_cases: list[tuple[str, UnifiedScene, UnifiedState, SheafGraph, AmgHierarchy, Tensor, Tensor]] = []
+    for name, sc, st in raw_pcg:
+        with torch.enable_grad():
+            _, g0 = sc.energy_and_grad(st)
+        graph = sc.build_sheaf_graph(st)
+        hier = _build_solver_hierarchy(solver, graph)
+        lane = stalk_lane_mask(sc.fiber_kind, sc.free_mask, st.x.dtype)
+        rhs = (-g0.detach()) * lane
+        if graph.nullspace_zero_mean is not None and graph.nullspace_zero_mean.any():
+            zm = graph.nullspace_zero_mean & graph.free_mask
+            if zm.any():
+                rhs = rhs.clone()
+                rhs[zm, 0] = rhs[zm, 0] - rhs[zm, 0].mean()
+        pcg_cases.append((name, sc, st.detach(), graph, hier, rhs.detach(), lane))
+
+    prob = make_monolithic_fsi_saddle_scene(
+        nx=4, ny=4, nz=4, plate_n=3, rho_fluid=100.0, rho_solid=1.0, seed=77, device=device
+    )
+    p_hier = _build_solver_hierarchy(solver, prob.primal_graph)
+    d_hier = _build_solver_hierarchy(solver, prob.dual_graph)
+    lane_u = prob.lane_u()
+    lane_p = prob.lane_p()
+    saddle_cases = [
         (
             "saddle_fsi_100x",
-            make_monolithic_fsi_saddle_scene(
-                nx=4, ny=4, nz=4, plate_n=3, rho_fluid=100.0, rho_solid=1.0, seed=77, device=device
-            ),
-        ),
+            prob,
+            p_hier,
+            d_hier,
+            (prob.f_rhs * lane_u).detach(),
+            (prob.g_rhs * lane_p).detach(),
+            lane_u,
+            lane_p,
+        )
     ]
     return pcg_cases, saddle_cases
 
 
 def _evaluate_validation_suite(
     solver: GeodeSolver,
-    val_suite: tuple[list[tuple[str, UnifiedScene, UnifiedState]], list[tuple[str, SaddlePointProblem]]],
+    val_suite: tuple[
+        list[tuple[str, UnifiedScene, UnifiedState, SheafGraph, AmgHierarchy, Tensor, Tensor]],
+        list[tuple[str, SaddlePointProblem, AmgHierarchy, AmgHierarchy, Tensor, Tensor, Tensor, Tensor]],
+    ],
 ) -> tuple[float, dict[str, int]]:
-    """Return geometric mean Krylov iteration count across the fixed validation suite."""
+    """Return geometric mean GEODE Krylov iteration count across the fixed validation suite."""
     was_training = solver.training
     solver.eval()
     pcg_cases, saddle_cases = val_suite
     iters_map: dict[str, int] = {}
     log_sum = 0.0
     count = 0
-    with torch.no_grad():
-        for name, sc, st in pcg_cases:
-            res = benchmark_linear_pcg(solver, sc, st, max_iters=160, tol=1e-6)
-            it = max(int(res["geode_iters"]), 1)
-            iters_map[name] = it
-            log_sum += math.log(float(it))
-            count += 1
-        for name, prob in saddle_cases:
-            res = benchmark_saddle_minres(solver, prob, max_iters=180, tol=1e-6)
-            it = max(int(res["geode_iters"]), 1)
-            iters_map[name] = it
-            log_sum += math.log(float(it))
-            count += 1
+
+    for name, sc, st, graph, hier, rhs, lane in pcg_cases:
+        with torch.no_grad():
+            op, _, _ = solver.build_operator(graph, hier)
+        with torch.enable_grad():
+            dq_h = torch.zeros_like(st.x, requires_grad=True)
+            e_h = sc.energy(st, dq_tangent=dq_h)
+            (g_h,) = torch.autograd.grad(e_h, dq_h, create_graph=True)
+            g_h = g_h * lane
+
+            def matvec(v: Tensor) -> Tensor:
+                v_free = v.detach() * lane
+                (hv,) = torch.autograd.grad((g_h * v_free).sum(), dq_h, retain_graph=True)
+                return (hv * lane).detach() + 1e-6 * v_free
+
+            def precond(r: Tensor) -> Tensor:
+                with torch.no_grad():
+                    return op.apply_physical(r)
+
+            _, it_geo, _ = _pcg_solve(
+                matvec, rhs, precond, sc.free_mask, max_iters=160, tol=1e-6, lane_mask=lane
+            )
+        it = max(int(it_geo), 1)
+        iters_map[name] = it
+        log_sum += math.log(float(it))
+        count += 1
+
+    for name, prob, p_hier, d_hier, rhs_u, rhs_p, lane_u, lane_p in saddle_cases:
+        with torch.no_grad():
+            saddle_op = solver.build_saddle_point_operator(
+                prob.primal_graph, p_hier, -rhs_u, prob.dual_graph, d_hier, -rhs_p
+            )
+
+        def matvec_sad(u: Tensor, p: Tensor) -> tuple[Tensor, Tensor]:
+            with torch.enable_grad():
+                ku, kp = prob.matvec(u.detach(), p.detach())
+                return ku.detach(), kp.detach()
+
+        def precond_sad(ru: Tensor, rp: Tensor) -> tuple[Tensor, Tensor]:
+            with torch.no_grad():
+                zu, zp = saddle_op.apply_physical(ru, rp)
+                return zu * lane_u, zp * lane_p
+
+        _, _, it_geo, _ = _minres_solve(
+            matvec_sad, rhs_u, rhs_p, precond_sad, max_iters=180, tol=1e-6
+        )
+        it = max(int(it_geo), 1)
+        iters_map[name] = it
+        log_sum += math.log(float(it))
+        count += 1
+
     if was_training:
         solver.train()
     gmean = math.exp(log_sum / float(max(count, 1)))
@@ -984,7 +1056,7 @@ def train_geode(
     val_every = cfg.val_every
     if val_every == 0 and cfg.total_steps >= 100:
         val_every = max(50, cfg.total_steps // 10)
-    val_suite = _build_validation_suite(device) if val_every > 0 else None
+    val_suite = _build_validation_suite(solver, device) if val_every > 0 else None
     init_head1_state: Optional[dict[str, Tensor]] = None
     best_val_score = float("inf")
     best_state_dict: Optional[dict[str, Tensor]] = None

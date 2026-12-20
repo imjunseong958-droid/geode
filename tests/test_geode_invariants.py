@@ -982,8 +982,10 @@ def test_end_to_end_mini_training_and_4d_benchmark_smoke():
     solver = GeodeSolver(GeodeConfig.nano())
     hist = train_geode(
         solver,
-        TrainConfig(total_steps=20, unroll_iters=3, pcg_unroll_iters=3, pool_size=8, log_every=0, seed=7),
+        TrainConfig(total_steps=20, unroll_iters=3, pcg_unroll_iters=3, pool_size=8, log_every=0, val_every=20, seed=7),
     )
+    assert len(hist["val_step"]) == 2
+    assert all(math.isfinite(x) and x >= 1.0 for x in hist["val_gmean_iters"])
     assert len(hist["loss"]) >= 12
     assert all(math.isfinite(x) for x in hist["loss"])
     assert len(hist["pcg_log_ratio"]) == len(hist["loss"])
