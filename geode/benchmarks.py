@@ -245,7 +245,7 @@ def run_benchmark_suite(
     iters: int = 10,
     out_json: Optional[str | Path] = None,
 ) -> dict:
-    """Run all GEODE 0001 benchmarks: 14 Forward Nonlinear Suites, Linear PCG, Track 9 Saddle MINRES,
+    """Run all GEODE 0002 benchmarks: 14 Forward Nonlinear Suites, Linear PCG, Track 9 Saddle MINRES,
     Track 8 Adaptive RG Scaling, B7 IFT Adjoint, and Track 10 Metriplectic SGS."""
     geode_solver.to(device).eval()
     if nedo_baseline is not None:
@@ -491,10 +491,10 @@ def run_ablation_study(
     device: str = "cpu",
     eval_iters: int = 10,
 ) -> list[dict]:
-    """Run the controlled GEODE 0001 ablation study isolating Tracks 1–14."""
+    """Run the controlled GEODE 0002 ablation study isolating Tracks 1–15."""
     variants = [
-        ("GEODE 0001 Core (Full)", GeodeConfig.core()),
-        ("GEODE 0001 SPD-Core (T5/T13)", GeodeConfig.spd_core()),
+        ("GEODE 0002 Core (Full)", GeodeConfig.core()),
+        ("GEODE 0002 SPD-Core (T5/T13)", GeodeConfig.spd_core()),
         ("w/o Aniso Tensor Sheaf (T11)", GeodeConfig(use_aniso_tensor_sheaf=False)),
         ("w/o Galerkin Coarse (T12)", GeodeConfig(use_galerkin_coarse=False)),
         ("w/o Mult V-Cycle (T12)", GeodeConfig(use_multiplicative_vcycle=False)),
@@ -542,10 +542,10 @@ def run_ablation_study(
 
 
 def format_markdown_table(payload: dict) -> str:
-    """Format GEODE 0001 benchmark payload as valid GitHub Markdown."""
+    """Format GEODE 0002 benchmark payload as valid GitHub Markdown."""
     lines = [
         "",
-        "### Forward 4D Multiphysics Benchmark (GEODE 0001)",
+        "### Forward 4D Multiphysics Benchmark (GEODE 0002)",
         "| Benchmark | Method | Params | FP16 KB | Iters | Time (ms) | E_final | Whitened g_norm | Pens |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
@@ -559,8 +559,8 @@ def format_markdown_table(payload: dict) -> str:
         lines.extend(
             [
                 "",
-                "### Linear SPD-PCG Acceptance Table (CG vs Block-Jacobi vs GEODE 0001)",
-                "| Problem | CG Iters | Jacobi Iters | GEODE 0001 Iters | Lvls | vs Jacobi | vs CG | Build (ms) | Solve (ms) |",
+                "### Linear SPD-PCG Acceptance Table (CG vs Block-Jacobi vs GEODE 0002)",
+                "| Problem | CG Iters | Jacobi Iters | GEODE 0002 Iters | Lvls | vs Jacobi | vs CG | Build (ms) | Solve (ms) |",
                 "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
@@ -576,7 +576,7 @@ def format_markdown_table(payload: dict) -> str:
             [
                 "",
                 "### Track 9: Monolithic Added-Mass FSI Saddle-Point MINRES (Shared-Weight 2-Block Schur)",
-                "| Problem | rho_f/rho_s | MINRES | Block-Jacobi | GEODE 0001 Schur | vs Jacobi | vs MINRES |",
+                "| Problem | rho_f/rho_s | MINRES | Block-Jacobi | GEODE 0002 Schur | vs Jacobi | vs MINRES |",
                 "|---|---:|---:|---:|---:|---:|---:|",
             ]
         )
@@ -591,7 +591,7 @@ def format_markdown_table(payload: dict) -> str:
             [
                 "",
                 "### Track 8/12: Adaptive-RG Galerkin V-Cycle Depth L(N) Mesh Scaling",
-                "| Grid | Nodes | RG Depth L | Jacobi PCG | GEODE 0001 PCG | vs Jacobi |",
+                "| Grid | Nodes | RG Depth L | Jacobi PCG | GEODE 0002 PCG | vs Jacobi |",
                 "|---|---:|---:|---:|---:|---:|",
             ]
         )
@@ -606,7 +606,7 @@ def format_markdown_table(payload: dict) -> str:
     lines.append("")
     lines.append(
         f"**B7 IFT Adjoint Backward Pass**: Jacobi-PCG = `{ift['jacobi_cg_iters']}` iters "
-        f"({ift['jacobi_ms']:.2f} ms) vs **GEODE 0001 SPD-PCG** = `{ift['geode_spd_cg_iters']}` iters "
+        f"({ift['jacobi_ms']:.2f} ms) vs **GEODE 0002 SPD-PCG** = `{ift['geode_spd_cg_iters']}` iters "
         f"({ift['geode_spd_ms']:.2f} ms, **{speedup:.2f}x fewer CG iters**) | "
         f"cosine sim = `{ift['adjoint_cosine_similarity']}`"
     )
@@ -623,7 +623,7 @@ def format_markdown_table(payload: dict) -> str:
 
 
 def format_ascii_table(payload: dict) -> str:
-    """Format GEODE 0001 benchmark payload as a crisp fixed-width ASCII table for stdout."""
+    """Format GEODE 0002 benchmark payload as a crisp fixed-width ASCII table for stdout."""
     header = (
         f"{'Benchmark':28s} | {'Method':18s} | {'Params':>7s} | {'KB':>5s} | {'It':>2s} | "
         f"{'Time(ms)':>8s} | {'E_final':>10s} | {'||g~||':>9s} | {'Pen':>3s}"
@@ -677,7 +677,7 @@ def format_ascii_table(payload: dict) -> str:
     lines.append(sep)
     lines.append(
         f"B7 IFT Adjoint: Jacobi-PCG = {ift['jacobi_cg_iters']} iters ({ift['jacobi_ms']:.2f} ms) vs "
-        f"GEODE 0001 SPD-PCG = {ift['geode_spd_cg_iters']} iters ({ift['geode_spd_ms']:.2f} ms, "
+        f"GEODE 0002 SPD-PCG = {ift['geode_spd_cg_iters']} iters ({ift['geode_spd_ms']:.2f} ms, "
         f"{speedup:.2f}x fewer CG iters) | cos_sim = {ift['adjoint_cosine_similarity']}"
     )
     return "\n".join(lines)

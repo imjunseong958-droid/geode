@@ -1,4 +1,4 @@
-"""Rigorous mathematical invariant, Tracks 1–14 (Anderson-Duffin, Galerkin V-Cycle, Residual-Free SPD, 6-DOF Gauge, Adaptive-RG, Schur, Metriplectic), falsification, and smoke tests for GEODE 0001."""
+"""Rigorous mathematical invariant, Tracks 1–15 (Anderson-Duffin, Galerkin V-Cycle, Residual-Free SPD, RG Fixed-Point, Decoupled Spectral Training, 6-DOF Gauge, Adaptive-RG, Schur, Metriplectic), falsification, and smoke tests for GEODE 0002."""
 
 from __future__ import annotations
 
@@ -585,18 +585,18 @@ def test_falsification_adversarial_extreme_regimes(tmp_path: Path):
     dq_ipc, _, _ = solver.propose_step(g_ipc, h_ipc, grad_ipc)
     assert torch.isfinite(dq_ipc).all()
 
-    # 3. FP32 -> FP16 .kmdl export roundtrip & quantization stability (GEODE 0001)
-    out_file = tmp_path / "geode_0001_core.kmdl"
+    # 3. FP32 -> FP16 .kmdl export roundtrip & quantization stability (GEODE 0002)
+    out_file = tmp_path / "geode_0002_core.kmdl"
     info = export_geode_to_kmdl(solver, out_file, dtype="f16")
     assert info["total_bytes"] < 48_000  # strictly < 48 KB (and well under 64 KB limit!)
     manifest, tensors, sha = verify_and_read_kmdl(out_file)
     assert sha == info["sha256"]
     assert manifest["family"] == "geode"
     assert manifest["architecture"] == "geode"
-    assert manifest["version"] == "0001"
+    assert manifest["version"] == "0002"
     assert manifest["config"]["hidden_node"] == 64
     assert manifest["config"]["max_levels"] == 8
-    assert manifest["metadata"]["generation"] == "0001"
+    assert manifest["metadata"]["generation"] == "0002"
     assert manifest["max_storage_buffers"] <= 8
     assert tensors["geode_hyper"].shape == (32,)
 
@@ -612,7 +612,7 @@ def test_falsification_adversarial_extreme_regimes(tmp_path: Path):
 
 
 def test_ift_adjoint_and_geode_spd_core_presets():
-    """Verify IFT Adjoint, Hybrid P-LBFGS, and all 4 GEODE 0001 model tiers stay strictly under 64 KB FP16."""
+    """Verify IFT Adjoint, Hybrid P-LBFGS, and all 4 GEODE 0002 model tiers stay strictly under 64 KB FP16."""
     nano = GeodeSolver(GeodeConfig.nano())
     assert nano.footprint_bytes_fp16() < 10 * 1024
     for cfg in (GeodeConfig.nano(), GeodeConfig.spd_core(), GeodeConfig.core(), GeodeConfig.pro()):
@@ -1569,4 +1569,123 @@ def test_galerkin_intra_cluster_self_energy_d_intra():
     if h_ax.levels[1].D_ext is not None:
         rot_ext_ax = float(torch.diagonal(h_ax.levels[1].D_ext[:, 3:, 3:], dim1=-2, dim2=-1).sum().item())
         assert rot_ext_ax < 1e-8, f"Expected zero D_intra on pure axial (iso=0) bars, got {rot_ext_ax}"
+
+
+def test_track15_rg_fixed_point_bounds_head1_stage1_decoupling_and_kaporin():
+    """Track 15 (GEODE 0002) theorem checks:
+      1. Exact Galerkin fixed point at initialization (gamma_l == 1.0, scale_pol == scale_rot == 1.0)
+         and strict Lie-group perturbation bounds under extreme +/-100 weights.
+      2. Strict Head-1 / Stage-1 gradient decoupling (`detach_spd_op=True`): nonlinear rollout
+         energy/residual produces ZERO gradient on Head-1 and finite nonzero gradient on Stage-1
+         (including GRU `mem_gate` & `mem_cand` across K>=2 steps).
+      3. Unbiased A-symmetric Kantorovich + Lanczos-Kaporin spectral loss is strictly non-negative,
+         finite, and scale-invariant in its spectral dispersion terms."""
+    from geode.spec import GEODE_RG_GAIN_DELTA_MAX, GEODE_SCALE_DELTA_MAX
+    from geode.train import _is_head1_param, _unrolled_pcg_spectral_loss
+
+    torch.manual_seed(171)
+    sc, st = make_3d_bending_bar_scene(nx=6, ny=2, nz=2, dtype=torch.float64)
+    g = sc.build_sheaf_graph(st)
+    h = build_amg_hierarchy(g, adaptive_levels=True)
+
+    # 1. Exact fixed point at init + strict bounds under extreme +/-100 perturbations
+    solver = GeodeSolver(GeodeConfig.nano()).double()
+    op0, _, _ = solver.build_operator(g, h)
+    for c_idx, c_lvl in enumerate(op0.caches):
+        if c_idx + 1 < len(op0.caches):
+            assert math.isclose(float(c_lvl.coarse_gain.item()), 1.0, abs_tol=1e-6)
+        assert (c_lvl.scale_pol >= math.exp(-GEODE_SCALE_DELTA_MAX) - 1e-6).all()
+        assert (c_lvl.scale_pol <= math.exp(GEODE_SCALE_DELTA_MAX) + 1e-6).all()
+        assert (c_lvl.scale_rot >= math.exp(-GEODE_SCALE_DELTA_MAX) - 1e-6).all()
+        assert (c_lvl.scale_rot <= math.exp(GEODE_SCALE_DELTA_MAX) + 1e-6).all()
+
+    solver_wild = GeodeSolver(GeodeConfig.nano()).double()
+    with torch.no_grad():
+        for p in solver_wild.parameters():
+            p.normal_(0.0, 50.0)
+    op_w, _, _ = solver_wild.build_operator(g, h)
+    lo_g, hi_g = math.exp(-GEODE_RG_GAIN_DELTA_MAX), math.exp(GEODE_RG_GAIN_DELTA_MAX)
+    lo_s, hi_s = math.exp(-GEODE_SCALE_DELTA_MAX), math.exp(GEODE_SCALE_DELTA_MAX)
+    for c_idx, c_lvl in enumerate(op_w.caches):
+        if c_idx + 1 < len(op_w.caches):
+            gv = float(c_lvl.coarse_gain.item())
+            assert lo_g - 1e-6 <= gv <= hi_g + 1e-6, f"RG gain {gv} escaped [{lo_g}, {hi_g}]"
+        assert (c_lvl.scale_pol >= lo_s - 1e-6).all() and (c_lvl.scale_pol <= hi_s + 1e-6).all()
+        assert (c_lvl.scale_rot >= lo_s - 1e-6).all() and (c_lvl.scale_rot <= hi_s + 1e-6).all()
+
+    # 2. Strict Head-1 / Stage-1 gradient decoupling with live K-step GRU BPTT
+    solver_dec = GeodeSolver(GeodeConfig.nano()).double()
+    with torch.no_grad():
+        assert solver_dec.mom_head is not None
+        solver_dec.mom_head.weight.normal_(0.0, 0.1)
+    solver_dec.zero_grad(set_to_none=True)
+    _, grad0 = sc.energy_and_grad(st, create_graph=False)
+    step_st = GeodeStepState()
+    cur_st = st.clone()
+    cur_g = grad0.detach()
+    roll_loss = torch.zeros((), dtype=torch.float64)
+    for k in range(3):
+        gk = sc.build_sheaf_graph(cur_st.detach())
+        hk = refresh_amg_metrics(h, gk) if k > 0 else h
+        dq, _, next_st = solver_dec.propose_step(
+            gk, hk, cur_g, state=step_st, iteration=k, use_momentum=True, detach_spd_op=True
+        )
+        cur_st = sc.retract(cur_st, dq)
+        ek, gk_grad = sc.energy_and_grad(cur_st, create_graph=(k == 2))
+        roll_loss = roll_loss + ek
+        step_st = solver_dec.record_applied_step(
+            gk,
+            GeodeStepState(
+                prev_g_tilde=next_st.prev_g_tilde.detach() if next_st.prev_g_tilde is not None else None,
+                prev_s1_tilde=next_st.prev_s1_tilde,
+                prev_s2_tilde=next_st.prev_s2_tilde,
+                prev_r_trunc_tilde=next_st.prev_r_trunc_tilde,
+                prev_trunc_ratio=next_st.prev_trunc_ratio,
+                mem_levels=list(next_st.mem_levels),
+            ),
+            dq.detach(),
+            dq.detach(),
+            hierarchy=hk,
+        )
+        cur_g = gk_grad.detach()
+    roll_loss.backward()
+    for pname, param in solver_dec.named_parameters():
+        if _is_head1_param(pname):
+            assert param.grad is None, f"Head-1 param {pname} leaked nonlinear rollout grad!"
+    assert solver_dec.mom_head is not None and solver_dec.mom_head.weight.grad is not None
+    assert float(solver_dec.mom_head.weight.grad.abs().sum().item()) > 0.0
+    assert solver_dec.mem_gate is not None and solver_dec.mem_gate.weight.grad is not None
+    assert float(solver_dec.mem_gate.weight.grad.abs().sum().item()) > 0.0
+
+    # 3. Unbiased Kantorovich + Lanczos-Kaporin exact non-negativity & monotone PCG contraction
+    class _ScaledOp:
+        def __init__(self, inner, scale: float):
+            self.inner = inner
+            self.scale = scale
+
+        def apply_whitened(self, v: torch.Tensor) -> torch.Tensor:
+            return self.scale * self.inner.apply_whitened(v)
+
+    dq_h = torch.zeros_like(st.x, requires_grad=True)
+    e_h = sc.energy(st, dq_tangent=dq_h)
+    (g_h,) = torch.autograd.grad(e_h, dq_h, create_graph=True)
+    lane = stalk_lane_mask(g.fiber_kind, g.free_mask, torch.float64)
+    g_h = g_h * lane
+
+    def hvp_w(v_t: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            vp = op0.unwhiten_disp(v_t)
+        (hv,) = torch.autograd.grad((g_h * vp).sum(), dq_h, retain_graph=True)
+        with torch.no_grad():
+            return op0.whiten_grad((hv * lane).detach()) + 1e-7 * v_t
+
+    x_star = torch.randn(g.num_nodes, 3, dtype=torch.float64) * lane
+    b_pcg = hvp_w(x_star).detach()
+    ls1, lp1, _ = _unrolled_pcg_spectral_loss(x_star, b_pcg, op0, hvp_w, max_iters=6)
+    ls5, lp5, _ = _unrolled_pcg_spectral_loss(x_star, b_pcg, _ScaledOp(op0, 5.0), hvp_w, max_iters=6)
+    assert ls1 is not None and lp1 is not None and ls5 is not None and lp5 is not None
+    assert float(ls1.item()) >= 0.0 and float(lp1.item()) < 0.0
+    # PCG contraction is strictly invariant to positive operator rescaling P -> 5 P!
+    assert math.isclose(float(lp1.item()), float(lp5.item()), rel_tol=1e-6, abs_tol=1e-6)
+
 

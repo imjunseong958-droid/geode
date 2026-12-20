@@ -1,11 +1,11 @@
-"""GEODE 0001 — Gauge-Equivariant Anisotropic-Sheaf Galerkin Multiplicative Unified 4D Multiphysics Operator.
+"""GEODE 0002 — Gauge-Equivariant Anisotropic-Sheaf Galerkin Multiplicative Unified 4D Multiphysics Operator.
 
 Unifies Industrial Kerf's entire non-analytical 4D multiphysics surface (cloth, 3D Tet FEM,
 Kirchhoff-Love thin shells, 1D Cosserat rods, 6-DOF SE(3) rigid/Timoshenko fracture equilibrium,
 two-way Dirac ports, implicit MPM elastoplasticity, 1000:1 variable-density multiphase CSF fluid,
 monolithic added-mass saddle-point FSI, 4D vibro-acoustics, multi-step IFT adjoints, and coarse-
 grained Metriplectic turbulence closure) inside ONE ultra-compact (<= 64 KB FP16) structurally
-invariant `.kmdl` 0001 capsule:
+invariant `.kmdl` 0002 capsule:
 
     Tracks 1–10 (GEODE 2.0–3.0 foundations, fully preserved):
       1. 6-DOF Rigid-Body Near-Nullspace SA-AMG
@@ -19,7 +19,7 @@ invariant `.kmdl` 0001 capsule:
       9. Exact 2-Block SPD Schur-Complement Saddle-Point Operator (Preconditioned MINRES)
      10. Full Metriplectic / GENERIC (L, M, e_sgs) Wave-Packet SGS Closure + WKB alignment
 
-    Tracks 11–14 (GEODE 0001 architectural leap):
+    Tracks 11–15 (GEODE 0002 architectural leap):
      11. Anderson-Duffin Parallel-Sum Anisotropic Edge-Tensor Sheaf (`W_tilde = W_raw : C_bar^+`):
          Eliminates the 10^5x in-plane cloth/shell smoother collapse by capping edge stiffness
          against directional endpoint compliance and normalizing via Q_v = P_act - 0.5 M_tilde so
@@ -36,6 +36,10 @@ invariant `.kmdl` 0001 capsule:
          B7 IFT adjoint RHS, MINRES), while confining rolling optimization history & DAT r_trunc
          feedback to the dedicated Level-0 Stage-1 `mom_enc` / `mom_head` / GRU branch.
      14. Exact A-Norm Monotone Unrolled PCG Training + Active-Manifold Projected P-LBFGS.
+     15. RG Fixed-Point Bounded Perturbation (`gamma_l = exp(0.25 tanh(raw))`,
+         `scale = exp(0.35 tanh(raw))`), Tikhonov-Morozov Coarsest Regularization
+         (`eps_L in [1e-7, 1.01e-5]`), Head-1/Stage-1 Gradient Decoupling, and Unbiased
+         A-Symmetric Kantorovich + Lanczos-Kaporin Spectral Training (`0002`).
 
 Model-Centric Evolution Policy:
     GEODE is the architectural source of truth. When GEODE evolves alongside the physics engine,
@@ -77,13 +81,17 @@ from geode.sheaf import (
     restrict_vec,
 )
 from geode.spec import (
+    GEODE_COARSEST_REG_FLOOR,
+    GEODE_COARSEST_REG_SPAN,
     GEODE_EDGE_OUT_CHANNELS,
     GEODE_EDGE_SCALARS,
     GEODE_MOM_OUT_CHANNELS,
     GEODE_MOM_SCALARS,
     GEODE_NODE_SCALARS,
+    GEODE_RG_GAIN_DELTA_MAX,
     GEODE_RG_GAIN_HIDDEN,
     GEODE_RG_GAIN_SCALARS,
+    GEODE_SCALE_DELTA_MAX,
     GEODE_SGS_OUT_CHANNELS,
     GEODE_SGS_SCALARS,
     GEODE_SPD_OUT_CHANNELS,
@@ -116,8 +124,8 @@ class _LevelOperatorCache:
     omega_pol: Tensor  # (N_l,) in [spd_floor, omega_max]
     omega_rot: Tensor  # (N_l,) in [spd_floor, omega_max]
     omega_mass: Tensor  # (N_l,) in [spd_floor, omega_max]
-    scale_pol: Tensor  # (N_l,) >= 0.1 (Level-0 outer symmetric congruence S_0)
-    scale_rot: Tensor  # (N_l,) >= 0.1
+    scale_pol: Tensor  # (N_l,) in [exp(-0.35), exp(+0.35)] (Level-0 outer symmetric congruence S_0)
+    scale_rot: Tensor  # (N_l,) in [exp(-0.35), exp(+0.35)]
     coarse_gain: Tensor  # learned positive scalar gamma_{l+1} > 0
     coarsest_chol: Optional[Tensor] = None  # (M_free, M_free) FP64 Cholesky factor on free coarsest nodes
     coarsest_free_idx: Optional[Tensor] = None  # (N_free,) int64 free node indices on coarsest level
@@ -717,7 +725,7 @@ class GeodeLinearOperator:
 class GeodeSaddlePointOperator:
     """Track 9 — Exact Elman–Silvester–Wathen / Port-Hamiltonian 2-Block SPD Saddle-Point Preconditioner.
 
-    Shares ONE residual-free GEODE 0001 parameter set theta across primal (`P_A ≈ A^{-1}`) and dual
+    Shares ONE residual-free GEODE 0002 parameter set theta across primal (`P_A ≈ A^{-1}`) and dual
     Schur-complement (`P_S ≈ (C + B diag(A)^{-1} B^T)^{-1}`) SPD operators for Preconditioned MINRES.
     """
 
@@ -735,7 +743,7 @@ class GeodeSaddlePointOperator:
 
 
 class GeodeSolver(nn.Module):
-    """GEODE 0001 unified 4D Gauge-Equivariant Anisotropic-Sheaf Galerkin V-Cycle Neural Operator."""
+    """GEODE 0002 unified 4D Gauge-Equivariant Anisotropic-Sheaf Galerkin V-Cycle Neural Operator."""
 
     def __init__(self, cfg: Optional[GeodeConfig] = None) -> None:
         super().__init__()
@@ -777,7 +785,7 @@ class GeodeSolver(nn.Module):
         elif self.cfg.use_multigrid:
             self.rg_gain_mlp = None
             n_coarse_gains = max(self.cfg.max_levels - 1, self.cfg.num_levels - 1, 1)
-            self.coarse_gain_logits = nn.Parameter(torch.full((n_coarse_gains,), 0.54))
+            self.coarse_gain_logits = nn.Parameter(torch.zeros(n_coarse_gains))
         else:
             self.rg_gain_mlp = None
             self.coarse_gain_logits = None
@@ -834,13 +842,14 @@ class GeodeSolver(nn.Module):
             self.edge_mlp[-1].bias.copy_(torch.tensor([1.8, 1.8, 1.5, -0.5]))
 
             nn.init.normal_(self.spd_head.weight, std=0.01)
-            # omega_pol ~= 0.67, omega_rot ~= 0.66, omega_mass ~= 0.83, scale_pol = scale_rot ~= 1.0
-            self.spd_head.bias.copy_(torch.tensor([0.90, 0.85, 2.20, 0.38, 0.38]))
+            # omega_pol ~= 0.67, omega_rot ~= 0.66, omega_mass ~= 0.83,
+            # scale_pol = scale_rot = exp(0.35 * tanh(0.0)) == 1.0 (exact Galerkin fixed point)
+            self.spd_head.bias.copy_(torch.tensor([0.90, 0.85, 2.20, 0.0, 0.0]))
 
             if self.rg_gain_mlp is not None:
                 nn.init.zeros_(self.rg_gain_mlp[-1].weight)
-                # softplus(0.54) ~= 1.00 (exact textbook Galerkin V-cycle coarse correction weight!)
-                nn.init.constant_(self.rg_gain_mlp[-1].bias, 0.54)
+                # exp(0.25 * tanh(0.0)) == 1.00 (exact textbook Galerkin V-cycle coarse correction weight!)
+                nn.init.zeros_(self.rg_gain_mlp[-1].bias)
 
             if self.mom_head is not None:
                 nn.init.zeros_(self.mom_head.weight)
@@ -996,10 +1005,10 @@ class GeodeSolver(nn.Module):
                     gal_amp_log,
                 ]
             ).unsqueeze(0)
-            return F.softplus(self.rg_gain_mlp(rg_in).squeeze())
+            return torch.exp(GEODE_RG_GAIN_DELTA_MAX * torch.tanh(self.rg_gain_mlp(rg_in).squeeze()))
         if self.coarse_gain_logits is not None and self.coarse_gain_logits.numel() > 0:
             idx = min(lvl_idx, self.coarse_gain_logits.numel() - 1)
-            return F.softplus(self.coarse_gain_logits[idx])
+            return torch.exp(GEODE_RG_GAIN_DELTA_MAX * torch.tanh(self.coarse_gain_logits[idx]))
         return torch.zeros((), dtype=dtype, device=device)
 
     def _build_level_cache(
@@ -1116,8 +1125,8 @@ class GeodeSolver(nn.Module):
         omega_pol = omega_min + omega_span * torch.sigmoid(spd_raw[:, 0])
         omega_rot = omega_min + omega_span * torch.sigmoid(spd_raw[:, 1])
         omega_mass = omega_min + omega_span * torch.sigmoid(spd_raw[:, 2])
-        scale_pol = 0.1 + F.softplus(spd_raw[:, 3])
-        scale_rot = 0.1 + F.softplus(spd_raw[:, 4])
+        scale_pol = torch.exp(GEODE_SCALE_DELTA_MAX * torch.tanh(spd_raw[:, 3]))
+        scale_rot = torch.exp(GEODE_SCALE_DELTA_MAX * torch.tanh(spd_raw[:, 4]))
 
         if next_level is not None and self.cfg.use_multigrid:
             mean_stiff = level.stiff_ratio.mean()
@@ -1135,7 +1144,9 @@ class GeodeSolver(nn.Module):
             free_idx = torch.nonzero(level.free_mask, as_tuple=False).squeeze(-1)
             n_free = int(free_idx.numel())
             if 0 < n_free and (n_free * d <= 96):
-                eps_L = 1e-10 + 1e-7 * torch.sigmoid(self.coarsest_reg_logit[0])
+                eps_L = GEODE_COARSEST_REG_FLOOR + GEODE_COARSEST_REG_SPAN * torch.sigmoid(
+                    self.coarsest_reg_logit[0]
+                )
                 coarsest_chol = _assemble_coarsest_chol(
                     level,
                     free_idx,
@@ -1395,8 +1406,14 @@ class GeodeSolver(nn.Module):
         state: Optional[GeodeStepState] = None,
         iteration: int = 0,
         use_momentum: bool = True,
+        detach_spd_op: bool = False,
     ) -> tuple[Tensor, GeodeLinearOperator, GeodeStepState]:
-        """Propose one strictly descending physical displacement dq."""
+        """Propose one strictly descending physical displacement dq.
+
+        When `detach_spd_op=True` (Track 15 Head-1/Stage-1 gradient decoupling during training),
+        Head-1 `P_theta(G)` runs under `torch.no_grad()` so nonlinear rollout energy/residual
+        losses train ONLY the Stage-1 momentum/GRU branch and never corrupt the SPD preconditioner.
+        """
         g_eff = g_phys
         if graph.nullspace_zero_mean is not None and graph.nullspace_zero_mean.any():
             zm = graph.nullspace_zero_mean & graph.free_mask
@@ -1405,10 +1422,17 @@ class GeodeSolver(nn.Module):
                 g_eff[zm, 0] = g_eff[zm, 0] - g_eff[zm, 0].mean()
 
         prev_state = state if state is not None else GeodeStepState()
-        op, next_state, g_tilde = self.build_operator(
-            graph, hierarchy, g_eff, state=prev_state, iteration=iteration
-        )
-        p_g = op.apply_whitened(g_tilde)
+        if detach_spd_op:
+            with torch.no_grad():
+                op, next_state, g_tilde = self.build_operator(
+                    graph, hierarchy, g_eff, state=prev_state, iteration=iteration
+                )
+                p_g = op.apply_whitened(g_tilde)
+        else:
+            op, next_state, g_tilde = self.build_operator(
+                graph, hierarchy, g_eff, state=prev_state, iteration=iteration
+            )
+            p_g = op.apply_whitened(g_tilde)
         d_spd = -p_g
 
         d_total = d_spd

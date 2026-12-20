@@ -1,4 +1,4 @@
-"""GEODE 0001: Gauge-Equivariant Anisotropic-Sheaf Galerkin Multiplicative Unified 4D Multiphysics Operator."""
+"""GEODE 0002: Gauge-Equivariant Anisotropic-Sheaf Galerkin Multiplicative Unified 4D Multiphysics Operator."""
 
 from geode.spec import (
     EDGE_BENDING,
@@ -14,11 +14,17 @@ from geode.spec import (
     FIBER_RIGID_LIN,
     FIBER_ROD_FRAME,
     FIBER_SCALAR_FIELD,
+    GEODE_COARSEST_REG_FLOOR,
+    GEODE_COARSEST_REG_SPAN,
     GEODE_EDGE_SCALARS,
     GEODE_HYPER_LEN,
+    GEODE_MODEL_GENERATION,
+    GEODE_MODEL_VERSION,
     GEODE_MOM_SCALARS,
     GEODE_NODE_SCALARS,
+    GEODE_RG_GAIN_DELTA_MAX,
     GEODE_RG_GAIN_SCALARS,
+    GEODE_SCALE_DELTA_MAX,
     GEODE_SGS_SCALARS,
     GeodeConfig,
 )
@@ -59,11 +65,17 @@ __all__ = [
     "FIBER_RIGID_LIN",
     "FIBER_ROD_FRAME",
     "FIBER_SCALAR_FIELD",
+    "GEODE_COARSEST_REG_FLOOR",
+    "GEODE_COARSEST_REG_SPAN",
     "GEODE_EDGE_SCALARS",
     "GEODE_HYPER_LEN",
+    "GEODE_MODEL_GENERATION",
+    "GEODE_MODEL_VERSION",
     "GEODE_MOM_SCALARS",
     "GEODE_NODE_SCALARS",
+    "GEODE_RG_GAIN_DELTA_MAX",
     "GEODE_RG_GAIN_SCALARS",
+    "GEODE_SCALE_DELTA_MAX",
     "GEODE_SGS_SCALARS",
     "GeodeConfig",
     "GeodeLinearOperator",

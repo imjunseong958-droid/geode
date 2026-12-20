@@ -7,6 +7,8 @@ from pathlib import Path
 
 from geode.export_rust_mirror import export_rust_mirror, render_rust_schema, render_wgsl_kernels
 from geode.spec import (
+    GEODE_COARSEST_REG_FLOOR,
+    GEODE_COARSEST_REG_SPAN,
     GEODE_EDGE_OUT_CHANNELS,
     GEODE_EDGE_SCALARS,
     GEODE_HYPER_LEN,
@@ -14,7 +16,9 @@ from geode.spec import (
     GEODE_MODEL_VERSION,
     GEODE_MOM_SCALARS,
     GEODE_NODE_SCALARS,
+    GEODE_RG_GAIN_DELTA_MAX,
     GEODE_RG_GAIN_SCALARS,
+    GEODE_SCALE_DELTA_MAX,
     GEODE_SGS_OUT_CHANNELS,
     GEODE_SGS_SCALARS,
     GEODE_SPD_OUT_CHANNELS,
@@ -24,11 +28,15 @@ from geode.spec import (
 
 
 def test_spec_presets_and_manifest_dict() -> None:
-    assert GEODE_MODEL_GENERATION == 1
-    assert GEODE_MODEL_VERSION == "0001"
+    assert GEODE_MODEL_GENERATION == 2
+    assert GEODE_MODEL_VERSION == "0002"
+    assert GEODE_RG_GAIN_DELTA_MAX == 0.25
+    assert GEODE_SCALE_DELTA_MAX == 0.35
+    assert GEODE_COARSEST_REG_FLOOR == 1.0e-7
+    assert GEODE_COARSEST_REG_SPAN == 1.0e-5
     for cfg in (GeodeConfig.nano(), GeodeConfig.spd_core(), GeodeConfig.core(), GeodeConfig.pro()):
         d = cfg.to_manifest_dict()
-        assert d["generation"] == GEODE_MODEL_GENERATION == 1
+        assert d["generation"] == GEODE_MODEL_GENERATION == 2
         assert d["node_scalars"] == GEODE_NODE_SCALARS == 15
         assert d["edge_scalars"] == GEODE_EDGE_SCALARS == 15
         assert d["mom_scalars"] == GEODE_MOM_SCALARS == 18
@@ -58,6 +66,10 @@ def test_rust_schema_and_wgsl_mirror_consistency(tmp_path: Path) -> None:
     assert f"GEODE_SGS_SCALARS: usize = {GEODE_SGS_SCALARS};" in schema
     assert f"GEODE_SPD_OUT_CHANNELS: usize = {GEODE_SPD_OUT_CHANNELS};" in schema
     assert f"GEODE_HYPER_LEN: usize = {GEODE_HYPER_LEN};" in schema
+    assert f"GEODE_RG_GAIN_DELTA_MAX: f32 = {GEODE_RG_GAIN_DELTA_MAX!r};" in schema
+    assert f"GEODE_SCALE_DELTA_MAX: f32 = {GEODE_SCALE_DELTA_MAX!r};" in schema
+    assert f"GEODE_COARSEST_REG_FLOOR: f64 = {GEODE_COARSEST_REG_FLOOR!r};" in schema
+    assert f"GEODE_COARSEST_REG_SPAN: f64 = {GEODE_COARSEST_REG_SPAN!r};" in schema
     assert f"GPU_TENSOR_SLOT_COUNT: usize = {len(GPU_TENSOR_SLOTS)};" in schema
     assert "pub fn from_geode4_hyper_tensor(" in schema
     assert "pub fn to_geode4_hyper_tensor(&self) -> [f32; GEODE_HYPER_LEN]" in schema
