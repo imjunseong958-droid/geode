@@ -35,6 +35,7 @@ try:
         GeodeSaddlePointOperator,
         GeodeSolver,
         GeodeStepState,
+        set_compiled_kernels,
     )
     from geode.sheaf import (
         AmgHierarchy,
@@ -44,6 +45,8 @@ try:
         build_amg_hierarchy,
         compute_anisotropic_sheaf_edge_tensors,
         fuse_rigid_pairs_to_6dof_gauge,
+        hierarchy_batch_signature,
+        merge_amg_hierarchies,
         refresh_amg_metrics,
     )
 except ModuleNotFoundError as _exc:  # Allow zero-torch `geode.spec` & `geode.export_rust_mirror`.
@@ -88,5 +91,8 @@ __all__ = [
     "build_amg_hierarchy",
     "compute_anisotropic_sheaf_edge_tensors",
     "fuse_rigid_pairs_to_6dof_gauge",
+    "hierarchy_batch_signature",
+    "merge_amg_hierarchies",
     "refresh_amg_metrics",
+    "set_compiled_kernels",
 ]

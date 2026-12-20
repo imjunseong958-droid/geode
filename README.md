@@ -20,19 +20,18 @@ GEODE `0002` is an ultra-compact ($\le 64\text{ KB}$ FP16), structurally SPD, re
 | Tier | Config `(H_node, H_edge, d_mem, Adaptive RG)` | Parameters | FP16 Size | `.kmdl` Storage Buffers |
 |---|---|---:|---:|---:|
 | `GEODE 0002 Nano` | `(32, 16, 4, L <= 8)` | `3,070` | `6.00 KB` | `6` |
-| `GEODE 0002 SPD-Core` | `(48, 20, 0, L <= 8)` (no GRU/Head-2) | `4,367` | `8.53 KB` | `6` |
 | `GEODE 0002 Core` | `(64, 24, 8, L <= 8)` | `8,046` | `15.71 KB` | `6` |
 | `GEODE 0002 Pro` | `(96, 32, 16, L <= 8)` | `16,070` | `31.39 KB` | `6` |
-| `Vanilla NeDO` (baseline) | `(128, k_his=3)` | `118,532` | `231.51 KB` | — |
 
 ## Quick Start
 
-### 1. Kaggle Notebooks (Recommended — Free GPU `T4 x2` Training & Benchmarks)
+### 1. Kaggle Notebooks (Recommended — Optimized for Free `GPU T4 x2`)
 
-- **GEODE 0002 Core + SPD-Core Research Lab** ([notebooks/geode_core_kaggle.ipynb](notebooks/geode_core_kaggle.ipynb)) — trains `GEODE 0002 Core` (`cuda:0`) and `GEODE 0002 SPD-Core` + `VanillaNeDO` (`cuda:1`) in parallel on `GPU T4 x2`, runs all 14 forward 4D benchmarks + Linear PCG + Track 9 Saddle MINRES + Track 8/12 Adaptive RG Galerkin V-Cycle Scaling + IFT Adjoint + Track 10 Metriplectic SGS + 14-variant ablation, and exports verified `geode_core.kmdl` & `geode_spd_core.kmdl` (`version='0002'`, `dtype='f16'`).
-- **GEODE 0002 Nano Training Lab** ([notebooks/geode_nano_kaggle.ipynb](notebooks/geode_nano_kaggle.ipynb)) — fast L1-cache `.kmdl` export (`geode_nano.kmdl`, `6.00 KB` FP16, `version='0002'`) + 14-scene 4D benchmark, Linear PCG, Saddle MINRES, and RG Scaling tables.
+- **GEODE 0002 All-in-One Suite (`Nano · Core · Pro`)** ([notebooks/geode_kaggle_suite.ipynb](notebooks/geode_kaggle_suite.ipynb)) — trains **`Pro`** (`cuda:0`) and co-trains **`Core + Nano`** (`cuda:1`, via `train_geode_multi_tier`) in parallel on `GPU T4 x2` using sync-free Brent-Luk 6×6/3×3 Cyclic Jacobi eigensolvers, Multi-RHS `K=2` fused PCG, Disjoint-Union Super-Graph `B=4` batching, `torch.compile(dynamic=True)`, and 4-vCPU thread pinning; runs the shared-baseline multi-tier benchmark suite once across all 3 tiers (plus optional 2-GPU sharded 14-variant ablation); and exports verified `geode_nano.kmdl`, `geode_core.kmdl`, and `geode_pro.kmdl` (`version='0002'`, `dtype='f16'`).
+- **GEODE 0002 Core & Pro Research Lab** ([notebooks/geode_core_kaggle.ipynb](notebooks/geode_core_kaggle.ipynb)) — trains `Core` (`cuda:0`) and `Pro` (`cuda:1`) in parallel on `GPU T4 x2`, runs shared-baseline benchmarks and 2-GPU sharded 14-variant ablation, and exports verified `geode_core.kmdl` & `geode_pro.kmdl`.
+- **GEODE 0002 Nano Training Lab** ([notebooks/geode_nano_kaggle.ipynb](notebooks/geode_nano_kaggle.ipynb)) — fast L1-cache `.kmdl` export (`geode_nano.kmdl`, `6.00 KB` FP16) + 14-scene 4D benchmark, Linear PCG, Saddle MINRES, and RG Scaling tables.
 
-Import either `.ipynb` into Kaggle, enable **Session options → Accelerator: `GPU T4 x2`** and **Internet: `ON`**, and add a read-only GitHub PAT as **`GITHUB_TOKEN`** in **Add-ons → Secrets** (for private repo cloning and headless **Save & Run All** runs). Override `GEODE_BRANCH` to test feature branches before merge.
+Import any `.ipynb` into Kaggle, enable **Session options → Accelerator: `GPU T4 x2`** and **Internet: `ON`**, and add a read-only GitHub PAT as **`GITHUB_TOKEN`** in **Add-ons → Secrets** (for private repo cloning and headless **Save & Run All** runs). Override `GEODE_BRANCH` to test feature branches before merge.
 
 ### 2. Local Verification
 
