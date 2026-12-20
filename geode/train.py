@@ -1,6 +1,6 @@
-"""Self-supervised Operator-Fusion Trainer for GEODE 3.0 (100% Procedural, Zero External Data).
+"""Self-supervised Operator-Fusion Trainer for GEODE 0002 (100% Procedural, Zero External Data).
 
-Trains GEODE 3.0 unsupervised directly on exact 4D variational incremental potentials E(q)
+Trains GEODE 0002 unsupervised directly on exact 4D variational incremental potentials E(q)
 across the complete 14-domain unified multiphysics curriculum:
     - Stage A: Anisotropic cloth, 3D tet FEM, 4x4x16 bending bars, Kirchhoff-Love bending shells,
                1D Cosserat rods, Grade-0 8^3 coarse-brick fluid Poisson, and curved 1000:1
@@ -11,15 +11,21 @@ across the complete 14-domain unified multiphysics curriculum:
     - Stage C: Full 4D unified mix adding Native 6-DOF SE(3) rigid towers + Timoshenko glue bonds
                + Dirac ports + Monolithic Added-Mass FSI Saddle-Point Schur systems (Track 9).
 
-Multi-Objective Operator-Fusion Loss:
-    1. Dimensionless incremental-potential descent: (E(q^k) - E(q^0)) / ||D^{-1/2} g_0||^2
-    2. Final whitened residual: log(1 + ||D^{-1/2} g^K||^2 / ||D^{-1/2} g^0||^2)
-    3. Dual-spectrum 6-DOF Hutchinson inverse-Hessian matching: ||P_theta H_tilde z - z||^2
-    4. Differentiable Unrolled PCG Loss (K_pcg = 4): minimizes log(||r_{K_pcg}|| / ||r_0||)
-    5. Track 9 Monolithic FSI Saddle-Point Schur Loss: trains shared weights on BOTH primal A
-       and added-mass Schur complement S_hat = C + diag(B D_A^{-1} B^T)!
-    6. Track 10 Metriplectic SGS Loss: supervises all 3 channels (L=-L^T gyroscopic vortex tilting,
-       M>=0 Smagorinsky forward cascade, and energy-budgeted backscatter into/from e_sgs).
+Multi-Objective Operator-Fusion Loss (Track 15 — GEODE 0002):
+    1. Strict Head-1 / Stage-1 Gradient Decoupling: Head-1 SPD Preconditioner P_theta(G) trains
+       strictly on linear spectral/Krylov objectives (items 3-5), while the nonlinear K-step
+       rollout detaches P_theta(G) so asinh-normalized energy drop & residual train ONLY Stage-1
+       (`mom_enc`, `mom_head`, `mem_gate`, `mem_cand`) with full K-step GRU BPTT.
+    2. Dedicated Pure Low-Frequency Coarse Probe + Exact A-Norm 50/50 Balanced Dual-Spectrum Probe:
+       Prevents high-frequency A-energy dominance on kappa=10^5..10^8 scenes.
+    3. Unbiased A-Symmetric Kantorovich + Exact Lanczos-Kaporin Spectral Loss (zero extra HVPs):
+       Extracts exact tridiagonal Lanczos trace/log-det from PCG (alpha_j, beta_j) via closed-form
+       LDL^T identity to minimize scale-invariant log K(T_m) + log(mu_2/mu_1^2) + 0.15 (log mu_1)^2,
+       eliminating orthogonal-noise scale shrinkage bias.
+    4. Exact A-Norm Monotone Unrolled PCG Loss: 0.5 log(e_K / e_0) <= 0 on both coarse & mixed probes.
+    5. Track 9 Monolithic FSI Saddle-Point Schur Loss + Track 10 Metriplectic SGS Loss.
+    6. Fixed Deterministic Validation Suite Checkpoint Selection: guarantees exported Head-1 weights
+       never regress below the analytical step-0 Galerkin V-cycle initialization.
 """
 
 from __future__ import annotations
@@ -33,9 +39,14 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from geode.baselines import VanillaNedoBaseline
+from geode.baselines import (
+    VanillaNedoBaseline,
+    benchmark_linear_pcg,
+    benchmark_saddle_minres,
+)
 from geode.model import GeodeLinearOperator, GeodeSolver, GeodeStepState
 from geode.physics import (
+    SaddlePointProblem,
     UnifiedScene,
     UnifiedState,
     make_3d_bending_bar_scene,
@@ -66,28 +77,45 @@ from geode.sheaf import (
     refresh_amg_metrics,
     stalk_lane_mask,
 )
+from geode.spec import GEODE_COARSEST_REG_FLOOR, GEODE_MODEL_VERSION
 
 
 @dataclass
 class TrainConfig:
     total_steps: int = 600
     unroll_iters: int = 5
-    pcg_unroll_iters: int = 5  # Track 4/14 differentiable Exact A-Norm unrolled PCG steps
+    pcg_unroll_iters: int = 6  # Track 14/15 differentiable Exact A-Norm unrolled PCG + Lanczos-Kaporin steps
     accum_steps: int = 4  # Track 14 multi-domain mini-batch gradient accumulation
     lr: float = 2.0e-3
     min_lr: float = 1.0e-4
     weight_decay: float = 1e-5
     grad_clip: float = 1.0
-    lambda_res: float = 0.30  # Final whitened residual norm
-    lambda_precond: float = 0.45  # Scale-invariant dual-spectrum 6-DOF Hutchinson matching
-    lambda_pcg: float = 0.45  # Track 14 exact monotone A-norm unrolled PCG convergence loss
+    lambda_res: float = 0.30  # Stage-1 final whitened residual norm
+    lambda_precond: float = 0.45  # Track 15 unbiased A-symmetric Kantorovich + Lanczos-Kaporin spectral loss
+    lambda_pcg: float = 0.55  # Track 14/15 exact monotone A-norm unrolled PCG (mixed + coarse probes)
     lambda_saddle: float = 0.25  # Track 9 Monolithic FSI Saddle-Point Schur preconditioning loss
     lambda_sgs: float = 0.30  # Track 10 Metriplectic (L, M, e_sgs) conservative flux loss
     pool_size: int = 32
     reset_prob: float = 0.14
     log_every: int = 25
+    val_every: int = 0  # 0 = auto (every max(50, total_steps//10) when total_steps >= 100; off for <100)
     seed: int = 42
     device: str = "cpu"
+
+
+_HEAD1_PARAM_PREFIXES = (
+    "edge_mlp.",
+    "node_enc.",
+    "spd_head.",
+    "rg_gain_mlp.",
+    "coarse_gain_logits",
+    "coarsest_reg_logit",
+    "coarse_poly_logits",
+)
+
+
+def _is_head1_param(name: str) -> bool:
+    return name.startswith(_HEAD1_PARAM_PREFIXES)
 
 
 @dataclass
@@ -470,6 +498,99 @@ class _SymmetricMatvecFn(torch.autograd.Function):
         return grad_v, None
 
 
+def _unrolled_pcg_spectral_loss(
+    x_star: Tensor,
+    b_pcg: Tensor,
+    op: GeodeLinearOperator,
+    hvp_whitened,
+    max_iters: int,
+) -> tuple[Optional[Tensor], Optional[Tensor], float]:
+    """Run differentiable unrolled PCG on `A x* = b_pcg` and extract BOTH:
+      1. Exact monotone A-norm PCG contraction: `0.5 * log(<x* - x_m, r_m> / <x*, b>) <= 0`.
+      2. Unbiased A-symmetric Kantorovich + exact closed-form Lanczos-Kaporin spectral loss
+         (zero extra HVPs and zero eigensolver calls!):
+           - mu_1 = <r_0, P r_0> / <x*, b> = u^T M u  (unbiased mean eigenvalue of M = A^{1/2} P A^{1/2})
+           - mu_2 = <p_0, A p_0> / <x*, b> = u^T M^2 u
+           - L_kant = log(max(mu_2 / mu_1^2, 1)) >= 0           (scale-invariant dispersion)
+           - L_kaporin = log(tr(T_m)/m) - logdet(T_m)/m >= 0    (exact scale-invariant Ritz spread
+             via Saad CG-Lanczos LDL^T: tr(T_m) = sum(1/a_j) + sum(b_j/a_j), logdet(T_m) = -sum(log a_j))
+           - L_scale = 0.15 * (log mu_1)^2                      (unbiased unit-scale anchor at mu_1 = 1)
+    """
+    e0_sq = (x_star * b_pcg).sum()
+    if not torch.isfinite(e0_sq) or float(e0_sq.detach().item()) <= 1e-12:
+        return None, None, 0.0
+
+    e0_safe = e0_sq.detach().clamp_min(1e-12)
+    x = torch.zeros_like(b_pcg)
+    r = b_pcg
+    z = op.apply_whitened(r)
+    p = z
+    rz = (r * z).sum()
+    if not torch.isfinite(rz) or float(rz.detach().item()) <= 1e-18:
+        return None, None, 0.0
+
+    alphas: list[Tensor] = []
+    betas: list[Tensor] = []
+    mu1: Optional[Tensor] = None
+    mu2: Optional[Tensor] = None
+
+    for it in range(max_iters):
+        ap = _SymmetricMatvecFn.apply(p, hvp_whitened)
+        pap = (p * ap).sum()
+        p_sq = float((p * p).sum().detach().item())
+        pap_val = float(pap.detach().item())
+        if not torch.isfinite(pap) or p_sq <= 1e-18 or (pap_val / max(p_sq, 1e-12)) <= 1e-8:
+            break
+        if it == 0:
+            mu1 = (rz / e0_safe).clamp(1e-4, 1e4)
+            mu2 = (pap / e0_safe).clamp(1e-8, 1e8)
+        alpha = rz / pap.clamp_min(1e-12)
+        if not torch.isfinite(alpha) or float(alpha.detach().item()) <= 1e-10:
+            break
+        alphas.append(alpha)
+        x = x + alpha * p
+        r = r - alpha * ap
+        if it + 1 < max_iters:
+            z_next = op.apply_whitened(r)
+            rz_new = (r * z_next).sum()
+            if not torch.isfinite(rz_new) or float(rz_new.detach().item()) <= 1e-20 * float(e0_safe.item()):
+                break
+            beta = rz_new / rz.clamp_min(1e-24)
+            betas.append(beta)
+            p = z_next + beta * p
+            rz = rz_new
+
+    m = len(alphas)
+    if m == 0 or mu1 is None or mu2 is None:
+        return None, None, 0.0
+
+    eK_sq = ((x_star - x) * r).sum()
+    if not torch.isfinite(eK_sq):
+        return None, None, 0.0
+    ratio = (eK_sq.clamp_min(0.0) + 1e-16 * e0_safe) / e0_safe
+    loss_pcg = 0.5 * torch.log(ratio).clamp(-16.0, 0.5)
+
+    # Scale-invariant Kantorovich dispersion + exact Lanczos-Kaporin Ritz spread + unbiased mu_1 anchor
+    kant_ratio = (mu2 / (mu1 * mu1).clamp_min(1e-12)).clamp_min(1.0)
+    loss_kant = torch.log(kant_ratio)
+    loss_scale = 0.15 * (torch.log(mu1) ** 2)
+
+    if m >= 2:
+        inv_a = [1.0 / a.clamp(1e-5, 1e5) for a in alphas]
+        tr_t = torch.stack(inv_a).sum()
+        for j in range(m - 1):
+            tr_t = tr_t + betas[j].clamp(0.0, 1e4) * inv_a[j]
+        mean_theta = (tr_t / float(m)).clamp_min(1e-6)
+        mean_log_theta = -torch.stack([torch.log(a.clamp(1e-5, 1e5)) for a in alphas]).mean()
+        loss_kaporin = (torch.log(mean_theta) - mean_log_theta).clamp_min(0.0)
+        spec_disp = 0.5 * (loss_kant + loss_kaporin)
+    else:
+        spec_disp = loss_kant
+
+    loss_spectral = (spec_disp + loss_scale).clamp(0.0, 15.0)
+    return loss_spectral, loss_pcg, float(loss_spectral.detach().item())
+
+
 def _hutchinson_and_unrolled_pcg_loss(
     scene: UnifiedScene,
     st_eval: UnifiedState,
@@ -478,27 +599,20 @@ def _hutchinson_and_unrolled_pcg_loss(
     op: GeodeLinearOperator,
     g_ref_tilde: Tensor,
     rng: random.Random,
-    pcg_unroll_iters: int = 5,
+    pcg_unroll_iters: int = 6,
     lambda_precond: float = 0.45,
-    lambda_pcg: float = 0.45,
+    lambda_pcg: float = 0.55,
 ) -> tuple[Tensor, Tensor, float]:
-    """Track 14 Operator-Fusion Loss: Optimal-Scale 6-DOF Hutchinson + Exact A-Norm Monotone PCG.
-
-    1. Optimal-Scale Dual-Spectrum Hutchinson probes (`z1` high-freq, `z2` 6-DOF coarse smooth):
-       Minimizes `log1p(||alpha* P_theta H_tilde z - z||^2) + 0.15 * log(alpha*)^2`, prioritizing
-       eigenvalue clustering / condition-number reduction while keeping scale calibrated near 1.0.
-    2. Exact A-Norm Monotone Differentiable Unrolled PCG (`K_pcg` steps):
-       Sets `b = H_tilde z_pcg` (exact solution `x* = z_pcg`, zero extra HVPs!) and minimizes the
-       EXACT Krylov A-energy error:
-           L_pcg = 0.5 * log( (<z_pcg - x_K, r_K>_+ + eps * e0) / (e0 + eps) ) <= 0,
-       where `e0 = <z_pcg, b>`. Strictly monotone decreasing at every PCG iteration (zero +1.0
-       Euclidean residual spikes and zero premature aborts on ill-conditioned meshes!).
+    """Track 15 Spectral Operator-Fusion Loss:
+    Unbiased A-Symmetric Kantorovich + Exact Lanczos-Kaporin + Exact A-Norm Monotone Unrolled PCG
+    evaluated on BOTH a dedicated pure low-frequency 6-DOF coarse probe AND an exact 50/50 A-norm
+    balanced dual-spectrum probe (eliminating high-frequency A-energy dominance on kappa=10^5+ scenes).
     """
     dtype = st_eval.x.dtype
     device = st_eval.x.device
     lane = stalk_lane_mask(graph.fiber_kind, graph.free_mask, dtype)
     zero = torch.zeros((), dtype=dtype, device=device)
-    if not graph.free_mask.any():
+    if not graph.free_mask.any() or (lambda_precond <= 0.0 and lambda_pcg <= 0.0):
         return zero, zero, 0.0
 
     lvl0 = hier.levels[0]
@@ -518,12 +632,21 @@ def _hutchinson_and_unrolled_pcg_loss(
         else:
             lane_op = lane
 
-        # Probe 1: high-frequency Gaussian on active stalk lanes
-        z_hi = torch.randn_like(g_ref_op) * lane_op
-        z1 = z_hi / torch.linalg.norm(z_hi).clamp_min(1e-12)
+        # Probe 1: high-frequency Gaussian + physical gradient direction on active stalk lanes
+        z_gauss = torch.randn_like(g_ref_op) * lane_op
+        z_gauss = z_gauss / torch.linalg.norm(z_gauss).clamp_min(1e-12)
+        g_free = g_ref_op.detach() * lane_op
+        g_n = torch.linalg.norm(g_free)
+        if float(g_n.item()) > 1e-8:
+            z_hi_raw = 0.75 * z_gauss + 0.25 * (g_free / g_n)
+        else:
+            z_hi_raw = z_gauss
+        z_hi = z_hi_raw / torch.linalg.norm(z_hi_raw).clamp_min(1e-12)
 
-        # Probe 2: 6-DOF coarse-prolongated smooth mode (directly supervises rigid/bending modes!)
-        if hier.num_levels >= 2:
+        # Probe 2: PURE 6-DOF coarse-prolongated smooth mode (100% low-frequency supervision for RG/coarse!)
+        has_coarse = hier.num_levels >= 2
+        z_lo: Optional[Tensor] = None
+        if has_coarse:
             c_lvl = rng.randint(1, hier.num_levels - 1)
             c_dim = hier.levels[c_lvl].dof_dim
             v_c = torch.randn((hier.levels[c_lvl].num_nodes, c_dim), dtype=dtype, device=device)
@@ -532,17 +655,9 @@ def _hutchinson_and_unrolled_pcg_loss(
             for lv in range(c_lvl, 0, -1):
                 v_c = prolongate_vec(v_c, hier.levels[lv])
             v_c = v_c * lane_op
-            z_smooth = v_c / torch.linalg.norm(v_c).clamp_min(1e-12)
-        else:
-            z_smooth = z1
-
-        g_free = g_ref_op.detach() * lane_op
-        g_n = torch.linalg.norm(g_free)
-        if float(g_n.item()) > 1e-8:
-            z2_raw = 0.70 * z_smooth + 0.30 * (g_free / g_n)
-        else:
-            z2_raw = z_smooth
-        z2 = z2_raw / torch.linalg.norm(z2_raw).clamp_min(1e-12)
+            v_c_n = float(torch.linalg.norm(v_c).item())
+            if v_c_n > 1e-10:
+                z_lo = v_c / v_c_n
 
         def hvp_whitened(v_tilde: Tensor) -> Tensor:
             with torch.no_grad():
@@ -550,96 +665,74 @@ def _hutchinson_and_unrolled_pcg_loss(
             (hv,) = torch.autograd.grad((g_h * v_phys).sum(), dq_h, retain_graph=True)
             hv_d = (hv * lane).detach()
             with torch.no_grad():
-                return op.whiten_grad(hv_d) + 1e-8 * v_tilde
+                return op.whiten_grad(hv_d) + GEODE_COARSEST_REG_FLOOR * v_tilde
 
-        # 1. Scale-invariant optimal-scale dual-spectrum Hutchinson loss (reuse hz_1, hz_2 for PCG!)
-        loss_hutch = zero
-        raw_errs: list[float] = []
-        hz_list: list[Optional[Tensor]] = [None, None]
-        spd_flags = [False, False]
-        terms: list[Tensor] = []
+        def _eval_probe(z_vec: Tensor) -> tuple[Optional[Tensor], float]:
+            hz = hvp_whitened(z_vec.detach()).detach()
+            if not torch.isfinite(hz).all():
+                return None, 0.0
+            rq = float((z_vec * hz).sum().item())
+            hz_norm = float(torch.linalg.norm(hz).item())
+            if rq <= 1e-9 or hz_norm > 500.0:
+                return None, 0.0
+            return hz, rq
 
-        for k_idx, z_k in enumerate((z1, z2)):
-            hz_k = hvp_whitened(z_k.detach()).detach()
-            if not torch.isfinite(hz_k).all():
-                continue
-            rq = float((z_k * hz_k).sum().item())
-            hz_norm = float(torch.linalg.norm(hz_k).item())
-            if rq <= 1e-8 or hz_norm > 500.0:
-                continue
-            hz_list[k_idx] = hz_k
-            spd_flags[k_idx] = True
-            if lambda_precond > 0.0:
-                p_hz = op.apply_whitened(hz_k)
-                p_sq = (p_hz * p_hz).sum().clamp_min(1e-12)
-                pz = (p_hz * z_k).sum()
-                alpha_opt = (pz / p_sq).clamp(0.1, 10.0)
-                err_opt = alpha_opt * p_hz - z_k
-                err_sq = (err_opt * err_opt).sum()
-                scale_anchor = 0.15 * (torch.log(alpha_opt) ** 2)
-                if torch.isfinite(err_sq):
-                    terms.append(torch.log1p(err_sq) + scale_anchor)
-                    raw_err_unscaled = ((p_hz - z_k) ** 2).sum().detach().item()
-                    raw_errs.append(math.sqrt(max(float(raw_err_unscaled), 0.0)))
-        if terms:
-            loss_hutch = sum(terms) / float(len(terms))
+        hz_hi, rq_hi = _eval_probe(z_hi)
+        hz_lo, rq_lo = _eval_probe(z_lo) if z_lo is not None else (None, 0.0)
 
-        # 2. Track 14 Exact A-Norm Monotone Unrolled PCG Loss: b = H_tilde x* => x* known exactly!
-        loss_pcg = zero
-        if lambda_pcg > 0.0 and pcg_unroll_iters > 0 and (spd_flags[0] or spd_flags[1]):
-            if spd_flags[0] and spd_flags[1] and hz_list[0] is not None and hz_list[1] is not None:
-                # Mixed smooth + high-frequency exact solution vector (optimizes full spectrum at once!)
-                w_s, w_h = 0.70, 0.30
-                x_star = (w_s * z2 + w_h * z1).detach()
-                b_pcg = (w_s * hz_list[1] + w_h * hz_list[0]).detach()
-            elif spd_flags[1] and hz_list[1] is not None:
-                x_star = z2.detach()
-                b_pcg = hz_list[1].detach()
-            else:
-                assert hz_list[0] is not None
-                x_star = z1.detach()
-                b_pcg = hz_list[0].detach()
+        n_steps_main = max(int(pcg_unroll_iters), 2)
+        n_steps_lo = max(3, n_steps_main // 2)
 
-            e0_sq = (x_star * b_pcg).sum()
-            if torch.isfinite(e0_sq) and float(e0_sq.detach().item()) > 1e-10:
-                x = torch.zeros_like(b_pcg)
-                r = b_pcg
-                z = op.apply_whitened(r)
-                p = z
-                rz = (r * z).sum()
-                steps_done = 0
-                for _ in range(pcg_unroll_iters):
-                    ap = _SymmetricMatvecFn.apply(p, hvp_whitened)
-                    pap = (p * ap).sum()
-                    p_sq = float((p * p).sum().detach().item())
-                    pap_val = float(pap.detach().item())
-                    if (
-                        not torch.isfinite(pap)
-                        or p_sq <= 1e-18
-                        or (pap_val / max(p_sq, 1e-12)) <= 1e-8
-                    ):
-                        break
-                    alpha = rz / pap.clamp_min(1e-12)
-                    x = x + alpha * p
-                    r = r - alpha * ap
-                    steps_done += 1
-                    z = op.apply_whitened(r)
-                    rz_new = (r * z).sum()
-                    if not torch.isfinite(rz_new) or float(rz_new.detach().item()) <= 1e-20:
-                        break
-                    beta = rz_new / rz.clamp_min(1e-20)
-                    p = z + beta * p
-                    rz = rz_new
-                if steps_done > 0:
-                    # Exact A-energy error: <x* - x_K, H(x* - x_K)> = <x* - x_K, r_K> >= 0 (strictly monotone!)
-                    eK_sq = ((x_star - x) * r).sum()
-                    if torch.isfinite(eK_sq):
-                        e0_safe = e0_sq.clamp_min(1e-10)
-                        ratio = (eK_sq.clamp_min(0.0) + 1e-10 * e0_safe) / e0_safe
-                        loss_pcg = 0.5 * torch.log(ratio).clamp(-10.0, 0.5)
+        spec_terms: list[Tensor] = []
+        pcg_terms: list[Tensor] = []
+        spec_vals: list[float] = []
 
-    p_err_val = sum(raw_errs) / float(len(raw_errs)) if raw_errs else 0.0
-    return loss_hutch, loss_pcg, p_err_val
+        if hz_hi is not None and hz_lo is not None and z_lo is not None:
+            # Normalize BOTH probes to unit A-energy so low-freq & high-freq contribute 50/50 at ANY kappa!
+            inv_s_hi = 1.0 / math.sqrt(rq_hi)
+            inv_s_lo = 1.0 / math.sqrt(rq_lo)
+            x_hi = (z_hi * inv_s_hi).detach()
+            b_hi = (hz_hi * inv_s_hi).detach()
+            x_lo = (z_lo * inv_s_lo).detach()
+            b_lo = (hz_lo * inv_s_lo).detach()
+
+            inv_r2 = 1.0 / math.sqrt(2.0)
+            x_mix = (x_lo + x_hi) * inv_r2
+            b_mix = (b_lo + b_hi) * inv_r2
+
+            for x_p, b_p, k_steps in ((x_mix, b_mix, n_steps_main), (x_lo, b_lo, n_steps_lo)):
+                ls, lp, sv = _unrolled_pcg_spectral_loss(x_p, b_p, op, hvp_whitened, k_steps)
+                if ls is not None and lp is not None:
+                    spec_terms.append(ls)
+                    pcg_terms.append(lp)
+                    spec_vals.append(sv)
+        elif hz_lo is not None and z_lo is not None:
+            inv_s_lo = 1.0 / math.sqrt(rq_lo)
+            ls, lp, sv = _unrolled_pcg_spectral_loss(
+                (z_lo * inv_s_lo).detach(), (hz_lo * inv_s_lo).detach(), op, hvp_whitened, n_steps_main
+            )
+            if ls is not None and lp is not None:
+                spec_terms.append(ls)
+                pcg_terms.append(lp)
+                spec_vals.append(sv)
+        elif hz_hi is not None:
+            inv_s_hi = 1.0 / math.sqrt(rq_hi)
+            ls, lp, sv = _unrolled_pcg_spectral_loss(
+                (z_hi * inv_s_hi).detach(), (hz_hi * inv_s_hi).detach(), op, hvp_whitened, n_steps_main
+            )
+            if ls is not None and lp is not None:
+                spec_terms.append(ls)
+                pcg_terms.append(lp)
+                spec_vals.append(sv)
+
+        loss_spectral = (
+            sum(spec_terms) / float(len(spec_terms)) if (spec_terms and lambda_precond > 0.0) else zero
+        )
+        loss_pcg = (
+            sum(pcg_terms) / float(len(pcg_terms)) if (pcg_terms and lambda_pcg > 0.0) else zero
+        )
+        p_err_val = sum(spec_vals) / float(len(spec_vals)) if spec_vals else 0.0
+        return loss_spectral, loss_pcg, p_err_val
 
 
 def _saddle_schur_loss(
@@ -750,11 +843,80 @@ def _sgs_flux_loss(
     return ((du_pred - du_ref) ** 2).sum() / scale
 
 
+def _build_validation_suite(
+    device: torch.device,
+) -> tuple[list[tuple[str, UnifiedScene, UnifiedState]], list[tuple[str, SaddlePointProblem]]]:
+    """Fixed deterministic multi-domain validation suite for non-regressing Head-1 checkpoint selection."""
+    pcg_cases: list[tuple[str, UnifiedScene, UnifiedState]] = [
+        (
+            "cloth_100k",
+            *make_cloth_scene(
+                grid_n=8,
+                layers=1,
+                stiffness_mu=1.0e5,
+                stiffness_lam=3.0e5,
+                bending_k=0.5,
+                with_sphere=False,
+                device=device,
+            ),
+        ),
+        ("bar_6dof", *make_3d_bending_bar_scene(nx=8, ny=2, nz=2, device=device)),
+        ("cantilever_24", *make_static_fracture_cantilever_scene(num_shards=24, side=0.2, device=device)),
+        (
+            "shell_100k",
+            *make_kirchhoff_bending_shell_scene(grid_n=8, stiffness_contrast=1.0e5, device=device),
+        ),
+        (
+            "multiphase_1000x",
+            *make_multiphase_variable_density_scene(nx=5, ny=5, nz=5, seed=77, device=device),
+        ),
+    ]
+    saddle_cases: list[tuple[str, SaddlePointProblem]] = [
+        (
+            "saddle_fsi_100x",
+            make_monolithic_fsi_saddle_scene(
+                nx=4, ny=4, nz=4, plate_n=3, rho_fluid=100.0, rho_solid=1.0, seed=77, device=device
+            ),
+        ),
+    ]
+    return pcg_cases, saddle_cases
+
+
+def _evaluate_validation_suite(
+    solver: GeodeSolver,
+    val_suite: tuple[list[tuple[str, UnifiedScene, UnifiedState]], list[tuple[str, SaddlePointProblem]]],
+) -> tuple[float, dict[str, int]]:
+    """Return geometric mean Krylov iteration count across the fixed validation suite."""
+    was_training = solver.training
+    solver.eval()
+    pcg_cases, saddle_cases = val_suite
+    iters_map: dict[str, int] = {}
+    log_sum = 0.0
+    count = 0
+    with torch.no_grad():
+        for name, sc, st in pcg_cases:
+            res = benchmark_linear_pcg(solver, sc, st, max_iters=160, tol=1e-6)
+            it = max(int(res["geode_iters"]), 1)
+            iters_map[name] = it
+            log_sum += math.log(float(it))
+            count += 1
+        for name, prob in saddle_cases:
+            res = benchmark_saddle_minres(solver, prob, max_iters=180, tol=1e-6)
+            it = max(int(res["geode_iters"]), 1)
+            iters_map[name] = it
+            log_sum += math.log(float(it))
+            count += 1
+    if was_training:
+        solver.train()
+    gmean = math.exp(log_sum / float(max(count, 1)))
+    return gmean, iters_map
+
+
 def train_geode(
     solver: GeodeSolver,
     cfg: Optional[TrainConfig] = None,
 ) -> dict[str, list[float]]:
-    """Train GEODE 0001 unsupervised via Exact A-Norm Operator-Fusion + 14-Domain Multiphysics Curriculum."""
+    """Train GEODE 0002 unsupervised via Decoupled Spectral Operator-Fusion + 14-Domain Curriculum."""
     cfg = cfg or TrainConfig()
     device = torch.device(cfg.device)
     solver.to(device)
@@ -763,21 +925,23 @@ def train_geode(
     rng = random.Random(cfg.seed)
     torch.manual_seed(cfg.seed)
 
-    mg_params = []
+    # Track 15: Separate gentle LR groups for RG gain (weight decay toward fixed point raw=0 -> gamma=1)
+    # and coarsest regularization / fallback polynomial (no weight decay toward 0).
+    rg_params = []
+    reg_params = []
     base_params = []
     for pname, p in solver.named_parameters():
-        if (
-            "coarse_gain" in pname
-            or "coarse_poly" in pname
-            or "rg_gain_mlp" in pname
-            or "coarsest_reg" in pname
-        ):
-            mg_params.append(p)
+        if "rg_gain_mlp" in pname or "coarse_gain" in pname:
+            rg_params.append(p)
+        elif "coarsest_reg" in pname or "coarse_poly" in pname:
+            reg_params.append(p)
         else:
             base_params.append(p)
     param_groups = [{"params": base_params, "lr": cfg.lr, "weight_decay": cfg.weight_decay}]
-    if mg_params:
-        param_groups.append({"params": mg_params, "lr": cfg.lr * 2.0, "weight_decay": 0.0})
+    if rg_params:
+        param_groups.append({"params": rg_params, "lr": cfg.lr * 0.5, "weight_decay": 1e-4})
+    if reg_params:
+        param_groups.append({"params": reg_params, "lr": cfg.lr * 0.25, "weight_decay": 0.0})
     optimizer = torch.optim.AdamW(param_groups)
     accum_steps = max(1, min(int(cfg.accum_steps), max(int(cfg.total_steps), 1)))
     num_opt_steps = max(1, math.ceil(cfg.total_steps / float(accum_steps)))
@@ -811,11 +975,29 @@ def train_geode(
         "pcg_log_ratio": [],
         "saddle_loss": [],
         "sgs_loss": [],
+        "val_step": [],
+        "val_gmean_iters": [],
     }
     t0 = time.perf_counter()
-    ema_loss: Optional[float] = None
-    best_ema_loss = float("inf")
+
+    # Fixed deterministic validation suite guarantees trained Head-1 can NEVER regress below step-0 init!
+    val_every = cfg.val_every
+    if val_every == 0 and cfg.total_steps >= 100:
+        val_every = max(50, cfg.total_steps // 10)
+    val_suite = _build_validation_suite(device) if val_every > 0 else None
+    init_head1_state: Optional[dict[str, Tensor]] = None
+    best_val_score = float("inf")
     best_state_dict: Optional[dict[str, Tensor]] = None
+    if val_suite is not None:
+        init_head1_state = {
+            k: v.detach().cpu().clone() for k, v in solver.state_dict().items() if _is_head1_param(k)
+        }
+        best_val_score, val_map0 = _evaluate_validation_suite(solver, val_suite)
+        history["val_step"].append(0.0)
+        history["val_gmean_iters"].append(best_val_score)
+        if cfg.log_every > 0:
+            summary0 = " ".join(f"{k}={v}" for k, v in val_map0.items())
+            print(f"[GEODE {GEODE_MODEL_VERSION} val  step    0] gmean={best_val_score:.2f} | {summary0}")
 
     optimizer.zero_grad(set_to_none=True)
     accum_count = 0
@@ -850,26 +1032,33 @@ def train_geode(
         K = cfg.unroll_iters
         weights = [0.5 + 0.5 * (k + 1) / K for k in range(K)]
         w_sum = sum(weights)
+        train_stage1 = scfg.use_momentum_head and solver.mom_enc is not None and solver.mom_head is not None
 
         valid_rollout = True
         st_precond: Optional[UnifiedState] = None
         graph_precond: Optional[SheafGraph] = None
         hier_precond: Optional[AmgHierarchy] = None
-        op_precond: Optional[GeodeLinearOperator] = None
         best_precond_E = float(E0_val.item())
         for k in range(K):
             if k > 0:
                 graph = scene.build_sheaf_graph(st.detach())
                 hier = refresh_amg_metrics(hier, graph)
             st_before_k = st.detach()
-            dq_prop, op_k, next_state = solver.propose_step(
-                graph, hier, cur_g, state=step_state, iteration=k, use_momentum=scfg.use_momentum_head
+            # Track 15: Always detach Head-1 P_theta(G) during nonlinear rollout so line-search-free
+            # energy/residual updates train ONLY Stage-1 (mom_enc, mom_head, mem_gate, mem_cand)!
+            dq_prop, _op_k, next_state = solver.propose_step(
+                graph,
+                hier,
+                cur_g,
+                state=step_state,
+                iteration=k,
+                use_momentum=train_stage1,
+                detach_spd_op=True,
             )
             if k == 0:
                 st_precond = st_before_k
                 graph_precond = graph
                 hier_precond = hier
-                op_precond = op_k
 
             # Track 14: Scale-consistent whitened trust-region cap + physical safety guard
             dq_w = graph.whiten_disp(dq_prop, D_sqrt0, R6_sqrt0)
@@ -884,7 +1073,7 @@ def train_geode(
                 dq_applied = dq_safe
 
             st = scene.retract(st, dq_applied)
-            E_k, g_k = scene.energy_and_grad(st, create_graph=(k == K - 1))
+            E_k, g_k = scene.energy_and_grad(st, create_graph=(train_stage1 and k == K - 1))
             if not torch.isfinite(E_k) or not torch.isfinite(g_k).all():
                 valid_rollout = False
                 break
@@ -894,10 +1083,10 @@ def train_geode(
                 st_precond = st_before_k
                 graph_precond = graph
                 hier_precond = hier
-                op_precond = op_k
 
-            de_norm = ((E_k - E0_val) / g0_w_sq).clamp(-20.0, 20.0)
-            loss_energy = loss_energy + (weights[k] / w_sum) * de_norm
+            # Smooth asinh energy scaling prevents +/-20 clipping variance from dominating gradients
+            de_raw = ((E_k - E0_val) / g0_w_sq).clamp(-100.0, 100.0)
+            loss_energy = loss_energy + (weights[k] / w_sum) * torch.asinh(de_raw)
 
             step_state = solver.record_applied_step(
                 graph,
@@ -907,13 +1096,14 @@ def train_geode(
                     prev_s2_tilde=next_state.prev_s2_tilde,
                     prev_r_trunc_tilde=next_state.prev_r_trunc_tilde,
                     prev_trunc_ratio=next_state.prev_trunc_ratio,
-                    mem_levels=[m.detach() if m is not None else None for m in next_state.mem_levels],
+                    # Keep short K-step GRU memory graph live so mem_gate & mem_cand actually train!
+                    mem_levels=list(next_state.mem_levels) if train_stage1 else [],
                 ),
                 dq_prop.detach(),
                 dq_applied.detach(),
                 hierarchy=hier,
             )
-            cur_g = g_k if k == K - 1 else g_k.detach()
+            cur_g = g_k if (train_stage1 and k == K - 1) else g_k.detach()
 
         if not valid_rollout:
             pool[idx] = _sample_procedural_scene(stage, rng, device, scfg.num_levels, **hier_kwargs)
@@ -930,8 +1120,9 @@ def train_geode(
             and st_precond is not None
             and graph_precond is not None
             and hier_precond is not None
-            and op_precond is not None
         ):
+            # Build ONE live differentiable residual-free Head-1 operator on the best rollout state!
+            op_precond, _, _ = solver.build_operator(graph_precond, hier_precond)
             loss_precond, loss_pcg, precond_err_val = _hutchinson_and_unrolled_pcg_loss(
                 scene,
                 st_precond,
@@ -956,8 +1147,7 @@ def train_geode(
             loss_sgs = _sgs_flux_loss(solver, rng, device).to(st.x.dtype)
 
         loss = (
-            loss_energy
-            + cfg.lambda_res * torch.log1p(rel_res_sq)
+            (loss_energy + cfg.lambda_res * torch.log1p(rel_res_sq) if train_stage1 else 0.0)
             + cfg.lambda_precond * loss_precond
             + cfg.lambda_pcg * loss_pcg
             + cfg.lambda_saddle * loss_saddle
@@ -965,20 +1155,15 @@ def train_geode(
         )
 
         if torch.isfinite(loss) and float(rel_res_sq.detach().item()) < 1.0e4:
-            (loss / float(accum_steps)).backward()
-            accum_count += 1
-            if accum_count >= accum_steps or step == cfg.total_steps:
-                torch.nn.utils.clip_grad_norm_(solver.parameters(), cfg.grad_clip)
-                optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
-                accum_count = 0
-
-            loss_scalar = float(loss.detach().item())
-            ema_loss = loss_scalar if ema_loss is None else (0.95 * ema_loss + 0.05 * loss_scalar)
-            if cfg.total_steps >= 100 and step >= int(0.55 * cfg.total_steps) and ema_loss < best_ema_loss:
-                best_ema_loss = ema_loss
-                best_state_dict = {k: v.detach().cpu().clone() for k, v in solver.state_dict().items()}
+            if loss.requires_grad:
+                (loss / float(accum_steps)).backward()
+                accum_count += 1
+                if accum_count >= accum_steps or step == cfg.total_steps:
+                    torch.nn.utils.clip_grad_norm_(solver.parameters(), cfg.grad_clip)
+                    optimizer.step()
+                    scheduler.step()
+                    optimizer.zero_grad(set_to_none=True)
+                    accum_count = 0
 
             if float(rel_res_sq.detach().item()) < 5.0:
                 pool[idx] = _advance_scene_tick(entry, st, scfg.num_levels, **hier_kwargs)
@@ -1001,21 +1186,59 @@ def train_geode(
             if cfg.log_every > 0 and (step % cfg.log_every == 0 or step == 1 or step == cfg.total_steps):
                 elapsed = time.perf_counter() - t0
                 print(
-                    f"[GEODE 0001 step {step:4d}/{cfg.total_steps} | stg {stage} | {entry.domain:17s}] "
+                    f"[GEODE {GEODE_MODEL_VERSION} step {step:4d}/{cfg.total_steps} | stg {stage} | {entry.domain:17s}] "
                     f"loss={loss.item():+.4f} | rel_res={rel_res_val:.4f} | "
-                    f"p_err={precond_err_val:.3f} | pcgA={pcg_val:+.3f} | "
+                    f"spec={precond_err_val:.3f} | pcgA={pcg_val:+.3f} | "
                     f"sad={sad_val:+.3f} | lr={scheduler.get_last_lr()[0]:.2e} | {elapsed:.1f}s"
                 )
         else:
             pool[idx] = _sample_procedural_scene(stage, rng, device, scfg.num_levels, **hier_kwargs)
+
+        if val_suite is not None and step % val_every == 0 and step < cfg.total_steps:
+            val_score, val_map = _evaluate_validation_suite(solver, val_suite)
+            history["val_step"].append(float(step))
+            history["val_gmean_iters"].append(val_score)
+            improved = val_score < best_val_score
+            if improved:
+                best_val_score = val_score
+                best_state_dict = {k: v.detach().cpu().clone() for k, v in solver.state_dict().items()}
+            if cfg.log_every > 0:
+                tag = " *BEST*" if improved else ""
+                summary = " ".join(f"{k}={v}" for k, v in val_map.items())
+                print(
+                    f"[GEODE {GEODE_MODEL_VERSION} val  step {step:4d}] "
+                    f"gmean={val_score:.2f} (best={best_val_score:.2f}){tag} | {summary}"
+                )
 
     if accum_count > 0:
         torch.nn.utils.clip_grad_norm_(solver.parameters(), cfg.grad_clip)
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
+    if val_suite is not None:
+        val_score, val_map = _evaluate_validation_suite(solver, val_suite)
+        history["val_step"].append(float(cfg.total_steps))
+        history["val_gmean_iters"].append(val_score)
+        improved = val_score < best_val_score
+        if improved:
+            best_val_score = val_score
+            best_state_dict = {k: v.detach().cpu().clone() for k, v in solver.state_dict().items()}
+        if cfg.log_every > 0:
+            tag = " *BEST*" if improved else ""
+            summary = " ".join(f"{k}={v}" for k, v in val_map.items())
+            print(
+                f"[GEODE {GEODE_MODEL_VERSION} val  step {cfg.total_steps:4d}] "
+                f"gmean={val_score:.2f} (best={best_val_score:.2f}){tag} | {summary}"
+            )
+
     if best_state_dict is not None:
         solver.load_state_dict({k: v.to(device) for k, v in best_state_dict.items()})
+    elif init_head1_state is not None:
+        # Never allow Head-1 to regress below step-0 init while preserving trained Stage-1 & SGS heads.
+        cur_sd = solver.state_dict()
+        for k, v in init_head1_state.items():
+            cur_sd[k] = v.to(device)
+        solver.load_state_dict(cur_sd)
 
     solver.eval()
     return history

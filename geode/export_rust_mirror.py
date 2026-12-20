@@ -29,6 +29,8 @@ from geode.spec import (
     FIBER_RIGID_LIN,
     FIBER_ROD_FRAME,
     FIBER_SCALAR_FIELD,
+    GEODE_COARSEST_REG_FLOOR,
+    GEODE_COARSEST_REG_SPAN,
     GEODE_EDGE_OUT_CHANNELS,
     GEODE_EDGE_SCALARS,
     GEODE_HYPER_LEN,
@@ -39,8 +41,10 @@ from geode.spec import (
     GEODE_MOM_SCALARS,
     GEODE_NODE_SCALARS,
     GEODE_NONCOMMERCIAL_LICENSE,
+    GEODE_RG_GAIN_DELTA_MAX,
     GEODE_RG_GAIN_HIDDEN,
     GEODE_RG_GAIN_SCALARS,
+    GEODE_SCALE_DELTA_MAX,
     GEODE_SGS_OUT_CHANNELS,
     GEODE_SGS_SCALARS,
     GEODE_SPD_OUT_CHANNELS,
@@ -134,6 +138,11 @@ pub const GEODE_MOM_OUT_CHANNELS: usize = {GEODE_MOM_OUT_CHANNELS};
 pub const GEODE_SGS_OUT_CHANNELS: usize = {GEODE_SGS_OUT_CHANNELS};
 pub const GEODE_RG_GAIN_HIDDEN: usize = {GEODE_RG_GAIN_HIDDEN};
 pub const GEODE_HYPER_LEN: usize = {GEODE_HYPER_LEN};
+
+pub const GEODE_RG_GAIN_DELTA_MAX: f32 = {_rust_val(GEODE_RG_GAIN_DELTA_MAX)};
+pub const GEODE_SCALE_DELTA_MAX: f32 = {_rust_val(GEODE_SCALE_DELTA_MAX)};
+pub const GEODE_COARSEST_REG_FLOOR: f64 = {_rust_val(GEODE_COARSEST_REG_FLOOR)};
+pub const GEODE_COARSEST_REG_SPAN: f64 = {_rust_val(GEODE_COARSEST_REG_SPAN)};
 
 pub const GEODE_FIBER_DEFORMABLE: u8 = {FIBER_DEFORMABLE};
 pub const GEODE_FIBER_RIGID_LINEAR: u8 = {FIBER_RIGID_LIN};
@@ -331,10 +340,22 @@ impl GeodeConfig {{
             self.min_coarse_nodes as f32,
             self.sgs_rev_max_angle,
             self.omega_max,
-            if self.use_aniso_tensor_sheaf {{ 1.0 }} else {{ 0.0 }},
+            if self.use_aniso_tensor_sheaf {{
+                1.0
+            }} else {{
+                0.0
+            }},
             if self.use_galerkin_coarse {{ 1.0 }} else {{ 0.0 }},
-            if self.use_multiplicative_vcycle {{ 1.0 }} else {{ 0.0 }},
-            if self.use_coarsest_direct_solve {{ 1.0 }} else {{ 0.0 }},
+            if self.use_multiplicative_vcycle {{
+                1.0
+            }} else {{
+                0.0
+            }},
+            if self.use_coarsest_direct_solve {{
+                1.0
+            }} else {{
+                0.0
+            }},
             if self.use_residual_free_spd {{ 1.0 }} else {{ 0.0 }},
         ]
     }}
@@ -434,7 +455,7 @@ fn geode_edge_l2(
     scratch[eh + idx] = silu(acc);
 }}
 
-// Pass 3: GEODE 0001 4-channel EdgeMLP output (H_e -> 4: w_par, w_perp, w_rot, w_prol) into output_buf[0 .. 4*E]
+// Pass 3: GEODE {GEODE_MODEL_VERSION} 4-channel EdgeMLP output (H_e -> 4: w_par, w_perp, w_rot, w_prol) into output_buf[0 .. 4*E]
 @compute @workgroup_size(64)
 fn geode_edge_out(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -681,7 +702,7 @@ def export_rust_mirror(out_dir: str | Path) -> tuple[Path, Path]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate GEODE 0001 Rust schema & WGSL MLP kernels")
+    parser = argparse.ArgumentParser(description=f"Generate GEODE {GEODE_MODEL_VERSION} Rust schema & WGSL MLP kernels")
     parser.add_argument("--out-dir", required=True, help="Output directory for schema.rs & geode_mlp.wgsl")
     args = parser.parse_args()
     schema_path, wgsl_path = export_rust_mirror(args.out_dir)
