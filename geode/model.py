@@ -2326,6 +2326,138 @@ class GeodeSolver(nn.Module):
         t_beer = torch.exp(-tau)
         return torch.where(is_clumped, t_gamma, t_beer)
 
+    @staticmethod
+    def ggl2_clumped_transmittance(sigma_t_ds: Tensor, clumping_beta: Tensor) -> Tensor:
+        """Track 19 — Semigroup-invariant 2-point Generalized Gauss-Laguerre transmittance:
+
+            lam_+ = 1 + beta + sqrt(beta * (1 + beta)),   lam_- = (1 + beta) / lam_+,
+            w_-   = 0.5 + 0.5 * sqrt(beta / (1 + beta)),  w_+   = 1 - w_-,
+            T_GGL2(tau; beta) = w_- * exp(-lam_- * tau) + w_+ * exp(-lam_+ * tau).
+
+        Matches `industrial-kerf/crates/compute/kerf-sim/src/accel/transport/volumetric/sweep.rs`:
+        invariant under arbitrary voxel/segment subdivision, matches moments 0..3 of
+        Gamma(1/beta, 1/beta), obeys Jensen's inequality, and reduces exactly to Beer-Lambert at beta=0.
+        """
+        tau = sigma_t_ds.clamp_min(0.0)
+        beta = clumping_beta.clamp(0.0, GEODE_SGS_CLUMPING_MAX)
+        disc = torch.sqrt(beta * (1.0 + beta))
+        lam_p = 1.0 + beta + disc
+        lam_m = (1.0 + beta) / lam_p.clamp_min(1e-12)
+        ratio = torch.sqrt(beta / (1.0 + beta).clamp_min(1e-12))
+        w_m = 0.5 + 0.5 * ratio
+        w_p = 0.5 - 0.5 * ratio
+        return w_m * torch.exp(-lam_m * tau) + w_p * torch.exp(-lam_p * tau)
+
+    @staticmethod
+    def phi_cell_factor_3d_clumped(tau_h: Tensor, clumping_beta: Tensor) -> Tensor:
+        """Track 19 — Exact 2-point GGL 3D cell-averaged clumped RC-DSA diffusivity factor:
+
+            Phi_3D^clump(tau_h, beta) = (w_- / lam_-^2) Phi_3D(lam_- tau_h)
+                                      + (w_+ / lam_+^2) Phi_3D(lam_+ tau_h)
+
+        Matches `industrial-kerf/volumetric.rs::phi_cell_factor_3d_clumped`, reducing to
+        Larsen-Vasques non-classical diffusivity `(1 + 4 beta) / (1 + beta)` as `tau_h -> 0`
+        and eliminating thick-cell RC-DSA stalling for `tau_h >> 1`.
+        """
+        gl_mu = (
+            0.069_431_844_202_973_71,
+            0.330_009_478_207_571_87,
+            0.669_990_521_792_428_1,
+            0.930_568_155_797_026_3,
+        )
+        gl_w = (
+            0.173_927_422_568_726_93,
+            0.326_072_577_431_273_07,
+            0.326_072_577_431_273_07,
+            0.173_927_422_568_726_93,
+        )
+
+        def _phi3d(t_in: Tensor) -> Tensor:
+            t = t_in.clamp_min(0.0)
+            acc = torch.zeros_like(t)
+            for mu, w in zip(gl_mu, gl_w):
+                x = 0.5 * t / mu
+                x_safe = x.clamp(min=1e-4, max=40.0)
+                r = x_safe / torch.sinh(x_safe)
+                phi_mid = r * r * torch.cosh(x_safe)
+                phi_small = 1.0 + (x * x) / 6.0
+                phi1d = torch.where(x <= 1e-4, phi_small, torch.where(x >= 40.0, torch.zeros_like(x), phi_mid))
+                acc = acc + (w * mu * mu) * phi1d
+            return (3.0 * acc).clamp(1e-12, 1.2)
+
+        t0 = tau_h.clamp_min(0.0)
+        beta = clumping_beta.clamp(0.0, GEODE_SGS_CLUMPING_MAX)
+        disc = torch.sqrt(beta * (1.0 + beta))
+        lam_p = 1.0 + beta + disc
+        lam_m = (1.0 + beta) / lam_p.clamp_min(1e-12)
+        ratio = torch.sqrt(beta / (1.0 + beta).clamp_min(1e-12))
+        w_m = 0.5 + 0.5 * ratio
+        w_p = 0.5 - 0.5 * ratio
+        out = (w_m / (lam_m * lam_m)) * _phi3d(lam_m * t0) + (w_p / (lam_p * lam_p)) * _phi3d(lam_p * t0)
+        return out.clamp(1e-12, 3.6)
+
+    @staticmethod
+    def redheffer_slab_2port(dtau: Tensor, albedo: Tensor) -> tuple[Tensor, Tensor]:
+        """Exact symmetric 2-stream radiative slab scattering `(r, t)` across optical depth `dtau`.
+
+        Matches `industrial-kerf/crates/compute/kerf-sim/src/accel/transport.rs::redheffer_slab_2port`.
+        """
+        t = dtau.clamp_min(0.0)
+        one_m_w = 1.0 - albedo.clamp(0.0, 1.0)
+        r_pure = t / (2.0 + t)
+        t_pure = 1.0 - r_pure
+        k = torch.sqrt(one_m_w.clamp_min(1e-14))
+        r_inf = (1.0 - k) / (1.0 + k)
+        e = torch.exp(-k * t)
+        e2, r2 = e * e, r_inf * r_inf
+        denom = (1.0 - r2 * e2).clamp_min(1e-15)
+        r_abs = (r_inf * (1.0 - e2) / denom).clamp(0.0, 1.0)
+        t_abs = ((1.0 - r2) * e / denom).clamp(0.0, 1.0)
+        is_pure = one_m_w <= 1e-10
+        r = torch.where(is_pure, r_pure, r_abs)
+        tr = torch.where(is_pure, t_pure, t_abs)
+        is_zero = t <= 1e-12
+        return (
+            torch.where(is_zero, torch.zeros_like(r), r),
+            torch.where(is_zero, torch.ones_like(tr), tr),
+        )
+
+    @staticmethod
+    def redheffer_star_merge_2port(
+        r_a_l: Tensor,
+        r_a_r: Tensor,
+        t_a: Tensor,
+        r_b_l: Tensor,
+        r_b_r: Tensor,
+        t_b: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Exact reciprocal 2-port Redheffer Star-Product `S_A ★ S_B` for `(r_L, r_R, t)` ports."""
+        inv = 1.0 / (1.0 - r_a_r * r_b_l).clamp_min(1e-15)
+        r_l = (r_a_l + (t_a * t_a) * r_b_l * inv).clamp(0.0, 1.0)
+        r_r = (r_b_r + (t_b * t_b) * r_a_r * inv).clamp(0.0, 1.0)
+        t = (t_a * t_b * inv).clamp(0.0, 1.0)
+        return r_l, r_r, t
+
+    @staticmethod
+    def redheffer_to_cayley_admittance(r_l: Tensor, r_r: Tensor, t: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Exact Cayley transform `Y = (I - S)(I + S)^{-1}` lowering `(r_L, r_R, t)` to `(y_L, y_R, g_e)`."""
+        delta = ((1.0 + r_l) * (1.0 + r_r) - t * t).clamp_min(1e-15)
+        g_e = (2.0 * t) / delta
+        y11 = ((1.0 - r_l) * (1.0 + r_r) + t * t) / delta
+        y22 = ((1.0 - r_r) * (1.0 + r_l) + t * t) / delta
+        return y11 - g_e, y22 - g_e, g_e
+
+    @staticmethod
+    def cayley_admittance_to_redheffer(y_l: Tensor, y_r: Tensor, g_e: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Exact inverse Cayley transform `S = (I - Y)(I + Y)^{-1}` lifting `(y_L, y_R, g_e)` to `(r_L, r_R, t)`."""
+        y11 = y_l + g_e
+        y22 = y_r + g_e
+        delta = ((1.0 + y11) * (1.0 + y22) - g_e * g_e).clamp_min(1e-15)
+        r_l = ((1.0 - y11) * (1.0 + y22) + g_e * g_e) / delta
+        r_r = ((1.0 - y22) * (1.0 + y11) + g_e * g_e) / delta
+        t = (2.0 * g_e) / delta
+        return r_l, r_r, t
+
     def apply_metriplectic_sgs_with_clumping(
         self,
         u_vel: Tensor,
