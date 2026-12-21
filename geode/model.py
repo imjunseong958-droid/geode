@@ -888,26 +888,43 @@ def _assemble_coarsest_chol_batched(
     device = level.D_inv_sqrt.device
     dtype = torch.float64
 
-    free_lists: list[Tensor] = []
-    n_f_list: list[int] = []
-    for b in range(B):
-        s, e = offsets[b], offsets[b + 1]
-        fb = torch.nonzero(level.free_mask[s:e], as_tuple=False).squeeze(-1) + s
-        free_lists.append(fb)
-        n_f_list.append(int(fb.numel()))
+    cached_bf = level._cached_batched_free
+    if cached_bf is not None and cached_bf[0].device == device:
+        flat_free_idx, flat_slot_idx, N_f_max, free_lists, any_zm = cached_bf
+    else:
+        free_lists = []
+        n_f_list: list[int] = []
+        for b in range(B):
+            s, e = offsets[b], offsets[b + 1]
+            fb = torch.nonzero(level.free_mask[s:e], as_tuple=False).squeeze(-1) + s
+            free_lists.append(fb)
+            n_f_list.append(int(fb.numel()))
 
-    N_f_max = max(n_f_list) if n_f_list else 0
+        N_f_max = max(n_f_list) if n_f_list else 0
+        if N_f_max == 0:
+            return None
+        flat_free_idx = torch.cat(free_lists, dim=0)
+        slot_lists = [
+            torch.arange(n_f, dtype=torch.long, device=device) + b * N_f_max
+            for b, n_f in enumerate(n_f_list)
+            if n_f > 0
+        ]
+        flat_slot_idx = torch.cat(slot_lists, dim=0)
+        any_zm = bool(
+            level.nullspace_zero_mean is not None
+            and level.fiber_kind is not None
+            and level.D_sqrt is not None
+            and bool(
+                (level.nullspace_zero_mean[flat_free_idx] & (level.fiber_kind[flat_free_idx] == FIBER_SCALAR_FIELD))
+                .any()
+                .item()
+            )
+        )
+        level._cached_batched_free = (flat_free_idx, flat_slot_idx, N_f_max, free_lists, any_zm)
+
     M_max = N_f_max * d_L
     if N_f_max == 0 or M_max > 96:
         return None
-
-    flat_free_idx = torch.cat(free_lists, dim=0)
-    slot_lists = [
-        torch.arange(n_f, dtype=torch.long, device=device) + b * N_f_max
-        for b, n_f in enumerate(n_f_list)
-        if n_f > 0
-    ]
-    flat_slot_idx = torch.cat(slot_lists, dim=0)
 
     eye_d = torch.eye(d_L, dtype=dtype, device=device)
     A_blocks = torch.zeros((B * N_f_max * N_f_max, d_L, d_L), dtype=dtype, device=device)
@@ -996,34 +1013,29 @@ def _assemble_coarsest_chol_batched(
     A_batch = A_blocks.view(B, N_f_max, N_f_max, d_L, d_L).permute(0, 1, 3, 2, 4).reshape(B, M_max, M_max)
 
     # Per-graph closed-Neumann rank-1 pinning if any sub-graph carries nullspace_zero_mean
-    if level.nullspace_zero_mean is not None and level.fiber_kind is not None and level.D_sqrt is not None:
-        any_zm = bool(
-            (level.nullspace_zero_mean[flat_free_idx] & (level.fiber_kind[flat_free_idx] == FIBER_SCALAR_FIELD))
-            .any()
-            .item()
-        )
-        if any_zm:
-            A_list = list(A_batch.unbind(0))
-            for b, fb in enumerate(free_lists):
-                if fb.numel() == 0:
-                    continue
-                zm_b = level.nullspace_zero_mean[fb] & (level.fiber_kind[fb] == FIBER_SCALAR_FIELD)
-                if bool(zm_b.any().item()):
-                    M_tb = (
-                        level.M_tilde[fb].to(dtype)
-                        if level.M_tilde is not None
-                        else torch.zeros((fb.numel(), d_L, d_L), dtype=dtype, device=device)
-                    )
-                    if float(M_tb[zm_b, 0, 0].abs().max().item()) < 1e-8:
-                        zm_nodes = fb[zm_b]
-                        zm_lanes = torch.nonzero(zm_b, as_tuple=False).squeeze(-1) * d_L
-                        v_vals = level.D_sqrt[zm_nodes, 0, 0].to(dtype)
-                        v_norm = torch.linalg.norm(v_vals)
-                        if float(v_norm.item()) > 1e-12:
-                            v_zm = torch.zeros((M_max, 1), dtype=dtype, device=device)
-                            v_zm[zm_lanes, 0] = v_vals / v_norm
-                            A_list[b] = A_list[b] + v_zm @ v_zm.T
-            A_batch = torch.stack(A_list, dim=0)
+    if any_zm:
+        assert level.nullspace_zero_mean is not None and level.fiber_kind is not None and level.D_sqrt is not None
+        A_list = list(A_batch.unbind(0))
+        for b, fb in enumerate(free_lists):
+            if fb.numel() == 0:
+                continue
+            zm_b = level.nullspace_zero_mean[fb] & (level.fiber_kind[fb] == FIBER_SCALAR_FIELD)
+            if bool(zm_b.any().item()):
+                M_tb = (
+                    level.M_tilde[fb].to(dtype)
+                    if level.M_tilde is not None
+                    else torch.zeros((fb.numel(), d_L, d_L), dtype=dtype, device=device)
+                )
+                if float(M_tb[zm_b, 0, 0].abs().max().item()) < 1e-8:
+                    zm_nodes = fb[zm_b]
+                    zm_lanes = torch.nonzero(zm_b, as_tuple=False).squeeze(-1) * d_L
+                    v_vals = level.D_sqrt[zm_nodes, 0, 0].to(dtype)
+                    v_norm = torch.linalg.norm(v_vals)
+                    if float(v_norm.item()) > 1e-12:
+                        v_zm = torch.zeros((M_max, 1), dtype=dtype, device=device)
+                        v_zm[zm_lanes, 0] = v_vals / v_norm
+                        A_list[b] = A_list[b] + v_zm @ v_zm.T
+        A_batch = torch.stack(A_list, dim=0)
 
     A_batch = 0.5 * (A_batch + A_batch.transpose(-1, -2))
     L_chol, info = torch.linalg.cholesky_ex(A_batch)
@@ -1951,7 +1963,10 @@ class GeodeSolver(nn.Module):
                 if batched_res is not None:
                     coarsest_chol, coarsest_free_idx, coarsest_batch_slot, coarsest_batch_nf_max = batched_res
             else:
-                free_idx = torch.nonzero(level.free_mask, as_tuple=False).squeeze(-1)
+                free_idx = level._cached_free_idx
+                if free_idx is None:
+                    free_idx = torch.nonzero(level.free_mask, as_tuple=False).squeeze(-1)
+                    level._cached_free_idx = free_idx
                 n_free = int(free_idx.numel())
                 if 0 < n_free and (n_free * d <= 96):
                     coarsest_chol = _assemble_coarsest_chol(
@@ -2483,6 +2498,8 @@ class GeodeSolver(nn.Module):
         visc_decay: float = 0.25,
         cascade_fraction: float = 0.65,
         k_wave: Optional[Tensor] = None,
+        *,
+        compute_stats: bool = True,
     ) -> tuple[Tensor, Tensor, Tensor, dict[str, float]]:
         """Track 10 + Track 19 — Full Metriplectic / GENERIC (L, M, e_sgs) Wave-Packet SGS Closure
         plus Non-Exponential Optical Clumping predictor `clumping_beta` in `[0, GEODE_SGS_CLUMPING_MAX]`.
@@ -2503,12 +2520,14 @@ class GeodeSolver(nn.Module):
         track_reservoir = e_sgs is not None
         e_old = e_sgs.clamp_min(0.0) if e_sgs is not None else torch.zeros(N, dtype=dtype, device=device)
 
-        ke_before = 0.5 * float((u_vel * u_vel).sum().detach().item())
-        e_sgs_before = float(e_old.sum().detach().item())
-        e_tot_before = ke_before + e_sgs_before
-
         if edges.num_edges == 0 or self.sgs_flux_head is None or dt <= 0.0:
             zero_beta = torch.zeros(N, dtype=dtype, device=device)
+            if not compute_stats:
+                return u_vel, e_old, zero_beta, {}
+            ke_before, e_sgs_before = torch.stack(
+                [0.5 * (u_vel * u_vel).sum().detach(), e_old.sum().detach()]
+            ).tolist()
+            e_tot_before = ke_before + e_sgs_before
             return u_vel, e_old, zero_beta, {
                 "ke_before": ke_before,
                 "ke_after": ke_before,
@@ -2594,7 +2613,7 @@ class GeodeSolver(nn.Module):
             clumping_beta = torch.zeros(N, dtype=dtype, device=device)
 
         # Step A — Reversible Gyroscopic Vortex-Tilting Poisson Bracket L = -L^T
-        rev_flux_norm = 0.0
+        rev_flux_norm_t = torch.zeros((), dtype=dtype, device=device)
         if self.cfg.use_metriplectic_sgs:
             theta_rev = (
                 self.cfg.sgs_rev_max_angle
@@ -2619,7 +2638,8 @@ class GeodeSolver(nn.Module):
             delta_rev.index_add_(0, src, flux_rev)
             delta_rev.index_add_(0, dst, -flux_rev)
             u_rev = u_vel + delta_rev
-            rev_flux_norm = float(torch.linalg.norm(delta_rev).detach().item())
+            if compute_stats:
+                rev_flux_norm_t = torch.linalg.norm(delta_rev).detach()
         else:
             u_rev = u_vel
 
@@ -2637,7 +2657,7 @@ class GeodeSolver(nn.Module):
         delta_diss.index_add_(0, dst, -flux_diss)
         u_mid = u_rev + delta_diss
 
-        # Update subgrid turbulent energy reservoir e_sgs >= 0 from resolved KE cascade
+        # Update subgrid turbulent energy reservoir e_sgs >= 0 from resolved KE cascade (branchless!)
         ke_vel_t = 0.5 * (u_vel * u_vel).sum()
         ke_mid_t = 0.5 * (u_mid * u_mid).sum()
         ke_drop_t = (ke_vel_t - ke_mid_t).clamp_min(0.0)
@@ -2649,15 +2669,16 @@ class GeodeSolver(nn.Module):
         node_diss_w.index_add_(0, src, 0.5 * edge_diss_w)
         node_diss_w.index_add_(0, dst, 0.5 * edge_diss_w)
         w_sum = node_diss_w.sum()
-        if float(w_sum.detach().item()) > 1e-18:
-            e_cascade = (cascade_fraction * ke_drop_t) * (node_diss_w / w_sum.clamp_min(1e-18))
-        else:
-            e_cascade = torch.zeros_like(e_old)
+        has_diss = w_sum > 1e-18
+        e_cascade_raw = (cascade_fraction * ke_drop_t) * (node_diss_w / w_sum.clamp_min(1e-18))
+        e_cascade = torch.where(has_diss, e_cascade_raw, torch.zeros_like(e_old))
         e_mid = (e_decayed + e_cascade).clamp_min(0.0)
 
-        # Step C — Energy-Budgeted Controlled Shear Backscatter (e_sgs -> u)
-        bs_ke_val = 0.0
-        if self.cfg.use_metriplectic_sgs and track_reservoir and float(e_mid.sum().detach().item()) > 1e-12:
+        # Step C — Energy-Budgeted Controlled Shear Backscatter (e_sgs -> u, 100% branchless!)
+        bs_ke_t = torch.zeros((), dtype=dtype, device=device)
+        if self.cfg.use_metriplectic_sgs and track_reservoir:
+            e_mid_total = e_mid.sum()
+            has_e_mid = e_mid_total > 1e-12
             bs_gate = 0.5 * torch.sigmoid(raw[:, 2])
             e_edge_amp = torch.sqrt((0.5 * (e_mid[src] + e_mid[dst]) / u_sq_scale).clamp_min(0.0)).clamp(0.0, 2.0)
             du_mid = u_mid[dst] - u_mid[src]
@@ -2669,32 +2690,55 @@ class GeodeSolver(nn.Module):
             delta_bs.index_add_(0, src, flux_bs)
             delta_bs.index_add_(0, dst, -flux_bs)
 
-            e_avail = 0.5 * e_mid.sum()
+            e_avail = 0.5 * e_mid_total
             a_q = 0.5 * (delta_bs * delta_bs).sum()
             b_q = (u_mid * delta_bs).sum()
             dk_full = a_q + b_q
-            if float(dk_full.detach().item()) > float(e_avail.detach().item()) and float(a_q.detach().item()) > 1e-18:
-                disc = (b_q * b_q + 4.0 * a_q * e_avail).clamp_min(0.0)
-                s_bs = ((-b_q + torch.sqrt(disc)) / (2.0 * a_q.clamp_min(1e-18))).clamp(0.0, 1.0)
-            else:
-                s_bs = u_vel.new_tensor(1.0)
+            need_cap = (dk_full > e_avail) & (a_q > 1e-18)
+            disc = (b_q * b_q + 4.0 * a_q * e_avail).clamp_min(0.0)
+            s_cap = ((-b_q + torch.sqrt(disc)) / (2.0 * a_q.clamp_min(1e-18))).clamp(0.0, 1.0)
+            s_bs = torch.where(need_cap, s_cap, torch.ones_like(a_q))
+            s_bs = torch.where(has_e_mid, s_bs, torch.zeros_like(a_q))
 
             u_new = u_mid + s_bs * delta_bs
             dk_actual = (0.5 * (u_new * u_new).sum() - ke_mid_t).clamp_min(0.0)
-            e_mid_sum = e_mid.sum().clamp_min(1e-18)
-            deduct_frac = (dk_actual / e_mid_sum).clamp(0.0, 1.0)
+            e_mid_sum = e_mid_total.clamp_min(1e-18)
+            deduct_frac = torch.where(has_e_mid, (dk_actual / e_mid_sum).clamp(0.0, 1.0), torch.zeros_like(e_mid_sum))
             e_new = (e_mid * (1.0 - deduct_frac)).clamp_min(0.0)
-            bs_ke_val = float(dk_actual.detach().item())
+            if compute_stats:
+                bs_ke_t = torch.where(has_e_mid, dk_actual, torch.zeros_like(dk_actual)).detach()
         else:
             u_new = u_mid
             e_new = e_mid
 
-        ke_after = 0.5 * float((u_new * u_new).sum().detach().item())
-        e_sgs_after = float(e_new.sum().detach().item())
+        if not compute_stats:
+            return u_new, e_new, clumping_beta, {}
+
+        (
+            ke_before,
+            e_sgs_before,
+            ke_after,
+            e_sgs_after,
+            mom_drift,
+            rev_flux_norm,
+            bs_ke_val,
+            max_shear_dt,
+            mean_clump,
+        ) = torch.stack(
+            [
+                ke_vel_t.detach(),
+                e_old.sum().detach(),
+                0.5 * (u_new * u_new).sum().detach(),
+                e_new.sum().detach(),
+                torch.linalg.norm((u_new - u_vel).sum(dim=0)).detach(),
+                rev_flux_norm_t,
+                bs_ke_t,
+                shear_dt.max().detach(),
+                clumping_beta.mean().detach(),
+            ]
+        ).tolist()
+        e_tot_before = ke_before + e_sgs_before
         e_tot_after = ke_after + e_sgs_after
-        mom_drift = float(torch.linalg.norm((u_new - u_vel).sum(dim=0)).detach().item())
-        max_shear_dt = float(shear_dt.max().detach().item())
-        mean_clump = float(clumping_beta.mean().detach().item())
         return u_new, e_new, clumping_beta, {
             "ke_before": ke_before,
             "ke_after": ke_after,
@@ -2721,6 +2765,8 @@ class GeodeSolver(nn.Module):
         visc_decay: float = 0.25,
         cascade_fraction: float = 0.65,
         k_wave: Optional[Tensor] = None,
+        *,
+        compute_stats: bool = True,
     ) -> tuple[Tensor, Tensor, dict[str, float]]:
         """Track 10 — Metriplectic / GENERIC (L, M, e_sgs) Wave-Packet SGS Turbulence Closure."""
         u_new, e_new, _beta, stats = self.apply_metriplectic_sgs_with_clumping(
@@ -2733,6 +2779,7 @@ class GeodeSolver(nn.Module):
             visc_decay=visc_decay,
             cascade_fraction=cascade_fraction,
             k_wave=k_wave,
+            compute_stats=compute_stats,
         )
         return u_new, e_new, stats
 

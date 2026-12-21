@@ -336,6 +336,8 @@ class AmgLevel:
     # Cached eigensolver & topology artifacts (avoid redundant FP64 eigh / torch.unique on refresh)
     Phi_inv_sqrt_capped: Optional[Tensor] = None  # (N_l, d, d) exact (max(Phi, 1e-3))^{-1/2} on eig > 1e-3
     _coarse_edge_cache: Optional[tuple] = field(default=None, repr=False)
+    _cached_free_idx: Optional[Tensor] = field(default=None, repr=False)
+    _cached_batched_free: Optional[tuple[Tensor, Tensor, int, list[Tensor], bool]] = field(default=None, repr=False)
     # Disjoint-Union Super-Graph batch metadata (None for single-graph hierarchies)
     batch_node_counts: Optional[tuple[int, ...]] = None
     batch_node_offsets: Optional[tuple[int, ...]] = None
@@ -352,6 +354,7 @@ class AmgHierarchy:
     use_true_sheaf: bool = True
     use_aniso_tensor_sheaf: bool = True
     use_galerkin_coarse: bool = True
+    _cached_batch_signature: Optional[tuple] = field(default=None, repr=False)
 
     @property
     def num_levels(self) -> int:
@@ -2698,8 +2701,9 @@ def build_amg_hierarchy(
     # scalar Poisson fluid and linearized DEC cotangent cloth) have 3-DOF R^3 constant translation
     # near-nullspace (NOT 6-DOF SE(3) rigid rotations). Only lift 3-DOF -> 6-DOF coarse stalks when
     # anisotropic elastic edges (iso_ratio < 0.95) or rotational/rigid stalks exist.
+    dev0 = work_graph.D_phys.device
+    zero_i = torch.zeros((), dtype=torch.long, device=dev0)
     e0 = lvl0.edges
-    has_aniso_edges = False
     if e0.num_edges > 0:
         is_sc0 = (work_graph.fiber_kind[e0.src] == FIBER_SCALAR_FIELD) | (
             work_graph.fiber_kind[e0.dst] == FIBER_SCALAR_FIELD
@@ -2710,44 +2714,68 @@ def build_amg_hierarchy(
             & (e0.edge_kind != EDGE_ACOUSTIC_FLUX)
             & (e0.edge_kind != EDGE_FSI_COUPLE)
         )
-        if e0.iso_ratio is None:
-            has_aniso_edges = bool(sp0.any().item())
-        else:
-            has_aniso_edges = bool((sp0 & (e0.iso_ratio < 0.95)).any().item())
-    has_rot_stalk = bool(
-        (
-            (work_graph.fiber_kind == FIBER_RIGID_6DOF)
-            | (work_graph.fiber_kind == FIBER_RIGID_ANG)
-            | (work_graph.fiber_kind == FIBER_ROD_FRAME)
-        ).any().item()
+        has_aniso_edges_t = (
+            sp0.any() if e0.iso_ratio is None else (sp0 & (e0.iso_ratio < 0.95)).any()
+        ).to(torch.long)
+    else:
+        has_aniso_edges_t = zero_i
+
+    has_rot_stalk_t = (
+        (work_graph.fiber_kind == FIBER_RIGID_6DOF)
+        | (work_graph.fiber_kind == FIBER_RIGID_ANG)
+        | (work_graph.fiber_kind == FIBER_ROD_FRAME)
+    ).any().to(torch.long)
+    all_scalar_t = (work_graph.fiber_kind == FIBER_SCALAR_FIELD).all().to(torch.long)
+    n_free0_t = work_graph.free_mask.sum().to(torch.long)
+    has_d_ext_t = (
+        (work_graph.D_ext > 0).any().to(torch.long)
+        if work_graph.D_ext is not None
+        else zero_i
     )
-    all_scalar = bool((work_graph.fiber_kind == FIBER_SCALAR_FIELD).all().item())
-    n_free0 = int(work_graph.free_mask.sum().item())
-    has_d_ext = (work_graph.D_ext is not None) and bool((work_graph.D_ext > 0).any().item())
-    has_aniso_diag = False
-    if d0 == 3 and not all_scalar:
+    if d0 == 3:
         free_ns = work_graph.free_mask & (work_graph.fiber_kind != FIBER_SCALAR_FIELD)
-        if bool(free_ns.any().item()):
-            D_ns = work_graph.D_phys[free_ns]
-            tr3 = (D_ns[:, 0, 0] + D_ns[:, 1, 1] + D_ns[:, 2, 2]) / 3.0
-            dev = D_ns.clone()
-            dev[:, 0, 0] = dev[:, 0, 0] - tr3
-            dev[:, 1, 1] = dev[:, 1, 1] - tr3
-            dev[:, 2, 2] = dev[:, 2, 2] - tr3
-            frob2 = (D_ns * D_ns).sum(dim=(-2, -1))
-            dev2 = (dev * dev).sum(dim=(-2, -1))
-            has_aniso_diag = bool(((frob2 > 1e-24) & (dev2 > 0.01 * frob2)).any().item())
+        D_all = work_graph.D_phys
+        tr3 = (D_all[:, 0, 0] + D_all[:, 1, 1] + D_all[:, 2, 2]) / 3.0
+        frob2 = (D_all * D_all).sum(dim=(-2, -1))
+        # Exact identity: ||D - (tr(D)/3) I||_F^2 == ||D||_F^2 - (tr(D)^2 / 3) == ||D||_F^2 - 3 * tr3^2
+        dev2 = (frob2 - 3.0 * tr3 * tr3).clamp_min(0.0)
+        has_aniso_diag_t = (free_ns & (frob2 > 1e-24) & (dev2 > 0.01 * frob2)).any().to(torch.long)
+    else:
+        has_aniso_diag_t = zero_i
+
+    (
+        has_aniso_edges_i,
+        has_rot_stalk_i,
+        all_scalar_i,
+        n_free0,
+        has_d_ext_i,
+        has_aniso_diag_i,
+    ) = torch.stack(
+        [
+            has_aniso_edges_t,
+            has_rot_stalk_t,
+            all_scalar_t,
+            n_free0_t,
+            has_d_ext_t,
+            has_aniso_diag_t,
+        ]
+    ).tolist()
+    all_scalar = bool(all_scalar_i)
     needs_6dof_coarse = (not all_scalar) and (
-        has_aniso_edges or has_aniso_diag or has_rot_stalk or has_d_ext or (n_free0 > 200)
+        bool(has_aniso_edges_i)
+        or bool(has_aniso_diag_i)
+        or bool(has_rot_stalk_i)
+        or bool(has_d_ext_i)
+        or (n_free0 > 200)
     )
     do_6dof = (use_6dof_coarse and (work_graph.node_pos is not None) and needs_6dof_coarse) or (d0 == 6)
     target_levels = max(1, max_levels if adaptive_levels else num_levels)
 
+    n_free_prev = int(n_free0)
     for lvl_step in range(1, target_levels):
         prev = levels[-1]
         assert prev.D_phys is not None and prev.D_sqrt is not None
         assert prev.fiber_kind is not None and prev.free_mask is not None and prev.stiff_ratio is not None
-        n_free_prev = int(prev.free_mask.sum().item())
         if n_free_prev <= min_coarse_nodes or prev.edges.num_edges == 0:
             break
 
@@ -2786,6 +2814,7 @@ def build_amg_hierarchy(
             use_galerkin_coarse=use_galerkin_coarse,
         )
         levels.append(lvl_next)
+        n_free_prev = n_free_coarse
 
     return AmgHierarchy(
         levels=levels,
@@ -2930,6 +2959,9 @@ def refresh_amg_metrics(
 
 def hierarchy_batch_signature(hier: AmgHierarchy) -> tuple:
     """Return structural compatibility key for Disjoint-Union Super-Graph batching."""
+    cached = hier._cached_batch_signature
+    if cached is not None:
+        return cached
     gm = hier.gauge_map
     gm_sig = ("none",) if gm is None else ("gauge", bool(gm.is_native_6dof))
     lvl_sig = tuple(
@@ -2940,9 +2972,14 @@ def hierarchy_batch_signature(hier: AmgHierarchy) -> tuple:
         for lv in hier.levels
     )
     coarsest = hier.levels[-1]
-    n_free_c = int(coarsest.free_mask.sum().item()) if coarsest.free_mask is not None else coarsest.num_nodes
+    if coarsest._cached_free_idx is not None:
+        n_free_c = int(coarsest._cached_free_idx.numel())
+    elif coarsest.free_mask is not None:
+        n_free_c = int(coarsest.free_mask.sum().item())
+    else:
+        n_free_c = coarsest.num_nodes
     coarsest_chol_ok = (n_free_c > 0) and (n_free_c * coarsest.dof_dim <= 96)
-    return (
+    sig = (
         hier.num_levels,
         gm_sig,
         hier.use_true_sheaf,
@@ -2951,6 +2988,8 @@ def hierarchy_batch_signature(hier: AmgHierarchy) -> tuple:
         lvl_sig,
         coarsest_chol_ok,
     )
+    hier._cached_batch_signature = sig
+    return sig
 
 
 def _merge_edge_batches(
