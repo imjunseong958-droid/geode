@@ -1132,6 +1132,12 @@ def _compute_edge_affinity(
         tr_u = (D_pinv[edges.src] * K_u).sum(dim=(-2, -1)).clamp_min(0.0)
         tr_v = (D_pinv[edges.dst] * K_v).sum(dim=(-2, -1)).clamp_min(0.0)
         aff = torch.sqrt((tr_u * tr_v).clamp_min(0.0))
+        # Exact O(3)- and scale-invariant trace-harmony factor 2*sqrt(tr_u*tr_v)/(tr_u+tr_v) in (0, 1]:
+        # equals 1.0 inside homogeneous/anisotropic materials while separating 10^3..10^5 material
+        # discontinuities cleanly even when one axis (e.g. out-of-plane cloth bending) is uniform.
+        du_tr = D_trace[edges.src].clamp_min(1e-30)
+        dv_tr = D_trace[edges.dst].clamp_min(1e-30)
+        aff = aff * ((2.0 * torch.sqrt(du_tr * dv_tr)) / (du_tr + dv_tr))
     else:
         k_par = edges.stiffness.clamp_min(0.0)
         if edges.iso_ratio is not None:
@@ -1189,10 +1195,11 @@ def _parallel_heavy_edge_aggregate(
     edge_W_tilde: Optional[Tensor] = None,
     use_true_sheaf: bool = True,
 ) -> Tensor:
-    """Track 8 — 100% Tensor-Vectorized, GPU-Friendly, O(3)-Invariant Notay Double-Pairwise AMG.
+    """Track 8 — 100% Tensor-Vectorized, Sync-Free GPU, O(3)-Invariant Notay Double-Pairwise AMG.
 
     Uses Luby/Blelloch-Fineman parallel heavy-edge handshaking with deterministic symmetric
-    undirected edge hashes (zero Python edge loops, zero `.cpu().tolist()` syncs on CUDA):
+    undirected edge hashes and branchless sentinel-slot scatters (zero `.any()` / boolean-index
+    CUDA pipeline stalls across Stages A–C):
       - Stage A (3 handshaking rounds): matches strongly-coupled fine pairs (size 2).
       - Stage B (Notay double-pairwise round): merges neighboring pairs into compact isotropic
         aggregates (size <= max_cluster_size, ~4x coarsening per level on 2D/3D grids!).
@@ -1211,9 +1218,6 @@ def _parallel_heavy_edge_aggregate(
         & free_mask[v]
         & (fiber_kind[u] == fiber_kind[v])
     )
-    if not valid.any():
-        return torch.arange(num_nodes, dtype=torch.long, device=device)
-
     aff = _compute_edge_affinity(
         edges,
         D_trace,
@@ -1224,122 +1228,133 @@ def _parallel_heavy_edge_aggregate(
         free_mask=free_mask,
     )
     valid = valid & (aff > 0.0)
-    if not valid.any():
-        return torch.arange(num_nodes, dtype=torch.long, device=device)
-
-    u_v = u[valid]
-    v_v = v[valid]
-    aff_v = aff[valid]
+    aff_v = torch.where(valid, aff, torch.zeros_like(aff))
     max_aff = aff_v.max().clamp_min(1e-30)
     buckets = torch.round(aff_v * (1.0e4 / max_aff)).to(torch.int64)
-    h_edge = _hash_undirected_edges_20bit(u_v, v_v)
-    # 34-bit symmetric edge priority (bucket DESC, symmetric hash DESC)
-    edge_prio = (buckets << 20) | h_edge
+    h_edge = _hash_undirected_edges_20bit(u, v)
+    # 34-bit symmetric edge priority (bucket DESC, symmetric hash DESC); -1 marks invalid edges
+    neg_one = torch.full_like(buckets, -1)
+    edge_prio = torch.where(valid, (buckets << 20) | h_edge, neg_one)
     stride = num_nodes + 1
+    trash_idx = torch.full_like(u, num_nodes)
 
     node_ids = torch.arange(num_nodes, dtype=torch.long, device=device)
     root = torch.full((num_nodes,), -1, dtype=torch.long, device=device)
 
-    def _handshake_round(
+    def _handshake_round_syncfree(
         eu: Tensor,
         ev: Tensor,
         eprio: Tensor,
-        n_items: int,
-        item_stride: int,
         matched_mask: Tensor,
     ) -> tuple[Tensor, Tensor]:
-        active = (~matched_mask[eu]) & (~matched_mask[ev]) & (eu != ev)
-        if not active.any():
-            z_bool = torch.zeros(n_items, dtype=torch.bool, device=device)
-            return z_bool, torch.arange(n_items, dtype=torch.long, device=device)
-        au = eu[active]
-        av = ev[active]
-        ap = eprio[active]
-        src_all = torch.cat([au, av], dim=0)
-        dst_all = torch.cat([av, au], dim=0)
-        prio_all = torch.cat([ap, ap], dim=0)
-        score = prio_all * item_stride + dst_all
-        best_score = torch.full((n_items,), -1, dtype=torch.int64, device=device)
-        best_score.scatter_reduce_(0, src_all, score, reduce="amax", include_self=True)
+        active = (eprio >= 0) & (~matched_mask[eu]) & (~matched_mask[ev]) & (eu != ev)
+        src_u = torch.where(active, eu, trash_idx)
+        src_v = torch.where(active, ev, trash_idx)
+        score_u = torch.where(active, eprio * stride + ev, neg_one)
+        score_v = torch.where(active, eprio * stride + eu, neg_one)
+        best_score_pad = torch.full((num_nodes + 1,), -1, dtype=torch.int64, device=device)
+        best_score_pad.scatter_reduce_(
+            0,
+            torch.cat([src_u, src_v], dim=0),
+            torch.cat([score_u, score_v], dim=0),
+            reduce="amax",
+            include_self=True,
+        )
+        best_score = best_score_pad[:num_nodes]
         has_nbr = best_score >= 0
-        ids = torch.arange(n_items, dtype=torch.long, device=device)
-        best_nbr = torch.where(has_nbr, best_score % item_stride, ids)
-        is_mutual = has_nbr & (best_nbr[best_nbr] == ids) & (best_nbr != ids)
+        best_nbr = torch.where(has_nbr, best_score % stride, node_ids)
+        is_mutual = has_nbr & (best_nbr[best_nbr] == node_ids) & (best_nbr != node_ids)
         return is_mutual, best_nbr
 
-    # Stage A: 3 parallel handshaking rounds forming strongly-coupled pairs (size 2)
+    # Stage A: 3 branchless parallel handshaking rounds forming strongly-coupled pairs (size 2)
     for _ in range(3):
-        is_mut, partner = _handshake_round(u_v, v_v, edge_prio, num_nodes, stride, root >= 0)
-        if not is_mut.any():
-            break
+        is_mut, partner = _handshake_round_syncfree(u, v, edge_prio, root >= 0)
         pair_root = torch.minimum(node_ids, partner)
         root = torch.where(is_mut, pair_root, root)
 
     # Stage B (Notay Double-Pairwise): merge neighboring matched clusters when combined size <= max_cluster_size
-    if max_cluster_size >= 4 and (root >= 0).any():
-        cluster_sizes = torch.zeros(num_nodes, dtype=torch.long, device=device)
-        matched_roots = root[root >= 0]
-        cluster_sizes.index_add_(0, matched_roots, torch.ones_like(matched_roots))
+    if max_cluster_size >= 4:
+        matched_a = root >= 0
+        cluster_sizes_pad = torch.zeros(num_nodes + 1, dtype=torch.long, device=device)
+        cluster_sizes_pad.index_add_(
+            0,
+            torch.where(matched_a, root, torch.full_like(root, num_nodes)),
+            matched_a.to(torch.long),
+        )
+        cluster_sizes = cluster_sizes_pad[:num_nodes]
 
-        ru = root[u_v]
-        rv = root[v_v]
+        ru = root[u]
+        rv = root[v]
+        ru_c = ru.clamp_min(0)
+        rv_c = rv.clamp_min(0)
         inter_pair = (
-            (ru >= 0)
+            valid
+            & (ru >= 0)
             & (rv >= 0)
             & (ru != rv)
-            & ((cluster_sizes[ru.clamp_min(0)] + cluster_sizes[rv.clamp_min(0)]) <= max_cluster_size)
+            & ((cluster_sizes[ru_c] + cluster_sizes[rv_c]) <= max_cluster_size)
         )
-        if inter_pair.any():
-            pu = ru[inter_pair]
-            pv = rv[inter_pair]
-            pbkt = buckets[inter_pair]
-            pprio = (pbkt << 20) | _hash_undirected_edges_20bit(pu, pv)
-            no_matched = torch.zeros(num_nodes, dtype=torch.bool, device=device)
-            is_mut2, partner2 = _handshake_round(pu, pv, pprio, num_nodes, stride, no_matched)
-            if is_mut2.any():
-                super_root = torch.where(is_mut2, torch.minimum(node_ids, partner2), node_ids)
-                matched = root >= 0
-                root = torch.where(matched, super_root[root.clamp_min(0)], root)
+        pprio = torch.where(
+            inter_pair,
+            (buckets << 20) | _hash_undirected_edges_20bit(ru_c, rv_c),
+            neg_one,
+        )
+        no_matched = torch.zeros(num_nodes, dtype=torch.bool, device=device)
+        is_mut2, partner2 = _handshake_round_syncfree(ru_c, rv_c, pprio, no_matched)
+        super_root = torch.where(is_mut2, torch.minimum(node_ids, partner2), node_ids)
+        root = torch.where(matched_a, super_root[root.clamp_min(0)], root)
 
-    # Stage C: Attach remaining unmatched singletons to their strongest MATCHED neighbor cluster with room
+    # Stage C: Branchless star attachment of unmatched singletons to strongest matched cluster with room
     unmatched_mask = root < 0
-    if unmatched_mask.any() and (root >= 0).any():
-        e1 = unmatched_mask[u_v] & (~unmatched_mask[v_v])
-        e2 = unmatched_mask[v_v] & (~unmatched_mask[u_v])
-        att_src = torch.cat([u_v[e1], v_v[e2]], dim=0)
-        att_dst_root = torch.cat([root[v_v[e1]], root[u_v[e2]]], dim=0)
-        att_prio = torch.cat([edge_prio[e1], edge_prio[e2]], dim=0)
-        if att_src.numel() > 0:
-            best_att = torch.full((num_nodes,), -1, dtype=torch.int64, device=device)
-            best_att.scatter_reduce_(
-                0, att_src, att_prio * stride + att_dst_root, reduce="amax", include_self=True
-            )
-            attach_nodes = torch.nonzero(best_att >= 0, as_tuple=False).squeeze(-1)
-            if attach_nodes.numel() > 0:
-                att_roots = best_att[attach_nodes] % stride
-                root_sizes = torch.zeros(num_nodes, dtype=torch.long, device=device)
-                matched_roots = root[root >= 0]
-                root_sizes.index_add_(0, matched_roots, torch.ones_like(matched_roots))
+    e1 = valid & unmatched_mask[u] & (~unmatched_mask[v])
+    e2 = valid & unmatched_mask[v] & (~unmatched_mask[u])
+    att_src1 = torch.where(e1, u, trash_idx)
+    att_src2 = torch.where(e2, v, trash_idx)
+    att_sc1 = torch.where(e1, edge_prio * stride + root[v].clamp_min(0), neg_one)
+    att_sc2 = torch.where(e2, edge_prio * stride + root[u].clamp_min(0), neg_one)
+    best_att_pad = torch.full((num_nodes + 1,), -1, dtype=torch.int64, device=device)
+    best_att_pad.scatter_reduce_(
+        0,
+        torch.cat([att_src1, att_src2], dim=0),
+        torch.cat([att_sc1, att_sc2], dim=0),
+        reduce="amax",
+        include_self=True,
+    )
+    best_att = best_att_pad[:num_nodes]
+    has_att = best_att >= 0
 
-                order = torch.argsort(att_roots * stride + attach_nodes)
-                att_nodes_s = attach_nodes[order]
-                att_roots_s = att_roots[order]
+    matched_b = root >= 0
+    root_sizes_pad = torch.zeros(num_nodes + 1, dtype=torch.long, device=device)
+    root_sizes_pad.index_add_(
+        0,
+        torch.where(matched_b, root, torch.full_like(root, num_nodes)),
+        matched_b.to(torch.long),
+    )
+    root_sizes = root_sizes_pad[:num_nodes]
 
-                n_att = att_roots_s.numel()
-                is_new = torch.ones(n_att, dtype=torch.bool, device=device)
-                if n_att > 1:
-                    is_new[1:] = att_roots_s[1:] != att_roots_s[:-1]
-                group_starts = torch.nonzero(is_new, as_tuple=False).squeeze(-1)
-                group_id = torch.cumsum(is_new.to(torch.long), dim=0) - 1
-                rank_in_group = (
-                    torch.arange(n_att, dtype=torch.long, device=device) - group_starts[group_id]
-                )
-                room = (max_cluster_size - root_sizes[att_roots_s]).clamp_min(0)
-                accept = rank_in_group < room
-                if accept.any():
-                    root[att_nodes_s[accept]] = att_roots_s[accept]
+    # Sort all nodes by (target_root, node_id) with non-attaching nodes pushed to sentinel key `num_nodes`
+    att_root_all = torch.where(has_att, best_att % stride, torch.full_like(node_ids, num_nodes))
+    sort_keys = att_root_all * stride + node_ids
+    order = torch.argsort(sort_keys)
+    att_nodes_s = node_ids[order]
+    att_roots_s = att_root_all[order]
+    has_att_s = has_att[order]
 
-    root = torch.where(root >= 0, root, node_ids)
+    is_new = torch.ones(num_nodes, dtype=torch.bool, device=device)
+    if num_nodes > 1:
+        is_new[1:] = att_roots_s[1:] != att_roots_s[:-1]
+    pos_arange = torch.arange(num_nodes, dtype=torch.long, device=device)
+    group_start_val = torch.where(is_new, pos_arange, torch.zeros_like(pos_arange))
+    group_starts_running, _ = torch.cummax(group_start_val, dim=0)
+    rank_in_group = pos_arange - group_starts_running
+    safe_roots_s = att_roots_s.clamp_max(num_nodes - 1)
+    room = (max_cluster_size - root_sizes[safe_roots_s]).clamp_min(0)
+    accept_s = has_att_s & (rank_in_group < room)
+
+    new_root = root.clone()
+    cand_root_at_node = torch.where(accept_s, att_roots_s, root[att_nodes_s])
+    new_root.scatter_(0, att_nodes_s, cand_root_at_node)
+    root = torch.where(new_root >= 0, new_root, node_ids)
     _, cluster_id = torch.unique(root, sorted=True, return_inverse=True)
     return cluster_id
 

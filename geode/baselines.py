@@ -311,14 +311,37 @@ def solve_geode_plbfgs(
     s_hist: list[Tensor] = []
     y_hist: list[Tensor] = []
     rho_hist: list[float] = []
+    is_quadratic = scene.is_pure_scalar_quadratic()
+    last_refresh_k = 0
+    prev_proj = 0
+    prev_bt = 0
+    prev_rel_drop = 0.0
 
     for k in range(iters):
-        if k > 0 and refresh_every > 0 and k % refresh_every == 0:
+        periodic_refresh = k > 0 and refresh_every > 0 and (k - last_refresh_k) >= refresh_every
+        adaptive_refresh = (
+            (not is_quadratic)
+            and k > 0
+            and (
+                (prev_proj > 0 and prev_rel_drop > 0.15)
+                or prev_bt >= 2
+                or (prev_rel_drop > 0.35 and k <= 3)
+            )
+        )
+        if periodic_refresh or adaptive_refresh:
             graph = scene.build_sheaf_graph(st)
             hier = refresh_amg_metrics(hier, graph)
             with torch.no_grad():
                 op, _, _ = solver.build_operator(graph, hier, cur_g, iteration=k)
+            last_refresh_k = k
+            if adaptive_refresh:
+                # Curvature pairs collected across sharp contact/SPH reconfigurations
+                # distort H_0 = gamma * P_theta scaling; restart quasi-Newton memory cleanly.
+                s_hist.clear()
+                y_hist.clear()
+                rho_hist.clear()
 
+        used_lbfgs = len(s_hist) > 0
         q = cur_g.clone()
         alphas: list[float] = []
         for s_k, y_k, rho_k in zip(reversed(s_hist), reversed(y_hist), reversed(rho_hist)):
@@ -348,9 +371,11 @@ def solve_geode_plbfgs(
             s_hist.clear()
             y_hist.clear()
             rho_hist.clear()
+            used_lbfgs = False
             with torch.no_grad():
                 direction = -op.apply_physical(cur_g) * lane
 
+        n_proj = 0
         r_trunc_normal: Optional[Tensor] = None
         trunc_active_mask: Optional[Tensor] = None
         if use_dat:
@@ -368,43 +393,103 @@ def solve_geode_plbfgs(
                             torch.zeros_like(r_trunc),
                         )
 
+        prev_E_val = float(cur_E.item())
         alpha = 1.0
         accepted = False
+        bt_used = 12
         prev_g = cur_g
-        for _ in range(12):
+        best_st: Optional[UnifiedState] = None
+        best_E: Optional[Tensor] = None
+        best_g: Optional[Tensor] = None
+        best_step: Optional[Tensor] = None
+        best_r_trunc_normal = r_trunc_normal
+        best_trunc_active_mask = trunc_active_mask
+
+        for bt_idx in range(12):
             st_trial = scene.retract(st, alpha * direction)
             E_trial, g_trial = scene.energy_and_grad(st_trial)
             if torch.isfinite(E_trial) and E_trial <= cur_E + 1e-9:
-                s_k = alpha * direction
-                y_k = g_trial - prev_g
-                # Track 14: Active-Manifold Tangent Projection preserves tangential L-BFGS curvature
-                # across sliding Planar-DAT contacts instead of resetting history on every contact step!
-                if r_trunc_normal is not None and trunc_active_mask is not None:
-                    s_n = (s_k * r_trunc_normal).sum(dim=-1, keepdim=True) * r_trunc_normal
-                    y_n = (y_k * r_trunc_normal).sum(dim=-1, keepdim=True) * r_trunc_normal
-                    s_k = torch.where(trunc_active_mask, s_k - s_n, s_k)
-                    y_k = torch.where(trunc_active_mask, y_k - y_n, y_k)
-                sy = float((s_k * y_k).sum().item())
-                sn_yn = float(
-                    (torch.linalg.norm(s_k) * torch.linalg.norm(y_k)).item()
-                )
-                if sy > max(1e-12, 1e-6 * sn_yn):
-                    if len(s_hist) == history:
-                        s_hist.pop(0)
-                        y_hist.pop(0)
-                        rho_hist.pop(0)
-                    s_hist.append(s_k.detach())
-                    y_hist.append(y_k.detach())
-                    rho_hist.append(1.0 / sy)
-                st, cur_E, cur_g = st_trial, E_trial, g_trial
+                best_st, best_E, best_g = st_trial, E_trial, g_trial
+                best_step = alpha * direction
                 accepted = True
+                bt_used = bt_idx
                 break
             alpha *= 0.5
-        if not accepted:
+
+        # If a quasi-Newton step stalled or needed heavy backtracking (bt >= 2), compare against
+        # a clean SPD steepest-descent step -P_theta g and switch if it lowers energy further.
+        switched_to_sd = False
+        if used_lbfgs and ((not accepted) or bt_used >= 2):
+            with torch.no_grad():
+                dir_sd = -op.apply_physical(cur_g) * lane
+                n_proj_sd = 0
+                sd_trunc_normal: Optional[Tensor] = None
+                sd_trunc_mask: Optional[Tensor] = None
+                if use_dat:
+                    raw_sd = dir_sd
+                    dir_sd, n_proj_sd = scene.planar_dat_filter(st, dir_sd)
+                    if n_proj_sd > 0:
+                        r_tr_sd = raw_sd - dir_sd
+                        rt_sd_norm = torch.linalg.norm(r_tr_sd, dim=-1, keepdim=True)
+                        sd_trunc_mask = rt_sd_norm > 1e-10
+                        if bool(sd_trunc_mask.any().item()):
+                            sd_trunc_normal = torch.where(
+                                sd_trunc_mask,
+                                r_tr_sd / rt_sd_norm.clamp_min(1e-12),
+                                torch.zeros_like(r_tr_sd),
+                            )
+            alpha_sd = 1.0
+            cmp_E = best_E if (accepted and best_E is not None) else (cur_E + 1e-9)
+            for bt_sd in range(6):
+                st_sd = scene.retract(st, alpha_sd * dir_sd)
+                E_sd, g_sd = scene.energy_and_grad(st_sd)
+                if torch.isfinite(E_sd) and E_sd < cmp_E:
+                    best_st, best_E, best_g = st_sd, E_sd, g_sd
+                    best_step = alpha_sd * dir_sd
+                    best_r_trunc_normal = sd_trunc_normal
+                    best_trunc_active_mask = sd_trunc_mask
+                    n_proj = n_proj_sd
+                    accepted = True
+                    switched_to_sd = True
+                    bt_used = bt_sd
+                    break
+                alpha_sd *= 0.5
+
+        if accepted and best_st is not None and best_E is not None and best_g is not None and best_step is not None:
+            if switched_to_sd:
+                s_hist.clear()
+                y_hist.clear()
+                rho_hist.clear()
+            s_k = best_step
+            y_k = best_g - prev_g
+            # Track 14: Active-Manifold Tangent Projection preserves tangential L-BFGS curvature
+            # across sliding Planar-DAT contacts instead of resetting history on every contact step!
+            if best_r_trunc_normal is not None and best_trunc_active_mask is not None:
+                s_n = (s_k * best_r_trunc_normal).sum(dim=-1, keepdim=True) * best_r_trunc_normal
+                y_n = (y_k * best_r_trunc_normal).sum(dim=-1, keepdim=True) * best_r_trunc_normal
+                s_k = torch.where(best_trunc_active_mask, s_k - s_n, s_k)
+                y_k = torch.where(best_trunc_active_mask, y_k - y_n, y_k)
+            sy = float((s_k * y_k).sum().item())
+            sn_yn = float((torch.linalg.norm(s_k) * torch.linalg.norm(y_k)).item())
+            if sy > max(1e-12, 1e-6 * sn_yn):
+                if len(s_hist) == history:
+                    s_hist.pop(0)
+                    y_hist.pop(0)
+                    rho_hist.pop(0)
+                s_hist.append(s_k.detach())
+                y_hist.append(y_k.detach())
+                rho_hist.append(1.0 / sy)
+            st, cur_E, cur_g = best_st, best_E, best_g
+        else:
             s_hist.clear()
             y_hist.clear()
             rho_hist.clear()
-        e_trace.append(float(cur_E.item()))
+
+        cur_E_val = float(cur_E.item())
+        prev_proj = n_proj
+        prev_bt = bt_used
+        prev_rel_drop = max(0.0, (prev_E_val - cur_E_val) / max(abs(prev_E_val), 1.0))
+        e_trace.append(cur_E_val)
         g_trace.append(float(torch.linalg.norm(cur_g).item()))
         if g_trace[-1] <= 1e-6:
             break
@@ -451,6 +536,8 @@ def benchmark_linear_pcg(
             rhs = rhs.clone()
             rhs[zm, 0] = rhs[zm, 0] - rhs[zm, 0].mean()
 
+    b_norm = float(torch.linalg.norm(rhs).item())
+    b_denom = max(b_norm, 1e-30)
     hvp_fn = cached_hvp if cached_hvp is not None else scene.build_cached_hvp(state)
 
     def matvec(v: Tensor) -> Tensor:
@@ -501,17 +588,21 @@ def benchmark_linear_pcg(
     ms_geo = (time.perf_counter() - t2) * 1e3
 
     return {
+        "rhs_norm": float(f"{b_norm:.3e}"),
         "cg_iters": it_cg,
         "cg_ms": round(ms_cg, 2),
         "cg_res": float(f"{res_cg:.3e}"),
+        "cg_rel_res": float(f"{res_cg / b_denom:.3e}"),
         "jacobi_iters": it_jac,
         "jacobi_ms": round(ms_jac, 2),
         "jacobi_res": float(f"{res_jac:.3e}"),
+        "jacobi_rel_res": float(f"{res_jac / b_denom:.3e}"),
         "geode_iters": it_geo,
         "geode_levels": hier.num_levels,
         "geode_build_ms": round(ms_build, 2),
         "geode_solve_ms": round(ms_geo, 2),
         "geode_res": float(f"{res_geo:.3e}"),
+        "geode_rel_res": float(f"{res_geo / b_denom:.3e}"),
         "speedup_vs_jacobi": round(it_jac / max(it_geo, 1), 2),
         "speedup_vs_cg": round(it_cg / max(it_geo, 1), 2),
     }
@@ -636,6 +727,8 @@ def benchmark_saddle_minres(
     lane_p = problem.lane_p()
     rhs_u = problem.f_rhs * lane_u
     rhs_p = problem.g_rhs * lane_p
+    b_norm = math.sqrt(float((rhs_u * rhs_u).sum().item() + (rhs_p * rhs_p).sum().item()))
+    b_denom = max(b_norm, 1e-30)
     matvec_fn = cached_matvec if cached_matvec is not None else problem.make_cached_matvec()
 
     if precomputed_baselines is not None:
@@ -704,16 +797,20 @@ def benchmark_saddle_minres(
 
     return {
         "density_ratio": problem.density_ratio,
+        "rhs_norm": float(f"{b_norm:.3e}"),
         "minres_iters": it_unp,
         "minres_ms": round(ms_unp, 2),
         "minres_res": float(f"{res_unp:.3e}"),
+        "minres_rel_res": float(f"{res_unp / b_denom:.3e}"),
         "jacobi_iters": it_jac,
         "jacobi_ms": round(ms_jac, 2),
         "jacobi_res": float(f"{res_jac:.3e}"),
+        "jacobi_rel_res": float(f"{res_jac / b_denom:.3e}"),
         "geode_iters": it_geo,
         "geode_build_ms": round(ms_build, 2),
         "geode_solve_ms": round(ms_geo, 2),
         "geode_res": float(f"{res_geo:.3e}"),
+        "geode_rel_res": float(f"{res_geo / b_denom:.3e}"),
         "speedup_vs_jacobi": round(it_jac / max(it_geo, 1), 2),
         "speedup_vs_minres": round(it_unp / max(it_geo, 1), 2),
     }
