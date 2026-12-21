@@ -247,13 +247,44 @@ class UnifiedScene:
             lm_dict[dtype] = lm
         return lm
 
+    def is_pure_scalar_quadratic(self) -> bool:
+        """True iff this scene's energy is purely the quadratic Grade-0 scalar PDE (zero nonlinear terms)."""
+        if self.scalar_nodes is None or self.scalar_nodes.numel() == 0:
+            return False
+        if (
+            (self.triangles is not None and self.triangles.numel() > 0)
+            or (self.bend_quads is not None and self.bend_quads.numel() > 0)
+            or (self.tets is not None and self.tets.numel() > 0)
+            or (self.rod_segs is not None and self.rod_segs.numel() > 0)
+            or (self.rod_darboux_pairs is not None and self.rod_darboux_pairs.numel() > 0)
+            or (self.glue_bonds is not None and self.glue_bonds.numel() > 0)
+            or (self.dirac_ports is not None and self.dirac_ports.numel() > 0)
+            or (self.pin_idx is not None and self.pin_idx.numel() > 0)
+            or (self.fluid_nodes is not None and self.fluid_nodes.numel() > 0)
+            or (self.fsi_links is not None and self.fsi_links.numel() > 0)
+            or (self.rigid_pairs is not None and self.rigid_pairs.shape[0] > 1)
+            or bool(self.contacts.planes)
+            or bool(self.contacts.spheres)
+            or (self.contacts.vt_pairs is not None and self.contacts.vt_pairs.numel() > 0)
+        ):
+            return False
+        cache = self._get_node_index_cache()
+        return cache[5].numel() == 0 and cache[6].numel() == 0
+
     def retract(self, state: UnifiedState, dq: Tensor) -> UnifiedState:
         """Exact manifold retraction: x' = x + dq_lin, p' = p + dq_scalar[:,0], R' = exp([dq_ang]_x) R."""
         cache = self._get_node_index_cache()
-        is_ang = cache[2]
         lane_mask = self.lane_mask(dq.dtype)
         dq_free = dq * lane_mask
+        if cache[8].numel() == 0:
+            return UnifiedState(
+                x=state.x + dq_free,
+                x_prev=state.x_prev,
+                R=state.R,
+                R_prev=state.R_prev,
+            )
 
+        is_ang = cache[2]
         lin_mask = (~is_ang).unsqueeze(-1).to(dq.dtype)
         ang_mask = is_ang.unsqueeze(-1).to(dq.dtype)
 
@@ -627,10 +658,72 @@ class UnifiedScene:
 
         return e_s
 
+    def _scalar_energy_and_grad(self, state: UnifiedState) -> tuple[Tensor, Tensor]:
+        """Exact analytical energy & Riemannian gradient for purely quadratic Grade-0 scalar scenes."""
+        assert self.scalar_nodes is not None
+        dtype = state.x.dtype
+        device = state.x.device
+        N = self.num_nodes
+        p_all = state.x[:, 0]
+        e_s = torch.zeros((), dtype=dtype, device=device)
+        g0 = torch.zeros(N, dtype=dtype, device=device)
+
+        if self.scalar_diag_mass is not None and self.scalar_diag_mass.numel() > 0:
+            ps = p_all[self.scalar_nodes]
+            mp = self.scalar_diag_mass * ps
+            e_s = e_s + 0.5 * (mp * ps).sum()
+            g0 = g0.index_add(0, self.scalar_nodes, mp)
+
+        if self.scalar_rhs is not None and self.scalar_rhs.numel() > 0:
+            ps = p_all[self.scalar_nodes]
+            e_s = e_s - (self.scalar_rhs * ps).sum()
+            g0 = g0.index_add(0, self.scalar_nodes, -self.scalar_rhs)
+
+        if self.scalar_edges is not None and self.scalar_edges.numel() > 0:
+            assert self.scalar_edge_cond is not None
+            su = self.scalar_edges[:, 0]
+            sv = self.scalar_edges[:, 1]
+            dp = p_all[su] - p_all[sv]
+            flux = self.scalar_edge_cond * dp
+            e_s = e_s + 0.5 * (flux * dp).sum()
+            g0 = g0.index_add(0, su, flux).index_add(0, sv, -flux)
+
+        lane = self.lane_mask(dtype)
+        z = torch.zeros_like(g0)
+        g = torch.stack([g0, z, z], dim=-1) * lane
+        return e_s, g
+
+    def _scalar_hvp(self, v: Tensor, lane: Tensor) -> Tensor:
+        """Exact analytical sparse HVP for purely quadratic Grade-0 scalar scenes (2D or 3D Multi-RHS)."""
+        assert self.scalar_nodes is not None
+        is_3d = v.ndim == 3
+        v_free = v * (lane.unsqueeze(-1) if is_3d else lane)
+        p = v_free[:, 0]
+        out0 = torch.zeros_like(p)
+        if self.scalar_diag_mass is not None and self.scalar_diag_mass.numel() > 0:
+            m = self.scalar_diag_mass.to(p.dtype)
+            if is_3d:
+                m = m.unsqueeze(-1)
+            out0 = out0.index_add(0, self.scalar_nodes, m * p[self.scalar_nodes])
+        if self.scalar_edges is not None and self.scalar_edges.numel() > 0:
+            assert self.scalar_edge_cond is not None
+            su = self.scalar_edges[:, 0]
+            sv = self.scalar_edges[:, 1]
+            c = self.scalar_edge_cond.to(p.dtype)
+            if is_3d:
+                c = c.unsqueeze(-1)
+            flux = c * (p[su] - p[sv])
+            out0 = out0.index_add(0, su, flux).index_add(0, sv, -flux)
+        z = torch.zeros_like(out0)
+        out = torch.stack([out0, z, z], dim=1)
+        return out * (lane.unsqueeze(-1) if is_3d else lane)
+
     def energy_and_grad(
         self, state: UnifiedState, create_graph: bool = False
     ) -> tuple[Tensor, Tensor]:
         """Return (E, g_phys) where g_phys is exact Riemannian tangent gradient (N, 3)."""
+        if self.is_pure_scalar_quadratic():
+            return self._scalar_energy_and_grad(state)
         dq = torch.zeros_like(state.x, requires_grad=True)
         E = self.energy(state, dq_tangent=dq)
         need_retain = create_graph or state.x.requires_grad or state.R.requires_grad
@@ -640,6 +733,8 @@ class UnifiedScene:
 
     def hessian_vec(self, state: UnifiedState, v: Tensor) -> Tensor:
         """Exact matrix-free Riemannian Hessian-vector product H(q) v via forward-over-reverse AD."""
+        if self.is_pure_scalar_quadratic():
+            return self._scalar_hvp(v, self.lane_mask(v.dtype))
         dq = torch.zeros_like(state.x, requires_grad=True)
         E = self.energy(state, dq_tangent=dq)
         (g,) = torch.autograd.grad(E, dq, create_graph=True)
@@ -656,6 +751,15 @@ class UnifiedScene:
         (2.3-2.5x speedup in Linear PCG, Newton-PCG, MINRES, IFT adjoint, and unrolled PCG).
         Supports both 2D `(N, 3)` and batched 3D `(N, 3, K)` multi-RHS inputs.
         """
+        if self.is_pure_scalar_quadratic():
+            lane = self.lane_mask(state.x.dtype)
+
+            def _scalar_cached_hvp(v: Tensor) -> Tensor:
+                ln = lane if v.dtype == lane.dtype else self.lane_mask(v.dtype)
+                return self._scalar_hvp(v, ln)
+
+            return _scalar_cached_hvp
+
         with torch.enable_grad():
             dq = torch.zeros_like(state.x, requires_grad=True)
             E = self.energy(state, dq_tangent=dq)
@@ -1840,6 +1944,54 @@ def make_cloth_scene(
     return scene, state
 
 
+def _compute_tet_edge_stiffness_and_iso(
+    num_nodes: int,
+    tets: Tensor,
+    tet_Dm_inv: Tensor,
+    tet_vol: Tensor,
+    tet_mu: Tensor,
+    tet_lam: Tensor,
+    src: Tensor,
+    dst: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Assemble exact O(3)-invariant FEM off-diagonal edge coupling `(k_e, iso_e)` from incident tets.
+
+    For each tetrahedron T with volume V_T and linear shape gradients b_i = grad N_i:
+        K_ij^T = V_T * (mu_T (b_i . b_j) I_3 + lam_T b_i b_j^T + mu_T b_j b_i^T).
+    Summing w_T = V_T * |b_i . b_j| over incident tets gives exact material-jump alignment
+    across stiff cores and yielded near-incompressible shear bands (mu_T << lam_T => iso_e -> 0.02)
+    with exact physical stiffness dimension [mu * L].
+    """
+    e_key = torch.minimum(src, dst) * num_nodes + torch.maximum(src, dst)
+    order = torch.argsort(e_key)
+    e_key_s = e_key[order]
+    b1 = tet_Dm_inv[:, 0, :]
+    b2 = tet_Dm_inv[:, 1, :]
+    b3 = tet_Dm_inv[:, 2, :]
+    b0 = -(b1 + b2 + b3)
+    bs = (b0, b1, b2, b3)
+
+    dtype = tet_mu.dtype
+    device = tet_mu.device
+    E = src.numel()
+    k_acc = torch.zeros(E, dtype=dtype, device=device)
+    mu_acc = torch.zeros(E, dtype=dtype, device=device)
+    lam_acc = torch.zeros(E, dtype=dtype, device=device)
+    for i, j in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)):
+        ti = tets[:, i]
+        tj = tets[:, j]
+        tk = torch.minimum(ti, tj) * num_nodes + torch.maximum(ti, tj)
+        pos = order[torch.searchsorted(e_key_s, tk)]
+        w_tet = tet_vol * (bs[i] * bs[j]).sum(dim=-1).abs()
+        k_acc.index_add_(0, pos, w_tet * (tet_mu + tet_lam))
+        mu_acc.index_add_(0, pos, w_tet * tet_mu)
+        lam_acc.index_add_(0, pos, w_tet * tet_lam)
+
+    edge_k = k_acc.clamp_min(1e-6)
+    edge_iso = (mu_acc / (mu_acc + lam_acc).clamp_min(1e-12)).clamp(0.02, 0.95)
+    return edge_k, edge_iso
+
+
 def make_tet_softbody_scene(
     nx: int = 5,
     ny: int = 2,
@@ -1933,8 +2085,9 @@ def make_tet_softbody_scene(
     src = torch.tensor([e[0] for e in edge_list], dtype=torch.long, device=device)
     dst = torch.tensor([e[1] for e in edge_list], dtype=torch.long, device=device)
     rest_len = torch.linalg.norm(rest_pos[dst] - rest_pos[src], dim=-1).clamp_min(1e-6)
-    e_cx = 0.5 * (rest_pos[src, 0] + rest_pos[dst, 0])
-    edge_k = (mu + lam) * torch.where(e_cx > 0.5 * lx, stiffness_contrast, 1.0).to(dtype) * 0.1
+    edge_k, edge_iso = _compute_tet_edge_stiffness_and_iso(
+        N, tets, Dm_inv, tet_vol, tet_mu, tet_lam, src, dst
+    )
 
     free_mask = rest_pos[:, 0] > 1e-4  # Cantilever clamped at x = 0
     x0 = rest_pos.clone()
@@ -1979,6 +2132,7 @@ def make_tet_softbody_scene(
         base_edges_rest_len=rest_len,
         base_edges_k=edge_k,
         base_edges_kind=torch.full_like(src, EDGE_ELASTIC),
+        base_edges_iso=edge_iso,
     )
     state = UnifiedState(x=x0, x_prev=x0.clone(), R=eye_R, R_prev=eye_R.clone())
     return scene, state
@@ -3373,13 +3527,19 @@ def make_mpm_elastoplastic_grid_scene(
     scene.tet_mu = mu_t
     scene.tet_lam = lam_t
 
-    # Update base edge stiffness estimates consistently with the spatial contrast field
-    e_mid = 0.5 * (state.x[scene.base_edges_src] + state.x[scene.base_edges_dst])
-    e_core = torch.linalg.norm(e_mid - c_mid.unsqueeze(0), dim=-1) < core_rad
-    scene.base_edges_k = torch.where(
-        e_core,
-        torch.full_like(scene.base_edges_k, (mu_base * 6.0) * contrast * 0.1),
-        torch.full_like(scene.base_edges_k, (mu_base * 6.0) * 0.1),
+    # Re-assemble exact FEM off-diagonal edge stiffness & bulk/shear isotropy from incident tets
+    # so AMG aggregates and anisotropic edge tensors accurately resolve BOTH the stiff elastic core
+    # AND the yielded near-incompressible Drucker-Prager / J2 shear band (mu_t << lam_t).
+    assert scene.tet_Dm_inv is not None and scene.tet_vol is not None
+    scene.base_edges_k, scene.base_edges_iso = _compute_tet_edge_stiffness_and_iso(
+        scene.num_nodes,
+        scene.tets,
+        scene.tet_Dm_inv,
+        scene.tet_vol,
+        mu_t,
+        lam_t,
+        scene.base_edges_src,
+        scene.base_edges_dst,
     )
 
     # Pin bottom slab (y == min_y) like an MPM sticky floor and apply oblique shear impact impulse
@@ -4450,5 +4610,1172 @@ def make_cayley_dirac_hybrid_port_scene(
     )
     state = UnifiedState(x=x0, x_prev=x0.clone(), R=R, R_prev=R.clone())
     return scene, state
+
+
+def _cross3(a: Tensor, b: Tensor) -> Tensor:
+    """Explicit 3D cross product (avoids PyTorch vmap fallback on aten::linalg_cross)."""
+    return torch.stack(
+        [
+            a[..., 1] * b[..., 2] - a[..., 2] * b[..., 1],
+            a[..., 2] * b[..., 0] - a[..., 0] * b[..., 2],
+            a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0],
+        ],
+        dim=-1,
+    )
+
+
+def _det3(F3: Tensor) -> Tensor:
+    """Explicit 3x3 determinant (avoids PyTorch vmap fallback on aten::linalg_det)."""
+    return (
+        F3[..., 0, 0] * (F3[..., 1, 1] * F3[..., 2, 2] - F3[..., 1, 2] * F3[..., 2, 1])
+        - F3[..., 0, 1] * (F3[..., 1, 0] * F3[..., 2, 2] - F3[..., 1, 2] * F3[..., 2, 0])
+        + F3[..., 0, 2] * (F3[..., 1, 0] * F3[..., 2, 1] - F3[..., 1, 1] * F3[..., 2, 0])
+    )
+
+
+def _mollified_friction_elem(dp_tan: Tensor, fn_det: Tensor, mu: Tensor, eps_u: Tensor) -> Tensor:
+    """Vectorized C^1 mollified Coulomb friction energy per contact row (Li et al. 2020)."""
+    eps_safe = eps_u.clamp_min(1e-12)
+    u_norm = torch.sqrt((dp_tan * dp_tan).sum(dim=-1) + 1e-24)
+    f0 = torch.where(
+        u_norm < eps_safe,
+        -(u_norm * u_norm * u_norm) / (3.0 * eps_safe * eps_safe) + (u_norm * u_norm) / eps_safe,
+        u_norm - eps_safe / 3.0,
+    )
+    return mu * fn_det * f0
+
+
+@dataclass
+class MergedSceneBatch:
+    """Disjoint-union physics batch packing B UnifiedScenes into ONE vectorized GPU evaluation.
+
+    Concatenates all bulk tensor elements (inertia rescaled by 1/dt^2, 2D triangles, bending quads,
+    3D tets, Cosserat rods, 6-DOF glue bonds, Dirac ports, soft pins, Grade-0 scalar fields,
+    cross-grade FSI links, and cubic plane/sphere/rigid-rigid/VT contacts) into one fused batch.
+    Enables:
+      1. ONE-SHOT Element-by-Element (EBE) exact block-diagonal Hessian assembly + cuBLAS `bmm`
+         HVP (or 5-op analytical sparse HVP when all scalar), replacing 13-25 reverse-over-reverse
+         AD passes with ~15-op `bmm` matvecs.
+      2. ONE fused batched GPU energy + gradient + Planar-DAT step for batched Stage-1 rollouts.
+    """
+
+    merged_scene: UnifiedScene
+    merged_state: UnifiedState
+    scenes: list[UnifiedScene]
+    ext_offsets: list[int]
+    node_gid: Tensor  # (N_tot,) int64 graph ID in 0..B-1
+    node_local_idx: Tensor  # (N_tot,) int64 local node index in 0..N_b-1
+    max_nodes: int
+    num_graphs: int
+    all_pure_scalar: bool
+    contact_slices: list[tuple[int, int, int, UnifiedScene]]  # all contact scenes (for Planar-DAT)
+    extra_contact_slices: list[tuple[int, int, int, UnifiedScene]]  # IPC-barrier scenes only
+    fluid_slices: list[tuple[int, int, int, UnifiedScene]]  # (b, s, e, scene)
+    # Vectorized C^2 cubic contact tables (zero per-scene Python loops!)
+    plane_node_idx: Optional[Tensor] = None
+    plane_point: Optional[Tensor] = None
+    plane_normal: Optional[Tensor] = None
+    plane_radius: Optional[Tensor] = None
+    plane_d_hat: Optional[Tensor] = None
+    plane_kappa: Optional[Tensor] = None
+    plane_mu: Optional[Tensor] = None
+    plane_eps_u: Optional[Tensor] = None
+    plane_has_fric: bool = False
+    sphere_node_idx: Optional[Tensor] = None
+    sphere_center: Optional[Tensor] = None
+    sphere_radius: Optional[Tensor] = None
+    sphere_d_hat: Optional[Tensor] = None
+    sphere_kappa: Optional[Tensor] = None
+    sphere_mu: Optional[Tensor] = None
+    sphere_eps_u: Optional[Tensor] = None
+    sphere_has_fric: bool = False
+    rr_idx: Optional[Tensor] = None
+    rr_rsum: Optional[Tensor] = None
+    rr_d_hat: Optional[Tensor] = None
+    rr_kappa: Optional[Tensor] = None
+    vt_idx: Optional[Tensor] = None
+    vt_d_hat: Optional[Tensor] = None
+    vt_kappa: Optional[Tensor] = None
+
+    def retract(self, state: UnifiedState, dq: Tensor) -> UnifiedState:
+        return self.merged_scene.retract(state, dq)
+
+    def energy_per_graph(
+        self, state: UnifiedState, dq_tangent: Optional[Tensor] = None
+    ) -> Tensor:
+        """Evaluate exact per-scene energies `(B,)` in ONE batched forward pass (fully differentiable)."""
+        st = self.merged_scene.retract(state, dq_tangent) if dq_tangent is not None else state
+        sc = self.merged_scene
+        dtype = st.x.dtype
+        device = st.x.device
+        B = self.num_graphs
+        gid = self.node_gid
+        E_b = torch.zeros(B, dtype=dtype, device=device)
+
+        cache = sc._get_node_index_cache()
+        free_lin_idx = cache[5]
+        free_ang_idx = cache[6]
+
+        # 0a. Linear inertia (dt_merged = 1.0, mass already scaled by 1/dt_b^2)
+        if free_lin_idx.numel() > 0:
+            diff = st.x[free_lin_idx] - sc.x_tilde[free_lin_idx]
+            e_n = 0.5 * sc.mass[free_lin_idx] * (diff * diff).sum(dim=-1)
+            E_b = E_b.index_add(0, gid[free_lin_idx], e_n)
+
+        # 0b. Rotational inertia on SO(3)
+        if free_ang_idx.numel() > 0:
+            R_rel = torch.bmm(sc.R_tilde[free_ang_idx].transpose(-1, -2), st.R[free_ang_idx])
+            theta_body = so3_log(R_rel)
+            e_a = 0.5 * (sc.inertia_body[free_ang_idx] * theta_body * theta_body).sum(dim=-1)
+            E_b = E_b.index_add(0, gid[free_ang_idx], e_a)
+
+        # 1a. 2D Stable Neo-Hookean triangles
+        if sc.triangles is not None and sc.triangles.numel() > 0:
+            assert sc.tri_Dm_inv is not None and sc.tri_area is not None
+            assert sc.tri_mu is not None and sc.tri_lam is not None
+            x0 = st.x[sc.triangles[:, 0]]
+            x1 = st.x[sc.triangles[:, 1]]
+            x2 = st.x[sc.triangles[:, 2]]
+            Ds = torch.stack([x1 - x0, x2 - x0], dim=-1)
+            F_mat = torch.bmm(Ds, sc.tri_Dm_inv)
+            I2 = (F_mat * F_mat).sum(dim=(-1, -2))
+            cross_f = _cross3(F_mat[:, :, 0], F_mat[:, :, 1])
+            J = torch.sqrt((cross_f * cross_f).sum(dim=-1) + 1e-12)
+            psi = 0.5 * sc.tri_mu * (I2 - 2.0 * J) + 0.5 * sc.tri_lam * (J - 1.0) ** 2
+            E_b = E_b.index_add(0, gid[sc.triangles[:, 0]], sc.tri_area * psi)
+
+        # 1b. Discrete hinge bending
+        if sc.bend_quads is not None and sc.bend_quads.numel() > 0:
+            assert sc.bend_rest_angle is not None and sc.bend_stiffness is not None
+            p0 = st.x[sc.bend_quads[:, 0]]
+            p1 = st.x[sc.bend_quads[:, 1]]
+            p2 = st.x[sc.bend_quads[:, 2]]
+            p3 = st.x[sc.bend_quads[:, 3]]
+            e = p1 - p0
+            e_hat, e_len = safe_unit(e, eps=1e-8)
+            n1, _ = safe_unit(_cross3(p2 - p0, e), eps=1e-8)
+            n2, _ = safe_unit(_cross3(e, p3 - p0), eps=1e-8)
+            cos_th = (n1 * n2).sum(dim=-1)
+            sin_th = (_cross3(n1, n2) * e_hat).sum(dim=-1)
+            cos_diff = cos_th * torch.cos(sc.bend_rest_angle) + sin_th * torch.sin(sc.bend_rest_angle)
+            psi_b = (1.0 - cos_diff) * e_len.squeeze(-1)
+            E_b = E_b.index_add(0, gid[sc.bend_quads[:, 0]], sc.bend_stiffness * psi_b)
+
+        # 2. 3D Tetrahedral FEM
+        if sc.tets is not None and sc.tets.numel() > 0:
+            assert sc.tet_Dm_inv is not None and sc.tet_vol is not None
+            assert sc.tet_mu is not None and sc.tet_lam is not None
+            x0 = st.x[sc.tets[:, 0]]
+            x1 = st.x[sc.tets[:, 1]]
+            x2 = st.x[sc.tets[:, 2]]
+            x3 = st.x[sc.tets[:, 3]]
+            Ds = torch.stack([x1 - x0, x2 - x0, x3 - x0], dim=-1)
+            F3 = torch.bmm(Ds, sc.tet_Dm_inv)
+            I2 = (F3 * F3).sum(dim=(-1, -2))
+            J = _det3(F3)
+            psi = 0.5 * sc.tet_mu * (I2 - 2.0 * J - 1.0) + 0.5 * sc.tet_lam * (J - 1.0) ** 2
+            E_b = E_b.index_add(0, gid[sc.tets[:, 0]], sc.tet_vol * psi)
+
+        # 3. 1D Cosserat rods
+        if sc.rod_segs is not None and sc.rod_segs.numel() > 0:
+            assert sc.rod_rest_len is not None and sc.rod_k_stretch is not None
+            p0 = st.x[sc.rod_segs[:, 0]]
+            p1 = st.x[sc.rod_segs[:, 1]]
+            d3 = st.R[sc.rod_segs[:, 2], :, 2]
+            c_ss = (p1 - p0) / sc.rod_rest_len.unsqueeze(-1) - d3
+            e_r = 0.5 * sc.rod_k_stretch * sc.rod_rest_len * (c_ss * c_ss).sum(dim=-1)
+            E_b = E_b.index_add(0, gid[sc.rod_segs[:, 0]], e_r)
+
+        if sc.rod_darboux_pairs is not None and sc.rod_darboux_pairs.numel() > 0:
+            assert sc.rod_darboux_rest is not None and sc.rod_k_bend_twist is not None
+            Ra = st.R[sc.rod_darboux_pairs[:, 0]]
+            Rb = st.R[sc.rod_darboux_pairs[:, 1]]
+            omega = so3_log(torch.bmm(Ra.transpose(-1, -2), Rb)) - sc.rod_darboux_rest
+            e_d = 0.5 * (sc.rod_k_bend_twist * omega * omega).sum(dim=-1)
+            E_b = E_b.index_add(0, gid[sc.rod_darboux_pairs[:, 0]], e_d)
+
+        # 4. 6-DOF Rigid Glue Bonds
+        if sc.glue_bonds is not None and sc.glue_bonds.numel() > 0:
+            assert (
+                sc.glue_r_local_a is not None
+                and sc.glue_r_local_b is not None
+                and sc.glue_R_rel0 is not None
+                and sc.glue_k_pos is not None
+                and sc.glue_k_rot is not None
+            )
+            pa = st.x[sc.glue_bonds[:, 0]]
+            Ra = st.R[sc.glue_bonds[:, 1]]
+            pb = st.x[sc.glue_bonds[:, 2]]
+            Rb = st.R[sc.glue_bonds[:, 3]]
+            dp = (pa + torch.bmm(Ra, sc.glue_r_local_a.unsqueeze(-1)).squeeze(-1)) - (
+                pb + torch.bmm(Rb, sc.glue_r_local_b.unsqueeze(-1)).squeeze(-1)
+            )
+            R_err = torch.bmm(
+                sc.glue_R_rel0.transpose(-1, -2),
+                torch.bmm(Ra.transpose(-1, -2), Rb),
+            )
+            w_err = so3_log(R_err)
+            e_g = 0.5 * sc.glue_k_pos * (dp * dp).sum(dim=-1) + 0.5 * sc.glue_k_rot * (w_err * w_err).sum(dim=-1)
+            E_b = E_b.index_add(0, gid[sc.glue_bonds[:, 0]], e_g)
+
+        # 5. Dirac Coupling Ports
+        if sc.dirac_ports is not None and sc.dirac_ports.numel() > 0:
+            assert sc.dirac_r_local_a is not None and sc.dirac_k is not None
+            pa = st.x[sc.dirac_ports[:, 0]]
+            Ra = st.R[sc.dirac_ports[:, 1]]
+            pb = st.x[sc.dirac_ports[:, 2]]
+            dp = pa + torch.bmm(Ra, sc.dirac_r_local_a.unsqueeze(-1)).squeeze(-1) - pb
+            e_p = 0.5 * sc.dirac_k * (dp * dp).sum(dim=-1)
+            E_b = E_b.index_add(0, gid[sc.dirac_ports[:, 0]], e_p)
+
+        # 6. Soft Pins
+        if sc.pin_idx is not None and sc.pin_idx.numel() > 0:
+            assert sc.pin_target is not None and sc.pin_k is not None
+            dp = st.x[sc.pin_idx] - sc.pin_target
+            E_b = E_b.index_add(0, gid[sc.pin_idx], 0.5 * sc.pin_k * (dp * dp).sum(dim=-1))
+
+        # 7a. Vectorized Static Plane Contacts + Friction (ONE batched pass across all B scenes!)
+        if self.plane_node_idx is not None and self.plane_node_idx.numel() > 0:
+            assert (
+                self.plane_point is not None
+                and self.plane_normal is not None
+                and self.plane_radius is not None
+                and self.plane_d_hat is not None
+                and self.plane_kappa is not None
+            )
+            xp = st.x[self.plane_node_idx]
+            d = ((xp - self.plane_point) * self.plane_normal).sum(dim=-1) - self.plane_radius
+            pen = F.relu(self.plane_d_hat - d)
+            k_dh = self.plane_kappa / self.plane_d_hat.clamp_min(1e-6)
+            e_pl = k_dh * (pen * pen * pen)
+            if self.plane_has_fric:
+                assert self.plane_mu is not None and self.plane_eps_u is not None
+                fn = 3.0 * k_dh * (pen * pen)
+                dx = xp - st.x_prev[self.plane_node_idx]
+                dx_n = (dx * self.plane_normal).sum(dim=-1, keepdim=True) * self.plane_normal
+                e_pl = e_pl + _mollified_friction_elem(dx - dx_n, fn.detach(), self.plane_mu, self.plane_eps_u)
+            E_b = E_b.index_add(0, gid[self.plane_node_idx], e_pl)
+
+        # 7b. Vectorized Static Sphere Contacts + Friction
+        if self.sphere_node_idx is not None and self.sphere_node_idx.numel() > 0:
+            assert (
+                self.sphere_center is not None
+                and self.sphere_radius is not None
+                and self.sphere_d_hat is not None
+                and self.sphere_kappa is not None
+            )
+            xs = st.x[self.sphere_node_idx]
+            n_hat, dist_c = safe_unit(xs - self.sphere_center, eps=1e-8)
+            d = dist_c.squeeze(-1) - self.sphere_radius
+            pen = F.relu(self.sphere_d_hat - d)
+            k_dh = self.sphere_kappa / self.sphere_d_hat.clamp_min(1e-6)
+            e_sp = k_dh * (pen * pen * pen)
+            if self.sphere_has_fric:
+                assert self.sphere_mu is not None and self.sphere_eps_u is not None
+                fn = 3.0 * k_dh * (pen * pen)
+                dx = xs - st.x_prev[self.sphere_node_idx]
+                dx_n = (dx * n_hat).sum(dim=-1, keepdim=True) * n_hat
+                e_sp = e_sp + _mollified_friction_elem(dx - dx_n, fn.detach(), self.sphere_mu, self.sphere_eps_u)
+            E_b = E_b.index_add(0, gid[self.sphere_node_idx], e_sp)
+
+        # 7c. Vectorized Rigid-Rigid Sphere Contact Pairs
+        if self.rr_idx is not None and self.rr_idx.numel() > 0:
+            assert self.rr_rsum is not None and self.rr_d_hat is not None and self.rr_kappa is not None
+            _, dist = safe_unit(st.x[self.rr_idx[:, 0]] - st.x[self.rr_idx[:, 1]], eps=1e-8)
+            d = dist.squeeze(-1) - self.rr_rsum
+            pen = F.relu(self.rr_d_hat - d)
+            e_rr = (self.rr_kappa / self.rr_d_hat.clamp_min(1e-6)) * (pen * pen * pen)
+            E_b = E_b.index_add(0, gid[self.rr_idx[:, 0]], e_rr)
+
+        # 7d. Vectorized Vertex-Triangle Multi-Layer Contact Pairs
+        if self.vt_idx is not None and self.vt_idx.numel() > 0:
+            assert self.vt_d_hat is not None and self.vt_kappa is not None
+            vp = st.x[self.vt_idx[:, 0]]
+            ta = st.x[self.vt_idx[:, 1]]
+            tb = st.x[self.vt_idx[:, 2]]
+            tc = st.x[self.vt_idx[:, 3]]
+            n_tri, _ = safe_unit(_cross3(tb - ta, tc - ta), eps=1e-8)
+            centroid = (ta + tb + tc) / 3.0
+            diff = vp - centroid
+            dist_n = (diff * n_tri).sum(dim=-1).abs()
+            rad_tri = torch.linalg.norm(ta - centroid, dim=-1).clamp_min(1e-4)
+            in_plane = torch.linalg.norm(diff - (diff * n_tri).sum(dim=-1, keepdim=True) * n_tri, dim=-1)
+            excess = F.relu(in_plane - rad_tri)
+            d_vt = torch.sqrt(dist_n * dist_n + excess * excess + 1e-12)
+            pen = F.relu(self.vt_d_hat - d_vt)
+            e_vt = (self.vt_kappa / self.vt_d_hat.clamp_min(1e-6)) * (pen * pen * pen)
+            E_b = E_b.index_add(0, gid[self.vt_idx[:, 0]], e_vt)
+
+        # 9. Grade-0 Scalar Field + FSI Links
+        if sc.scalar_nodes is not None and sc.scalar_nodes.numel() > 0:
+            p_all = st.x[:, 0]
+            if sc.scalar_diag_mass is not None and sc.scalar_diag_mass.numel() > 0:
+                ps = p_all[sc.scalar_nodes]
+                E_b = E_b.index_add(0, gid[sc.scalar_nodes], 0.5 * sc.scalar_diag_mass * ps * ps)
+            if sc.scalar_rhs is not None and sc.scalar_rhs.numel() > 0:
+                ps = p_all[sc.scalar_nodes]
+                E_b = E_b.index_add(0, gid[sc.scalar_nodes], -(sc.scalar_rhs * ps))
+            if sc.scalar_edges is not None and sc.scalar_edges.numel() > 0:
+                assert sc.scalar_edge_cond is not None
+                dp = p_all[sc.scalar_edges[:, 0]] - p_all[sc.scalar_edges[:, 1]]
+                E_b = E_b.index_add(0, gid[sc.scalar_edges[:, 0]], 0.5 * sc.scalar_edge_cond * dp * dp)
+            if sc.fsi_links is not None and sc.fsi_links.numel() > 0:
+                assert sc.fsi_normals is not None and sc.fsi_k is not None
+                ps = p_all[sc.fsi_links[:, 0]]
+                xs = st.x[sc.fsi_links[:, 1]]
+                xref = (
+                    sc.fsi_solid_ref
+                    if sc.fsi_solid_ref is not None
+                    else st.x_prev[sc.fsi_links[:, 1]].detach()
+                )
+                jump = ps - ((xs - xref) * sc.fsi_normals).sum(dim=-1)
+                E_b = E_b.index_add(0, gid[sc.fsi_links[:, 0]], 0.5 * sc.fsi_k * jump * jump)
+
+        # 7e & 8. Per-scene IPC-barrier contact slices / SPH fluid slices (rare; empty on standard batches)
+        if self.extra_contact_slices or self.fluid_slices:
+            extra_vals: list[Tensor] = []
+            extra_idx: list[int] = []
+            for b, s, e, sc_b in self.extra_contact_slices:
+                st_b = UnifiedState(
+                    x=st.x[s:e], x_prev=st.x_prev[s:e], R=st.R[s:e], R_prev=st.R_prev[s:e]
+                )
+                extra_vals.append(sc_b._contact_and_friction_energy(st_b, sc_b._get_node_index_cache()[5]))
+                extra_idx.append(b)
+            for b, s, e, sc_b in self.fluid_slices:
+                st_b = UnifiedState(
+                    x=st.x[s:e], x_prev=st.x_prev[s:e], R=st.R[s:e], R_prev=st.R_prev[s:e]
+                )
+                extra_vals.append(sc_b._fluid_energy(st_b))
+                extra_idx.append(b)
+            if extra_vals:
+                idx_t = torch.tensor(extra_idx, dtype=torch.long, device=device)
+                E_b = E_b.index_add(0, idx_t, torch.stack(extra_vals))
+
+        return E_b
+
+    def energy_and_grad_per_graph(
+        self, state: UnifiedState, create_graph: bool = False
+    ) -> tuple[Tensor, Tensor]:
+        """Return `(E_b (B,), g_all (N_tot, 3))` in ONE batched pass (analytical when all pure scalar)."""
+        if self.all_pure_scalar:
+            sc = self.merged_scene
+            assert sc.scalar_nodes is not None
+            dtype = state.x.dtype
+            device = state.x.device
+            p_all = state.x[:, 0]
+            gid = self.node_gid
+            E_b = torch.zeros(self.num_graphs, dtype=dtype, device=device)
+            g0 = torch.zeros(sc.num_nodes, dtype=dtype, device=device)
+            if sc.scalar_diag_mass is not None and sc.scalar_diag_mass.numel() > 0:
+                ps = p_all[sc.scalar_nodes]
+                mp = sc.scalar_diag_mass * ps
+                E_b = E_b.index_add(0, gid[sc.scalar_nodes], 0.5 * mp * ps)
+                g0 = g0.index_add(0, sc.scalar_nodes, mp)
+            if sc.scalar_rhs is not None and sc.scalar_rhs.numel() > 0:
+                ps = p_all[sc.scalar_nodes]
+                E_b = E_b.index_add(0, gid[sc.scalar_nodes], -(sc.scalar_rhs * ps))
+                g0 = g0.index_add(0, sc.scalar_nodes, -sc.scalar_rhs)
+            if sc.scalar_edges is not None and sc.scalar_edges.numel() > 0:
+                assert sc.scalar_edge_cond is not None
+                su = sc.scalar_edges[:, 0]
+                sv = sc.scalar_edges[:, 1]
+                dp = p_all[su] - p_all[sv]
+                flux = sc.scalar_edge_cond * dp
+                E_b = E_b.index_add(0, gid[su], 0.5 * flux * dp)
+                g0 = g0.index_add(0, su, flux).index_add(0, sv, -flux)
+            z = torch.zeros_like(g0)
+            g = torch.stack([g0, z, z], dim=-1) * sc.lane_mask(dtype)
+            return E_b, g
+
+        dq = torch.zeros_like(state.x, requires_grad=True)
+        E_b = self.energy_per_graph(state, dq_tangent=dq)
+        E_sum = E_b.sum()
+        need_retain = create_graph or state.x.requires_grad or state.R.requires_grad
+        (g,) = torch.autograd.grad(E_sum, dq, create_graph=create_graph, retain_graph=need_retain)
+        g = g * self.merged_scene.lane_mask(g.dtype)
+        return E_b, g
+
+    def assemble_ebe_grad_and_block_hessian(self, state: UnifiedState) -> tuple[Tensor, Tensor]:
+        """One-shot Element-by-Element (EBE) exact Riemannian gradient `(N_tot, 3)` and block-diagonal
+        Hessian `(B, 3*N_max, 3*N_max)` across all B scenes with ZERO `index_select` inside AD
+        (eliminating PyTorch `vmap` fallback loops) so every subsequent HVP is ONE cuBLAS `bmm`.
+        """
+        st = state.detach()
+        sc = self.merged_scene
+        dtype = st.x.dtype
+        device = st.x.device
+        B = self.num_graphs
+        N_tot = sc.num_nodes
+        N_max = self.max_nodes
+        D_max = 3 * N_max
+        gid = self.node_gid
+        loc = self.node_local_idx
+        c3 = torch.arange(3, dtype=torch.long, device=device)
+
+        g_all = torch.zeros((N_tot, 3), dtype=dtype, device=device)
+        H_blocks = torch.zeros((B, D_max, D_max), dtype=dtype, device=device)
+        H_flat = H_blocks.view(-1)
+        D2 = D_max * D_max
+
+        def _scatter_elem(node_ids: Tensor, g_loc: Tensor, H_loc: Tensor) -> None:
+            E, k = node_ids.shape
+            g_all.index_add_(0, node_ids.reshape(-1), g_loc.reshape(-1, 3))
+            b_idx = gid[node_ids[:, 0]]
+            dofs = (loc[node_ids].unsqueeze(-1) * 3 + c3).reshape(E, 3 * k)
+            flat = (b_idx[:, None, None] * D2 + dofs[:, :, None] * D_max + dofs[:, None, :]).reshape(-1)
+            H_flat.index_add_(0, flat, H_loc.reshape(-1))
+
+        def _scatter_diag_iso(node_ids_1d: Tensor, g_vec: Tensor, k_scalar: Tensor) -> None:
+            g_all.index_add_(0, node_ids_1d, g_vec)
+            b_idx = gid[node_ids_1d]
+            dofs = loc[node_ids_1d].unsqueeze(-1) * 3 + c3
+            flat = (b_idx.unsqueeze(-1) * D2 + dofs * (D_max + 1)).reshape(-1)
+            vals = k_scalar.unsqueeze(-1).expand(-1, 3).reshape(-1)
+            H_flat.index_add_(0, flat, vals)
+
+        def _ebe_ad(node_ids: Tensor, energy_fn) -> None:
+            E, k = node_ids.shape
+            D = 3 * k
+            with torch.enable_grad():
+                dq = torch.zeros((E, k, 3), dtype=dtype, device=device, requires_grad=True)
+                e_val = energy_fn(dq).sum()
+                (g_loc,) = torch.autograd.grad(e_val, dq, create_graph=True)
+                eye = torch.eye(D, dtype=dtype, device=device).view(D, 1, k, 3).expand(D, E, k, 3)
+                (H_cols,) = torch.autograd.grad(
+                    g_loc, dq, grad_outputs=eye, retain_graph=False, is_grads_batched=True
+                )
+            H_loc = H_cols.reshape(D, E, D).permute(1, 2, 0).detach()
+            _scatter_elem(node_ids, g_loc.detach(), H_loc)
+
+        cache = sc._get_node_index_cache()
+        free_lin_idx = cache[5]
+        free_ang_idx = cache[6]
+
+        # 0a. Linear inertia (exact closed-form, zero AD)
+        if free_lin_idx.numel() > 0:
+            m_l = sc.mass[free_lin_idx]
+            _scatter_diag_iso(free_lin_idx, m_l.unsqueeze(-1) * (st.x[free_lin_idx] - sc.x_tilde[free_lin_idx]), m_l)
+
+        # 0b. Rotational inertia on SO(3) (k=1, W=3; left-trivialized R' = exp([dq]_x) R)
+        if free_ang_idx.numel() > 0:
+            R_tilde_t = sc.R_tilde[free_ang_idx].transpose(-1, -2)
+            R_cur0 = st.R[free_ang_idx]
+            Ib = sc.inertia_body[free_ang_idx]
+
+            def _ang_e(dq: Tensor) -> Tensor:
+                th = so3_log(torch.bmm(R_tilde_t, torch.bmm(so3_exp(dq[:, 0]), R_cur0)))
+                return 0.5 * (Ib * th * th).sum(dim=-1)
+
+            _ebe_ad(free_ang_idx.unsqueeze(-1), _ang_e)
+
+        # 1a. 2D Stable Neo-Hookean triangles (k=3, W=9)
+        if sc.triangles is not None and sc.triangles.numel() > 0:
+            assert sc.tri_Dm_inv is not None and sc.tri_area is not None
+            assert sc.tri_mu is not None and sc.tri_lam is not None
+            x_tri = st.x[sc.triangles]
+            Dm_inv, area, mu, lam = sc.tri_Dm_inv, sc.tri_area, sc.tri_mu, sc.tri_lam
+
+            def _tri_e(dq: Tensor) -> Tensor:
+                p = x_tri + dq
+                Ds = torch.stack([p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]], dim=-1)
+                Fm = torch.bmm(Ds, Dm_inv)
+                I2 = (Fm * Fm).sum(dim=(-1, -2))
+                cf = _cross3(Fm[:, :, 0], Fm[:, :, 1])
+                J = torch.sqrt((cf * cf).sum(dim=-1) + 1e-12)
+                return area * (0.5 * mu * (I2 - 2.0 * J) + 0.5 * lam * (J - 1.0) ** 2)
+
+            _ebe_ad(sc.triangles, _tri_e)
+
+        # 1b. Discrete hinge bending (k=4, W=12)
+        if sc.bend_quads is not None and sc.bend_quads.numel() > 0:
+            assert sc.bend_rest_angle is not None and sc.bend_stiffness is not None
+            x_bq = st.x[sc.bend_quads]
+            c0 = torch.cos(sc.bend_rest_angle)
+            s0 = torch.sin(sc.bend_rest_angle)
+            kb = sc.bend_stiffness
+
+            def _bq_e(dq: Tensor) -> Tensor:
+                p = x_bq + dq
+                e = p[:, 1] - p[:, 0]
+                e_hat, e_len = safe_unit(e, eps=1e-8)
+                n1, _ = safe_unit(_cross3(p[:, 2] - p[:, 0], e), eps=1e-8)
+                n2, _ = safe_unit(_cross3(e, p[:, 3] - p[:, 0]), eps=1e-8)
+                cos_th = (n1 * n2).sum(dim=-1)
+                sin_th = (_cross3(n1, n2) * e_hat).sum(dim=-1)
+                return kb * (1.0 - (cos_th * c0 + sin_th * s0)) * e_len.squeeze(-1)
+
+            _ebe_ad(sc.bend_quads, _bq_e)
+
+        # 2. 3D Tetrahedral FEM (k=4, W=12)
+        if sc.tets is not None and sc.tets.numel() > 0:
+            assert sc.tet_Dm_inv is not None and sc.tet_vol is not None
+            assert sc.tet_mu is not None and sc.tet_lam is not None
+            x_tet = st.x[sc.tets]
+            Dm_inv, vol, mu, lam = sc.tet_Dm_inv, sc.tet_vol, sc.tet_mu, sc.tet_lam
+
+            def _tet_e(dq: Tensor) -> Tensor:
+                p = x_tet + dq
+                Ds = torch.stack([p[:, 1] - p[:, 0], p[:, 2] - p[:, 0], p[:, 3] - p[:, 0]], dim=-1)
+                F3 = torch.bmm(Ds, Dm_inv)
+                I2 = (F3 * F3).sum(dim=(-1, -2))
+                J = _det3(F3)
+                return vol * (0.5 * mu * (I2 - 2.0 * J - 1.0) + 0.5 * lam * (J - 1.0) ** 2)
+
+            _ebe_ad(sc.tets, _tet_e)
+
+        # 3a. 1D Cosserat rod segments (k=3, W=9)
+        if sc.rod_segs is not None and sc.rod_segs.numel() > 0:
+            assert sc.rod_rest_len is not None and sc.rod_k_stretch is not None
+            p0_0 = st.x[sc.rod_segs[:, 0]]
+            p1_0 = st.x[sc.rod_segs[:, 1]]
+            R_0 = st.R[sc.rod_segs[:, 2]]
+            l0 = sc.rod_rest_len
+            ks = sc.rod_k_stretch
+
+            def _rs_e(dq: Tensor) -> Tensor:
+                d3 = torch.bmm(so3_exp(dq[:, 2]), R_0)[:, :, 2]
+                c_ss = ((p1_0 + dq[:, 1]) - (p0_0 + dq[:, 0])) / l0.unsqueeze(-1) - d3
+                return 0.5 * ks * l0 * (c_ss * c_ss).sum(dim=-1)
+
+            _ebe_ad(sc.rod_segs, _rs_e)
+
+        # 3b. 1D Cosserat rod Darboux pairs (k=2, W=6)
+        if sc.rod_darboux_pairs is not None and sc.rod_darboux_pairs.numel() > 0:
+            assert sc.rod_darboux_rest is not None and sc.rod_k_bend_twist is not None
+            Ra_0 = st.R[sc.rod_darboux_pairs[:, 0]]
+            Rb_0 = st.R[sc.rod_darboux_pairs[:, 1]]
+            rest_d = sc.rod_darboux_rest
+            k_bt = sc.rod_k_bend_twist
+
+            def _rd_e(dq: Tensor) -> Tensor:
+                Ra = torch.bmm(so3_exp(dq[:, 0]), Ra_0)
+                Rb = torch.bmm(so3_exp(dq[:, 1]), Rb_0)
+                om = so3_log(torch.bmm(Ra.transpose(-1, -2), Rb)) - rest_d
+                return 0.5 * (k_bt * om * om).sum(dim=-1)
+
+            _ebe_ad(sc.rod_darboux_pairs, _rd_e)
+
+        # 4. 6-DOF Rigid Glue Bonds (k=4, W=12)
+        if sc.glue_bonds is not None and sc.glue_bonds.numel() > 0:
+            assert (
+                sc.glue_r_local_a is not None
+                and sc.glue_r_local_b is not None
+                and sc.glue_R_rel0 is not None
+                and sc.glue_k_pos is not None
+                and sc.glue_k_rot is not None
+            )
+            pa0 = st.x[sc.glue_bonds[:, 0]]
+            Ra0 = st.R[sc.glue_bonds[:, 1]]
+            pb0 = st.x[sc.glue_bonds[:, 2]]
+            Rb0 = st.R[sc.glue_bonds[:, 3]]
+            rla = sc.glue_r_local_a.unsqueeze(-1)
+            rlb = sc.glue_r_local_b.unsqueeze(-1)
+            Rrel0_t = sc.glue_R_rel0.transpose(-1, -2)
+            kp, kr = sc.glue_k_pos, sc.glue_k_rot
+
+            def _glue_e(dq: Tensor) -> Tensor:
+                Ra = torch.bmm(so3_exp(dq[:, 1]), Ra0)
+                Rb = torch.bmm(so3_exp(dq[:, 3]), Rb0)
+                dp = (pa0 + dq[:, 0] + torch.bmm(Ra, rla).squeeze(-1)) - (
+                    pb0 + dq[:, 2] + torch.bmm(Rb, rlb).squeeze(-1)
+                )
+                w = so3_log(torch.bmm(Rrel0_t, torch.bmm(Ra.transpose(-1, -2), Rb)))
+                return 0.5 * kp * (dp * dp).sum(dim=-1) + 0.5 * kr * (w * w).sum(dim=-1)
+
+            _ebe_ad(sc.glue_bonds, _glue_e)
+
+        # 5. Dirac Coupling Ports (k=3, W=9)
+        if sc.dirac_ports is not None and sc.dirac_ports.numel() > 0:
+            assert sc.dirac_r_local_a is not None and sc.dirac_k is not None
+            pa0 = st.x[sc.dirac_ports[:, 0]]
+            Ra0 = st.R[sc.dirac_ports[:, 1]]
+            pb0 = st.x[sc.dirac_ports[:, 2]]
+            rla = sc.dirac_r_local_a.unsqueeze(-1)
+            kd = sc.dirac_k
+
+            def _dirac_e(dq: Tensor) -> Tensor:
+                Ra = torch.bmm(so3_exp(dq[:, 1]), Ra0)
+                dp = (pa0 + dq[:, 0]) + torch.bmm(Ra, rla).squeeze(-1) - (pb0 + dq[:, 2])
+                return 0.5 * kd * (dp * dp).sum(dim=-1)
+
+            _ebe_ad(sc.dirac_ports, _dirac_e)
+
+        # 6. Soft Pins (exact closed-form, zero AD)
+        if sc.pin_idx is not None and sc.pin_idx.numel() > 0:
+            assert sc.pin_target is not None and sc.pin_k is not None
+            _scatter_diag_iso(sc.pin_idx, sc.pin_k.unsqueeze(-1) * (st.x[sc.pin_idx] - sc.pin_target), sc.pin_k)
+
+        # 7a. Vectorized Plane Contacts + Friction (k=1, W=3)
+        if self.plane_node_idx is not None and self.plane_node_idx.numel() > 0:
+            assert (
+                self.plane_point is not None
+                and self.plane_normal is not None
+                and self.plane_radius is not None
+                and self.plane_d_hat is not None
+                and self.plane_kappa is not None
+            )
+            xp0 = st.x[self.plane_node_idx]
+            xp_prev = st.x_prev[self.plane_node_idx]
+            pt, nm, rad = self.plane_point, self.plane_normal, self.plane_radius
+            dh, kap = self.plane_d_hat, self.plane_kappa
+            k_dh = kap / dh.clamp_min(1e-6)
+            has_f = self.plane_has_fric
+            pmu, peps = self.plane_mu, self.plane_eps_u
+            if has_f:
+                d0 = ((xp0 - pt) * nm).sum(dim=-1) - rad
+                pen0 = F.relu(dh - d0)
+                fn_det_pl = (3.0 * k_dh * (pen0 * pen0)).detach()
+            else:
+                fn_det_pl = None
+
+            def _pl_e(dq: Tensor) -> Tensor:
+                xp = xp0 + dq[:, 0]
+                d = ((xp - pt) * nm).sum(dim=-1) - rad
+                pen = F.relu(dh - d)
+                e_pl = k_dh * (pen * pen * pen)
+                if has_f:
+                    assert fn_det_pl is not None and pmu is not None and peps is not None
+                    dx = xp - xp_prev
+                    dx_n = (dx * nm).sum(dim=-1, keepdim=True) * nm
+                    e_pl = e_pl + _mollified_friction_elem(dx - dx_n, fn_det_pl, pmu, peps)
+                return e_pl
+
+            _ebe_ad(self.plane_node_idx.unsqueeze(-1), _pl_e)
+
+        # 7b. Vectorized Sphere Contacts + Friction (k=1, W=3)
+        if self.sphere_node_idx is not None and self.sphere_node_idx.numel() > 0:
+            assert (
+                self.sphere_center is not None
+                and self.sphere_radius is not None
+                and self.sphere_d_hat is not None
+                and self.sphere_kappa is not None
+            )
+            xs0 = st.x[self.sphere_node_idx]
+            xs_prev = st.x_prev[self.sphere_node_idx]
+            ctr, rad = self.sphere_center, self.sphere_radius
+            dh, kap = self.sphere_d_hat, self.sphere_kappa
+            k_dh = kap / dh.clamp_min(1e-6)
+            has_f = self.sphere_has_fric
+            smu, seps = self.sphere_mu, self.sphere_eps_u
+            if has_f:
+                _, dist0 = safe_unit(xs0 - ctr, eps=1e-8)
+                pen0 = F.relu(dh - (dist0.squeeze(-1) - rad))
+                fn_det_sp = (3.0 * k_dh * (pen0 * pen0)).detach()
+            else:
+                fn_det_sp = None
+
+            def _sp_e(dq: Tensor) -> Tensor:
+                xs = xs0 + dq[:, 0]
+                n_hat, dist_c = safe_unit(xs - ctr, eps=1e-8)
+                d = dist_c.squeeze(-1) - rad
+                pen = F.relu(dh - d)
+                e_sp = k_dh * (pen * pen * pen)
+                if has_f:
+                    assert fn_det_sp is not None and smu is not None and seps is not None
+                    dx = xs - xs_prev
+                    dx_n = (dx * n_hat).sum(dim=-1, keepdim=True) * n_hat
+                    e_sp = e_sp + _mollified_friction_elem(dx - dx_n, fn_det_sp, smu, seps)
+                return e_sp
+
+            _ebe_ad(self.sphere_node_idx.unsqueeze(-1), _sp_e)
+
+        # 7c. Vectorized Rigid-Rigid Sphere Contact Pairs (k=2, W=6)
+        if self.rr_idx is not None and self.rr_idx.numel() > 0:
+            assert self.rr_rsum is not None and self.rr_d_hat is not None and self.rr_kappa is not None
+            x_rr = st.x[self.rr_idx]
+            rsum, dh, kap = self.rr_rsum, self.rr_d_hat, self.rr_kappa
+            k_dh = kap / dh.clamp_min(1e-6)
+
+            def _rr_e(dq: Tensor) -> Tensor:
+                p = x_rr + dq
+                _, dist = safe_unit(p[:, 0] - p[:, 1], eps=1e-8)
+                pen = F.relu(dh - (dist.squeeze(-1) - rsum))
+                return k_dh * (pen * pen * pen)
+
+            _ebe_ad(self.rr_idx, _rr_e)
+
+        # 7d. Vectorized Vertex-Triangle Multi-Layer Contact Pairs (k=4, W=12)
+        if self.vt_idx is not None and self.vt_idx.numel() > 0:
+            assert self.vt_d_hat is not None and self.vt_kappa is not None
+            x_vt = st.x[self.vt_idx]
+            dh, kap = self.vt_d_hat, self.vt_kappa
+            k_dh = kap / dh.clamp_min(1e-6)
+
+            def _vt_e(dq: Tensor) -> Tensor:
+                p = x_vt + dq
+                vp, ta, tb, tc = p[:, 0], p[:, 1], p[:, 2], p[:, 3]
+                n_tri, _ = safe_unit(_cross3(tb - ta, tc - ta), eps=1e-8)
+                centroid = (ta + tb + tc) / 3.0
+                diff = vp - centroid
+                dist_n = (diff * n_tri).sum(dim=-1).abs()
+                rad_tri = torch.linalg.norm(ta - centroid, dim=-1).clamp_min(1e-4)
+                in_plane = torch.linalg.norm(diff - (diff * n_tri).sum(dim=-1, keepdim=True) * n_tri, dim=-1)
+                excess = F.relu(in_plane - rad_tri)
+                d_vt = torch.sqrt(dist_n * dist_n + excess * excess + 1e-12)
+                pen = F.relu(dh - d_vt)
+                return k_dh * (pen * pen * pen)
+
+            _ebe_ad(self.vt_idx, _vt_e)
+
+        # 9. Grade-0 Scalar Field + Cross-Grade FSI Links (exact closed-form, zero AD!)
+        if sc.scalar_nodes is not None and sc.scalar_nodes.numel() > 0:
+            p_all = st.x[:, 0]
+            if sc.scalar_diag_mass is not None and sc.scalar_diag_mass.numel() > 0:
+                sn = sc.scalar_nodes
+                mp = sc.scalar_diag_mass * p_all[sn]
+                g_all[:, 0].index_add_(0, sn, mp)
+                d0 = loc[sn] * 3
+                H_flat.index_add_(0, gid[sn] * D2 + d0 * (D_max + 1), sc.scalar_diag_mass)
+            if sc.scalar_rhs is not None and sc.scalar_rhs.numel() > 0:
+                g_all[:, 0].index_add_(0, sc.scalar_nodes, -sc.scalar_rhs)
+            if sc.scalar_edges is not None and sc.scalar_edges.numel() > 0:
+                assert sc.scalar_edge_cond is not None
+                su, sv = sc.scalar_edges[:, 0], sc.scalar_edges[:, 1]
+                ce = sc.scalar_edge_cond
+                flux = ce * (p_all[su] - p_all[sv])
+                g_all[:, 0].index_add_(0, su, flux)
+                g_all[:, 0].index_add_(0, sv, -flux)
+                be = gid[su] * D2
+                du, dv = loc[su] * 3, loc[sv] * 3
+                H_flat.index_add_(0, be + du * (D_max + 1), ce)
+                H_flat.index_add_(0, be + dv * (D_max + 1), ce)
+                H_flat.index_add_(0, be + du * D_max + dv, -ce)
+                H_flat.index_add_(0, be + dv * D_max + du, -ce)
+            if sc.fsi_links is not None and sc.fsi_links.numel() > 0:
+                assert sc.fsi_normals is not None and sc.fsi_k is not None
+                fl_p, fl_s = sc.fsi_links[:, 0], sc.fsi_links[:, 1]
+                nm = sc.fsi_normals
+                fk = sc.fsi_k
+                xref = sc.fsi_solid_ref if sc.fsi_solid_ref is not None else st.x_prev[fl_s].detach()
+                jump = p_all[fl_p] - ((st.x[fl_s] - xref) * nm).sum(dim=-1)
+                g_p = torch.zeros((fl_p.shape[0], 3), dtype=dtype, device=device)
+                g_p[:, 0] = fk * jump
+                g_s = -(fk * jump).unsqueeze(-1) * nm
+                a6 = torch.cat(
+                    [
+                        torch.ones((fl_p.shape[0], 1), dtype=dtype, device=device),
+                        torch.zeros((fl_p.shape[0], 2), dtype=dtype, device=device),
+                        -nm,
+                    ],
+                    dim=-1,
+                )
+                H_fsi = fk[:, None, None] * torch.bmm(a6.unsqueeze(-1), a6.unsqueeze(-2))
+                _scatter_elem(sc.fsi_links, torch.stack([g_p, g_s], dim=1), H_fsi)
+
+        # Exact active lane mask projection + symmetrization
+        lane = sc.lane_mask(dtype)
+        g_all = g_all * lane
+        lane_pad = torch.zeros((B * N_max, 3), dtype=dtype, device=device)
+        flat_node_idx = gid * N_max + loc
+        lane_pad[flat_node_idx] = lane
+        lane_d = lane_pad.view(B, D_max)
+        H_blocks = H_blocks * lane_d.unsqueeze(-1) * lane_d.unsqueeze(-2)
+        H_blocks = 0.5 * (H_blocks + H_blocks.transpose(-1, -2))
+        return g_all, H_blocks
+
+    def build_batched_hvp_and_grad(self, state: UnifiedState) -> tuple[Tensor, Callable[[Tensor], Tensor]]:
+        """Build ONE fused Super-Scene HVP + detached gradient `(g_all, hvp_phys)` across all B scenes."""
+        sc = self.merged_scene
+        lane = sc.lane_mask(state.x.dtype)
+        if self.all_pure_scalar:
+            with torch.no_grad():
+                _, g_all = sc._scalar_energy_and_grad(state.detach())
+
+            def _hvp_sc(v_phys: Tensor) -> Tensor:
+                ln = lane if v_phys.dtype == lane.dtype else sc.lane_mask(v_phys.dtype)
+                return sc._scalar_hvp(v_phys, ln)
+
+            return g_all.detach(), _hvp_sc
+
+        if (not self.extra_contact_slices) and (not self.fluid_slices) and (3 * self.max_nodes <= 360):
+            g_all, H_blocks = self.assemble_ebe_grad_and_block_hessian(state)
+            B = self.num_graphs
+            N_max = self.max_nodes
+            D_max = 3 * N_max
+            flat_idx = self.node_gid * N_max + self.node_local_idx
+
+            def _hvp_bmm(v_phys: Tensor) -> Tensor:
+                H_use = H_blocks if H_blocks.dtype == v_phys.dtype else H_blocks.to(v_phys.dtype)
+                if v_phys.ndim == 3:
+                    K = v_phys.shape[-1]
+                    v_pad = torch.zeros((B * N_max, 3, K), dtype=v_phys.dtype, device=v_phys.device)
+                    v_pad[flat_idx] = v_phys
+                    hv_pad = torch.bmm(H_use, v_pad.view(B, D_max, K)).view(B * N_max, 3, K)
+                    return hv_pad[flat_idx]
+                v_pad = torch.zeros((B * N_max, 3), dtype=v_phys.dtype, device=v_phys.device)
+                v_pad[flat_idx] = v_phys
+                hv_pad = torch.bmm(H_use, v_pad.view(B, D_max, 1)).view(B * N_max, 3)
+                return hv_pad[flat_idx]
+
+            return g_all.detach(), _hvp_bmm
+
+        st_det = state.detach()
+        with torch.enable_grad():
+            dq = torch.zeros_like(st_det.x, requires_grad=True)
+            E_tot = self.energy_per_graph(st_det, dq_tangent=dq).sum()
+            (g_all,) = torch.autograd.grad(E_tot, dq, create_graph=True)
+            g_all = g_all * lane
+
+        def _hvp_ad(v_phys: Tensor) -> Tensor:
+            with torch.enable_grad():
+                if v_phys.ndim == 3:
+                    vb = v_phys.permute(2, 0, 1).contiguous()
+                    (hvb,) = torch.autograd.grad(
+                        g_all,
+                        dq,
+                        grad_outputs=vb,
+                        retain_graph=True,
+                        is_grads_batched=True,
+                    )
+                    return (hvb.permute(1, 2, 0) * lane.unsqueeze(-1)).detach()
+                (hv,) = torch.autograd.grad((g_all * v_phys).sum(), dq, retain_graph=True)
+                return (hv * lane).detach()
+
+        return g_all.detach(), _hvp_ad
+
+    def planar_dat_filter(self, state: UnifiedState, dq: Tensor) -> Tensor:
+        """Apply exact Planar-DAT filtering only to sub-scenes with active contacts or fluid-rigid coupling."""
+        if not self.contact_slices and not self.fluid_slices:
+            return dq * self.merged_scene.lane_mask(dq.dtype)
+        active_map: dict[int, tuple[int, int, UnifiedScene]] = {}
+        for b, s, e, sc_b in self.contact_slices:
+            active_map[b] = (s, e, sc_b)
+        for b, s, e, sc_b in self.fluid_slices:
+            active_map[b] = (s, e, sc_b)
+        parts: list[Tensor] = []
+        lane = self.merged_scene.lane_mask(dq.dtype)
+        for b in range(self.num_graphs):
+            s, e = self.ext_offsets[b], self.ext_offsets[b + 1]
+            if b in active_map:
+                _, _, sc_b = active_map[b]
+                st_b = UnifiedState(
+                    x=state.x[s:e], x_prev=state.x_prev[s:e], R=state.R[s:e], R_prev=state.R_prev[s:e]
+                )
+                dq_b, _ = sc_b.planar_dat_filter(st_b, dq[s:e], compute_count=False)
+                parts.append(dq_b)
+            else:
+                parts.append(dq[s:e] * lane[s:e])
+        return torch.cat(parts, dim=0)
+
+
+def merge_scenes_batch(
+    scenes: list[UnifiedScene],
+    states: list[UnifiedState],
+) -> MergedSceneBatch:
+    """Pack B `UnifiedScene` + `UnifiedState` objects into ONE Disjoint-Union `MergedSceneBatch`."""
+    B = len(scenes)
+    assert B >= 1 and len(states) == B
+    device = states[0].x.device
+    dtype = states[0].x.dtype
+
+    ext_offsets = [0]
+    gid_parts: list[Tensor] = []
+    loc_parts: list[Tensor] = []
+    max_nodes = 0
+    for b, st in enumerate(states):
+        nb = int(st.x.shape[0])
+        if nb > max_nodes:
+            max_nodes = nb
+        ext_offsets.append(ext_offsets[-1] + nb)
+        gid_parts.append(torch.full((nb,), b, dtype=torch.long, device=device))
+        loc_parts.append(torch.arange(nb, dtype=torch.long, device=device))
+    node_gid = gid_parts[0] if B == 1 else torch.cat(gid_parts, dim=0)
+    node_local_idx = loc_parts[0] if B == 1 else torch.cat(loc_parts, dim=0)
+    N_tot = ext_offsets[-1]
+
+    all_pure_scalar = all(sc.is_pure_scalar_quadratic() for sc in scenes)
+
+    def _cat_shifted(attr: str, cols_to_shift: tuple[int, ...]) -> Optional[Tensor]:
+        parts: list[Tensor] = []
+        for b, sc in enumerate(scenes):
+            t = getattr(sc, attr)
+            if t is not None and t.numel() > 0:
+                off = ext_offsets[b]
+                if off == 0:
+                    parts.append(t)
+                elif t.ndim == 1:
+                    parts.append(t + off)
+                else:
+                    tc = t.clone()
+                    for c in cols_to_shift:
+                        tc[:, c] = tc[:, c] + off
+                    parts.append(tc)
+        if not parts:
+            return None
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
+    def _cat_attr(attr: str, guard_attr: Optional[str] = None) -> Optional[Tensor]:
+        parts: list[Tensor] = []
+        for sc in scenes:
+            if guard_attr is not None:
+                g = getattr(sc, guard_attr)
+                if g is None or g.numel() == 0:
+                    continue
+            t = getattr(sc, attr)
+            if t is not None and t.numel() > 0:
+                parts.append(t)
+        if not parts:
+            return None
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
+    # Rescale inertia by 1/dt_b^2 so dt_merged = 1.0 matches each scene's exact dt_b bit-identically!
+    mass_all = torch.cat([sc.mass / (sc.dt * sc.dt) for sc in scenes], dim=0)
+    inertia_all = torch.cat([sc.inertia_body / (sc.dt * sc.dt) for sc in scenes], dim=0)
+
+    sc_nodes_parts: list[Tensor] = []
+    sc_mass_parts: list[Tensor] = []
+    sc_rhs_parts: list[Tensor] = []
+    any_sc_mass = any(sc.scalar_diag_mass is not None and sc.scalar_diag_mass.numel() > 0 for sc in scenes)
+    any_sc_rhs = any(sc.scalar_rhs is not None and sc.scalar_rhs.numel() > 0 for sc in scenes)
+    for b, sc in enumerate(scenes):
+        if sc.scalar_nodes is not None and sc.scalar_nodes.numel() > 0:
+            ns = int(sc.scalar_nodes.numel())
+            sc_nodes_parts.append(sc.scalar_nodes + ext_offsets[b])
+            if any_sc_mass:
+                sc_mass_parts.append(
+                    sc.scalar_diag_mass
+                    if (sc.scalar_diag_mass is not None and sc.scalar_diag_mass.numel() > 0)
+                    else torch.zeros(ns, dtype=dtype, device=device)
+                )
+            if any_sc_rhs:
+                sc_rhs_parts.append(
+                    sc.scalar_rhs
+                    if (sc.scalar_rhs is not None and sc.scalar_rhs.numel() > 0)
+                    else torch.zeros(ns, dtype=dtype, device=device)
+                )
+
+    scalar_nodes = (
+        (sc_nodes_parts[0] if len(sc_nodes_parts) == 1 else torch.cat(sc_nodes_parts, dim=0))
+        if sc_nodes_parts
+        else None
+    )
+    scalar_diag_mass = (
+        (sc_mass_parts[0] if len(sc_mass_parts) == 1 else torch.cat(sc_mass_parts, dim=0))
+        if sc_mass_parts
+        else None
+    )
+    scalar_rhs = (
+        (sc_rhs_parts[0] if len(sc_rhs_parts) == 1 else torch.cat(sc_rhs_parts, dim=0))
+        if sc_rhs_parts
+        else None
+    )
+
+    fsi_ref_parts: list[Tensor] = []
+    for sc, st in zip(scenes, states):
+        if sc.fsi_links is not None and sc.fsi_links.numel() > 0:
+            fsi_ref_parts.append(
+                sc.fsi_solid_ref
+                if sc.fsi_solid_ref is not None
+                else st.x_prev[sc.fsi_links[:, 1]].detach()
+            )
+    fsi_solid_ref = (
+        (fsi_ref_parts[0] if len(fsi_ref_parts) == 1 else torch.cat(fsi_ref_parts, dim=0))
+        if fsi_ref_parts
+        else None
+    )
+
+    contact_slices: list[tuple[int, int, int, UnifiedScene]] = []
+    extra_contact_slices: list[tuple[int, int, int, UnifiedScene]] = []
+    fluid_slices: list[tuple[int, int, int, UnifiedScene]] = []
+
+    pl_idx_p: list[Tensor] = []
+    pl_pt_p: list[Tensor] = []
+    pl_nm_p: list[Tensor] = []
+    pl_rad_p: list[Tensor] = []
+    pl_dh_p: list[Tensor] = []
+    pl_kap_p: list[Tensor] = []
+    pl_mu_p: list[Tensor] = []
+    pl_eps_p: list[Tensor] = []
+    pl_has_fric = False
+
+    sp_idx_p: list[Tensor] = []
+    sp_ctr_p: list[Tensor] = []
+    sp_rad_p: list[Tensor] = []
+    sp_dh_p: list[Tensor] = []
+    sp_kap_p: list[Tensor] = []
+    sp_mu_p: list[Tensor] = []
+    sp_eps_p: list[Tensor] = []
+    sp_has_fric = False
+
+    rr_idx_p: list[Tensor] = []
+    rr_rsum_p: list[Tensor] = []
+    rr_dh_p: list[Tensor] = []
+    rr_kap_p: list[Tensor] = []
+
+    vt_idx_p: list[Tensor] = []
+    vt_dh_p: list[Tensor] = []
+    vt_kap_p: list[Tensor] = []
+
+    for b, sc in enumerate(scenes):
+        s, e = ext_offsets[b], ext_offsets[b + 1]
+        has_pl = bool(sc.contacts.planes)
+        has_sp = bool(sc.contacts.spheres)
+        has_rr = sc.rigid_pairs is not None and sc.rigid_radius is not None and sc.rigid_pairs.shape[0] > 1
+        has_vt = sc.contacts.vt_pairs is not None and sc.contacts.vt_pairs.numel() > 0
+        has_c = has_pl or has_sp or has_rr or has_vt
+        if has_c:
+            contact_slices.append((b, s, e, sc))
+            if sc.contacts.use_ipc_log_barrier:
+                extra_contact_slices.append((b, s, e, sc))
+            else:
+                free_idx_b = sc._get_node_index_cache()[5]
+                nf = int(free_idx_b.numel())
+                if nf > 0:
+                    dh_v = float(sc.contacts.d_hat)
+                    kap_v = float(sc.contacts.kappa)
+                    mu_v = float(sc.contacts.friction_mu)
+                    eps_v = float(sc.contacts.friction_eps_v * sc.dt)
+                    if has_pl or has_sp:
+                        radii_b = torch.zeros(sc.num_nodes, dtype=dtype, device=device)
+                        if (
+                            sc.rigid_pairs is not None
+                            and sc.rigid_radius is not None
+                            and sc.rigid_pairs.numel() > 0
+                        ):
+                            radii_b[sc.rigid_pairs[:, 0]] = sc.rigid_radius
+                        r_free_b = radii_b[free_idx_b]
+                        g_free = free_idx_b + s
+                    if has_pl:
+                        if mu_v > 0.0:
+                            pl_has_fric = True
+                        for pl in sc.contacts.planes:
+                            pl_idx_p.append(g_free)
+                            pl_pt_p.append(pl.point.to(dtype=dtype, device=device).unsqueeze(0).expand(nf, 3))
+                            pl_nm_p.append(pl.normal.to(dtype=dtype, device=device).unsqueeze(0).expand(nf, 3))
+                            pl_rad_p.append(r_free_b)
+                            pl_dh_p.append(torch.full((nf,), dh_v, dtype=dtype, device=device))
+                            pl_kap_p.append(torch.full((nf,), kap_v, dtype=dtype, device=device))
+                            pl_mu_p.append(torch.full((nf,), mu_v, dtype=dtype, device=device))
+                            pl_eps_p.append(torch.full((nf,), eps_v, dtype=dtype, device=device))
+                    if has_sp:
+                        if mu_v > 0.0:
+                            sp_has_fric = True
+                        for sph in sc.contacts.spheres:
+                            sp_idx_p.append(g_free)
+                            sp_ctr_p.append(sph.center.to(dtype=dtype, device=device).unsqueeze(0).expand(nf, 3))
+                            sp_rad_p.append(r_free_b + float(sph.radius))
+                            sp_dh_p.append(torch.full((nf,), dh_v, dtype=dtype, device=device))
+                            sp_kap_p.append(torch.full((nf,), kap_v, dtype=dtype, device=device))
+                            sp_mu_p.append(torch.full((nf,), mu_v, dtype=dtype, device=device))
+                            sp_eps_p.append(torch.full((nf,), eps_v, dtype=dtype, device=device))
+                    if has_rr:
+                        assert sc.rigid_pairs is not None and sc.rigid_radius is not None
+                        lin_ids = sc.rigid_pairs[:, 0]
+                        M = lin_ids.shape[0]
+                        ii, jj = torch.triu_indices(M, M, offset=1, device=device)
+                        nrr = int(ii.numel())
+                        rr_idx_p.append(torch.stack([lin_ids[ii] + s, lin_ids[jj] + s], dim=-1))
+                        rr_rsum_p.append(sc.rigid_radius[ii] + sc.rigid_radius[jj])
+                        rr_dh_p.append(torch.full((nrr,), dh_v, dtype=dtype, device=device))
+                        rr_kap_p.append(torch.full((nrr,), kap_v, dtype=dtype, device=device))
+                    if has_vt:
+                        assert sc.contacts.vt_pairs is not None
+                        nvt = int(sc.contacts.vt_pairs.shape[0])
+                        vt_idx_p.append(sc.contacts.vt_pairs + s)
+                        vt_dh_p.append(torch.full((nvt,), dh_v, dtype=dtype, device=device))
+                        vt_kap_p.append(torch.full((nvt,), kap_v, dtype=dtype, device=device))
+        if sc.fluid_nodes is not None and sc.fluid_nodes.numel() > 0:
+            fluid_slices.append((b, s, e, sc))
+
+    def _cat_list(lst: list[Tensor]) -> Optional[Tensor]:
+        if not lst:
+            return None
+        return lst[0] if len(lst) == 1 else torch.cat(lst, dim=0)
+
+    merged_scene = UnifiedScene(
+        num_nodes=N_tot,
+        fiber_kind=torch.cat([sc.fiber_kind for sc in scenes], dim=0),
+        free_mask=torch.cat([sc.free_mask for sc in scenes], dim=0),
+        mass=mass_all,
+        inertia_body=inertia_all,
+        x_tilde=torch.cat([sc.x_tilde for sc in scenes], dim=0),
+        R_tilde=torch.cat([sc.R_tilde for sc in scenes], dim=0),
+        dt=1.0,
+        gravity=torch.zeros(3, dtype=dtype, device=device),
+        triangles=_cat_shifted("triangles", (0, 1, 2)),
+        tri_Dm_inv=_cat_attr("tri_Dm_inv", "triangles"),
+        tri_area=_cat_attr("tri_area", "triangles"),
+        tri_mu=_cat_attr("tri_mu", "triangles"),
+        tri_lam=_cat_attr("tri_lam", "triangles"),
+        bend_quads=_cat_shifted("bend_quads", (0, 1, 2, 3)),
+        bend_rest_angle=_cat_attr("bend_rest_angle", "bend_quads"),
+        bend_stiffness=_cat_attr("bend_stiffness", "bend_quads"),
+        tets=_cat_shifted("tets", (0, 1, 2, 3)),
+        tet_Dm_inv=_cat_attr("tet_Dm_inv", "tets"),
+        tet_vol=_cat_attr("tet_vol", "tets"),
+        tet_mu=_cat_attr("tet_mu", "tets"),
+        tet_lam=_cat_attr("tet_lam", "tets"),
+        rod_segs=_cat_shifted("rod_segs", (0, 1, 2)),
+        rod_rest_len=_cat_attr("rod_rest_len", "rod_segs"),
+        rod_k_stretch=_cat_attr("rod_k_stretch", "rod_segs"),
+        rod_darboux_pairs=_cat_shifted("rod_darboux_pairs", (0, 1)),
+        rod_darboux_rest=_cat_attr("rod_darboux_rest", "rod_darboux_pairs"),
+        rod_k_bend_twist=_cat_attr("rod_k_bend_twist", "rod_darboux_pairs"),
+        glue_bonds=_cat_shifted("glue_bonds", (0, 1, 2, 3)),
+        glue_r_local_a=_cat_attr("glue_r_local_a", "glue_bonds"),
+        glue_r_local_b=_cat_attr("glue_r_local_b", "glue_bonds"),
+        glue_R_rel0=_cat_attr("glue_R_rel0", "glue_bonds"),
+        glue_k_pos=_cat_attr("glue_k_pos", "glue_bonds"),
+        glue_k_rot=_cat_attr("glue_k_rot", "glue_bonds"),
+        dirac_ports=_cat_shifted("dirac_ports", (0, 1, 2)),
+        dirac_r_local_a=_cat_attr("dirac_r_local_a", "dirac_ports"),
+        dirac_k=_cat_attr("dirac_k", "dirac_ports"),
+        pin_idx=_cat_shifted("pin_idx", (0,)),
+        pin_target=_cat_attr("pin_target", "pin_idx"),
+        pin_k=_cat_attr("pin_k", "pin_idx"),
+        scalar_nodes=scalar_nodes,
+        scalar_diag_mass=scalar_diag_mass,
+        scalar_rhs=scalar_rhs,
+        scalar_edges=_cat_shifted("scalar_edges", (0, 1)),
+        scalar_edge_cond=_cat_attr("scalar_edge_cond", "scalar_edges"),
+        fsi_links=_cat_shifted("fsi_links", (0, 1)),
+        fsi_normals=_cat_attr("fsi_normals", "fsi_links"),
+        fsi_k=_cat_attr("fsi_k", "fsi_links"),
+        fsi_solid_ref=fsi_solid_ref,
+    )
+    merged_state = UnifiedState(
+        x=torch.cat([st.x for st in states], dim=0),
+        x_prev=torch.cat([st.x_prev for st in states], dim=0),
+        R=torch.cat([st.R for st in states], dim=0),
+        R_prev=torch.cat([st.R_prev for st in states], dim=0),
+    )
+    return MergedSceneBatch(
+        merged_scene=merged_scene,
+        merged_state=merged_state,
+        scenes=scenes,
+        ext_offsets=ext_offsets,
+        node_gid=node_gid,
+        node_local_idx=node_local_idx,
+        max_nodes=max_nodes,
+        num_graphs=B,
+        all_pure_scalar=all_pure_scalar,
+        contact_slices=contact_slices,
+        extra_contact_slices=extra_contact_slices,
+        fluid_slices=fluid_slices,
+        plane_node_idx=_cat_list(pl_idx_p),
+        plane_point=_cat_list(pl_pt_p),
+        plane_normal=_cat_list(pl_nm_p),
+        plane_radius=_cat_list(pl_rad_p),
+        plane_d_hat=_cat_list(pl_dh_p),
+        plane_kappa=_cat_list(pl_kap_p),
+        plane_mu=_cat_list(pl_mu_p),
+        plane_eps_u=_cat_list(pl_eps_p),
+        plane_has_fric=pl_has_fric,
+        sphere_node_idx=_cat_list(sp_idx_p),
+        sphere_center=_cat_list(sp_ctr_p),
+        sphere_radius=_cat_list(sp_rad_p),
+        sphere_d_hat=_cat_list(sp_dh_p),
+        sphere_kappa=_cat_list(sp_kap_p),
+        sphere_mu=_cat_list(sp_mu_p),
+        sphere_eps_u=_cat_list(sp_eps_p),
+        sphere_has_fric=sp_has_fric,
+        rr_idx=_cat_list(rr_idx_p),
+        rr_rsum=_cat_list(rr_rsum_p),
+        rr_d_hat=_cat_list(rr_dh_p),
+        rr_kappa=_cat_list(rr_kap_p),
+        vt_idx=_cat_list(vt_idx_p),
+        vt_d_hat=_cat_list(vt_dh_p),
+        vt_kappa=_cat_list(vt_kap_p),
+    )
 
 

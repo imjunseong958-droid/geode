@@ -138,6 +138,39 @@ class GeodeStepState:
 
 
 @dataclass
+class _LevelOpStatic:
+    """Solver-weight-independent static features & bilinear contraction bases cached on `AmgLevel`.
+
+    Precomputed ONCE per `AmgLevel` under `torch.no_grad()` so `build_operator()` runs ZERO `bmm`s
+    and each V-cycle applies `S_0`, `W_l`, `A_hat_l`, and `S_{prol,l}` in 1–4 fused tensor ops
+    (~11x fewer kernel launches than recomputing `P_active`, `D_inv_sqrt`, `J`, `W_sqrt_hat` per iter).
+    """
+
+    free_mask_f: Tensor  # (N_l, 1)
+    inv_sqrt_deg: Tensor  # (N_l,)
+    edge_feats_base: Optional[Tensor]  # (E, 17) static edge features (col 4 filled with lvl_frac)
+    node_feats_base: Tensor  # (N_l, 15) static node features (cols 7, 8 filled with lvl_frac, rg_scale)
+    edge_sp_mask: Optional[Tensor]  # (E, 1)
+    has_aniso_spatial: bool
+    P_act_free: Tensor  # (N_l, d, d) exact symmetric active free projector
+    M_tilde_act: Tensor  # (N_l, d, d) P_act_free @ M_tilde @ P_act_free
+    P_pol_proj: Tensor  # (N_l, d, d) polar block of P_act_free
+    P_rot_proj: Optional[Tensor]  # (N_l, 6, 6) rotational block of P_act_free (d == 6)
+    Phi_pol_block: Optional[Tensor]  # (N_l, d, d) polar Phi smoother basis
+    Phi_rot_block: Optional[Tensor]  # (N_l, 6, 6) rotational Phi smoother basis (d == 6)
+    src_2e: Optional[Tensor]  # (2E,) cat([src, dst])
+    dst_2e: Optional[Tensor]  # (2E,) cat([dst, src])
+    B_diag2e_par: Optional[Tensor]  # (2E, d, d)
+    B_off2e_par: Optional[Tensor]  # (2E, d, d)
+    B_diag2e_perp: Optional[Tensor]  # (2E, d, d)
+    B_off2e_perp: Optional[Tensor]  # (2E, d, d)
+    B_diag2e_rot: Optional[Tensor]  # (2E, d, d)
+    B_off2e_rot: Optional[Tensor]  # (2E, d, d)
+    B_diag2e_prol: Optional[Tensor]  # (2E, d, d)
+    B_off2e_prol: Optional[Tensor]  # (2E, d, d)
+
+
+@dataclass
 class _LevelOperatorCache:
     """Frozen residual-free linear operator coefficients at level l for exact global SPD application."""
 
@@ -161,6 +194,348 @@ class _LevelOperatorCache:
     free_mask_f: Optional[Tensor] = None  # (N_l, 1) float mask
     edge_sp_mask: Optional[Tensor] = None  # (E, 1) float spatial edge mask
     has_aniso_spatial: bool = False  # cached bool so _apply_surrogate_sheaf_op never calls .any().item()
+    # Algebraically fused per-level operator blocks (built ONCE in build_operator, applied in 1-4 ops!)
+    P_act_free: Optional[Tensor] = None  # (N_l, d, d)
+    S0_mat: Optional[Tensor] = None  # (N_0, d_0, d_0) fused Level-0 outer congruence
+    W_mat: Optional[Tensor] = None  # (N_l, d, d) fused symmetric smoother
+    A_diag: Optional[Tensor] = None  # (N_l, d, d) fused diagonal of A_hat_l
+    A_off_2e: Optional[Tensor] = None  # (2E, d, d) fused off-diagonal blocks of A_hat_l
+    P_diag: Optional[Tensor] = None  # (N_l, d, d) fused diagonal of S_{prol,l}
+    P_off_2e: Optional[Tensor] = None  # (2E, d, d) fused off-diagonal blocks of S_{prol,l}
+    src_2e: Optional[Tensor] = None  # (2E,) int64
+    dst_2e: Optional[Tensor] = None  # (2E,) int64
+
+
+@torch.no_grad()
+def _get_level_op_static(
+    level: AmgLevel,
+    use_anisotropic: bool,
+    use_true_sheaf: bool,
+    use_aniso_tensor_sheaf: bool = True,
+) -> _LevelOpStatic:
+    """Compute (once) and cache static level features & bilinear sheaf contraction bases on `level`."""
+    assert (
+        level.D_phys is not None
+        and level.D_inv_sqrt is not None
+        and level.P_active is not None
+        and level.stiff_ratio is not None
+        and level.fiber_kind is not None
+        and level.free_mask is not None
+    )
+    if level.edge_W_sqrt_hat is None:
+        compute_anisotropic_sheaf_edge_tensors(
+            level,
+            use_true_sheaf=use_true_sheaf,
+            use_aniso_tensor_sheaf=use_aniso_tensor_sheaf,
+        )
+
+    dtype = level.D_phys.dtype
+    device = level.D_phys.device
+    key = (dtype, bool(use_anisotropic), bool(use_true_sheaf))
+    can_cache = not level.D_phys.requires_grad
+    if can_cache and level._cached_op_static is not None:
+        hit = level._cached_op_static.get(key)
+        if hit is not None:
+            return hit
+
+    N = level.num_nodes
+    d = level.dof_dim
+    edges = level.edges
+    E = edges.num_edges
+
+    free_mask_f = level.free_mask.unsqueeze(-1).to(dtype)
+    P_act_free = level.P_active * free_mask_f.unsqueeze(-1)
+    P_act_free = 0.5 * (P_act_free + P_act_free.transpose(-1, -2))
+
+    if level.M_tilde is not None:
+        M_act = torch.bmm(P_act_free, torch.bmm(level.M_tilde, P_act_free))
+        M_tilde_act = 0.5 * (M_act + M_act.transpose(-1, -2))
+    else:
+        M_tilde_act = torch.zeros((N, d, d), dtype=dtype, device=device)
+
+    if d == 3:
+        P_pol_proj = P_act_free
+        P_rot_proj: Optional[Tensor] = None
+        if level.M_tilde is not None and level.Phi_blocks is not None:
+            Phi_a = torch.bmm(P_act_free, torch.bmm(level.Phi_blocks, P_act_free))
+            Phi_pol_block: Optional[Tensor] = 0.5 * (Phi_a + Phi_a.transpose(-1, -2))
+        else:
+            Phi_pol_block = None
+        Phi_rot_block: Optional[Tensor] = None
+    else:
+        P_pol = P_act_free[:, :, :3]
+        P_rot = P_act_free[:, :, 3:]
+        pp = torch.bmm(P_pol, P_pol.transpose(-1, -2))
+        pr = torch.bmm(P_rot, P_rot.transpose(-1, -2))
+        P_pol_proj = 0.5 * (pp + pp.transpose(-1, -2))
+        P_rot_proj = 0.5 * (pr + pr.transpose(-1, -2))
+        if level.M_tilde is not None and level.Phi_blocks is not None:
+            Phi_s = level.Phi_sqrt if level.Phi_sqrt is not None else level.Phi_blocks
+            Q_phi = torch.bmm(P_act_free, Phi_s)
+            Qp = Q_phi[:, :, :3]
+            Qr = Q_phi[:, :, 3:]
+            php = torch.bmm(Qp, Qp.transpose(-1, -2))
+            phr = torch.bmm(Qr, Qr.transpose(-1, -2))
+            Phi_pol_block = 0.5 * (php + php.transpose(-1, -2))
+            Phi_rot_block = 0.5 * (phr + phr.transpose(-1, -2))
+        else:
+            Phi_pol_block = None
+            Phi_rot_block = None
+
+    # Shared D_act computed ONCE for both edge_feats and node_feats
+    D_act = torch.bmm(level.P_active, torch.bmm(level.D_phys, level.P_active))
+    D_pinv = torch.bmm(level.D_inv_sqrt, level.D_inv_sqrt)
+    d_act = torch.diagonal(level.P_active, dim1=-2, dim2=-1).sum(dim=-1).clamp_min(1.0)
+    d_trace = torch.diagonal(D_act, dim1=-2, dim2=-1).sum(dim=-1).clamp_min(1e-30)
+    d_pinv_trace = torch.diagonal(D_pinv, dim1=-2, dim2=-1).sum(dim=-1).clamp_min(0.0)
+    d_frob = torch.sqrt((D_act * D_act).sum(dim=(-1, -2)).clamp_min(1e-60))
+    aniso = ((d_frob / d_trace) * torch.sqrt(d_act) - 1.0).clamp(0.0, 2.5)
+    cond_proxy = (d_trace * d_pinv_trace / (d_act * d_act)).clamp_min(1.0)
+    log_cond_D = torch.log(cond_proxy).clamp(0.0, 14.0) / 14.0
+
+    deg_cnt = torch.zeros(N, dtype=dtype, device=device)
+    mean_k_norm_v = torch.zeros(N, dtype=dtype, device=device)
+    mean_k_eff_v = torch.zeros(N, dtype=dtype, device=device)
+    free_nbr_cnt = torch.zeros(N, dtype=dtype, device=device)
+    if E > 0:
+        assert level.edge_k_norm is not None and level.edge_k_eff_ratio is not None
+        w_raw = edges.stiffness.clamp_min(1e-12)
+        deg_s = torch.zeros(N, dtype=dtype, device=device)
+        deg_s.index_add_(0, edges.src, w_raw)
+        deg_s.index_add_(0, edges.dst, w_raw)
+        inv_sqrt_deg = torch.where(deg_s > 1e-12, deg_s.clamp_min(1e-12).rsqrt(), torch.ones_like(deg_s))
+
+        ones_e = torch.ones(E, dtype=dtype, device=device)
+        deg_cnt.index_add_(0, edges.src, ones_e)
+        deg_cnt.index_add_(0, edges.dst, ones_e)
+        mean_k_norm_v.index_add_(0, edges.src, level.edge_k_norm)
+        mean_k_norm_v.index_add_(0, edges.dst, level.edge_k_norm)
+        mean_k_eff_v.index_add_(0, edges.src, level.edge_k_eff_ratio)
+        mean_k_eff_v.index_add_(0, edges.dst, level.edge_k_eff_ratio)
+        free_nbr_cnt.index_add_(0, edges.src, level.free_mask[edges.dst].to(dtype))
+        free_nbr_cnt.index_add_(0, edges.dst, level.free_mask[edges.src].to(dtype))
+        deg_safe = deg_cnt.clamp_min(1.0)
+        mean_k_norm_v = (mean_k_norm_v / deg_safe).clamp(0.0, 2.0)
+        mean_k_eff_v = (mean_k_eff_v / deg_safe).clamp(0.0, 1.0)
+        free_nbr_frac = (free_nbr_cnt / deg_safe).clamp(0.0, 1.0)
+
+        k_norm_f = level.edge_k_norm.clamp(0.0, 2.0)
+        k_eff_f = level.edge_k_eff_ratio.clamp(0.0, 1.0)
+        log_d_contrast = (
+            torch.log(d_trace[edges.src] / d_trace[edges.dst]).abs().clamp(0.0, 14.0) / 14.0
+        )
+        ek = edges.edge_kind
+        iso_feat = (
+            edges.iso_ratio.clamp(0.0, 1.0)
+            if edges.iso_ratio is not None
+            else torch.full_like(k_norm_f, 0.5)
+        )
+        if edges.stiffness_rot is not None:
+            l2 = edges.rest_len.clamp_min(1e-4).pow(2)
+            rot_ratio_raw = (
+                edges.stiffness_rot.clamp_min(0.0) / (edges.stiffness.clamp_min(1e-12) * l2)
+            ).clamp(0.0, 1e3)
+            rot_stiff_feat = torch.log1p(rot_ratio_raw) / 7.0
+        else:
+            rot_stiff_feat = torch.zeros_like(k_norm_f)
+        aniso_feat = (
+            edges.edge_aniso.clamp(0.0, 1.0)
+            if edges.edge_aniso is not None
+            else torch.zeros_like(k_norm_f)
+        )
+        edge_feats_base: Optional[Tensor] = torch.stack(
+            [
+                k_norm_f,
+                k_eff_f,
+                edges.strain.clamp(-5.0, 5.0),
+                log_d_contrast,
+                torch.zeros_like(k_norm_f),  # col 4: lvl_frac filled per level
+                iso_feat,
+                rot_stiff_feat,
+                aniso_feat,
+                (ek == EDGE_ELASTIC).to(dtype),
+                (ek == EDGE_BENDING).to(dtype),
+                (ek == EDGE_CONTACT).to(dtype),
+                (ek == EDGE_COUPLING).to(dtype),
+                (ek == EDGE_SCALAR_FLUX).to(dtype),
+                (ek == EDGE_FSI_COUPLE).to(dtype),
+                (ek == EDGE_TIMOSHENKO_6DOF).to(dtype),
+                (ek == EDGE_RADIATIVE_ANISO).to(dtype),
+                (ek == EDGE_ACOUSTIC_FLUX).to(dtype),
+            ],
+            dim=-1,
+        )
+    else:
+        inv_sqrt_deg = torch.ones(N, dtype=dtype, device=device)
+        free_nbr_frac = torch.ones(N, dtype=dtype, device=device)
+        edge_feats_base = None
+
+    log_deg_v = torch.log1p(deg_cnt).clamp(0.0, 6.0) / 3.0
+    if level.D_sum is not None:
+        D_sum_act = torch.bmm(level.P_active, torch.bmm(level.D_sum, level.P_active))
+        tr_sum_v = torch.diagonal(D_sum_act, dim1=-2, dim2=-1).sum(dim=-1).clamp_min(1e-30)
+        gal_amp_v = torch.log((tr_sum_v / d_trace).clamp(1.0, 1e6)) / 10.0
+    else:
+        gal_amp_v = torch.zeros(N, dtype=dtype, device=device)
+
+    if d == 6:
+        tr_rot = (D_act[:, 3, 3] + D_act[:, 4, 4] + D_act[:, 5, 5]).clamp_min(0.0)
+        rot_energy_frac = (tr_rot / d_trace).clamp(0.0, 1.0)
+    else:
+        rot_energy_frac = torch.zeros(N, dtype=dtype, device=device)
+
+    zeros_n = torch.zeros(N, dtype=dtype, device=device)
+    fk = level.fiber_kind
+    is_rigid_lin = (fk == FIBER_RIGID_LIN).to(dtype)
+    is_rigid_ang = (fk == FIBER_RIGID_ANG).to(dtype)
+    is_rod_frame = (fk == FIBER_ROD_FRAME).to(dtype)
+    is_scalar_field = (fk == FIBER_SCALAR_FIELD).to(dtype)
+    is_rigid_6dof = (fk == FIBER_RIGID_6DOF).to(dtype)
+
+    node_feats_base = torch.stack(
+        [
+            level.stiff_ratio.clamp(0.0, 1.0),
+            aniso,
+            log_cond_D,
+            mean_k_norm_v,
+            mean_k_eff_v,
+            log_deg_v,
+            gal_amp_v,
+            zeros_n,  # col 7: lvl_frac
+            zeros_n,  # col 8: rg_scale_feat
+            rot_energy_frac,
+            is_rigid_lin + 0.5 * is_rod_frame,
+            is_rigid_ang,
+            is_scalar_field,
+            is_rigid_6dof,
+            free_nbr_frac,
+        ],
+        dim=-1,
+    )
+
+    # Spatial edge direction mask (pure scalar levels have 0 directional vector edges -> skip B_perp!)
+    if E > 0 and use_anisotropic and (not level.is_all_scalar):
+        e_hat_c = edges.edge_dir
+        dir_norm_c = (e_hat_c * e_hat_c).sum(dim=-1)
+        edge_sp_mask: Optional[Tensor] = _is_directional_vector_edge(
+            level, edges, dir_norm_c
+        ).unsqueeze(-1).to(dtype)
+        has_aniso_spatial = True
+    elif E > 0:
+        edge_sp_mask = torch.zeros((E, 1), dtype=dtype, device=device)
+        has_aniso_spatial = False
+    else:
+        edge_sp_mask = None
+        has_aniso_spatial = False
+
+    # Precompute bilinear sheaf contraction bases ONCE on AmgLevel for true-sheaf levels
+    src_2e: Optional[Tensor] = None
+    dst_2e: Optional[Tensor] = None
+    B_diag2e_par: Optional[Tensor] = None
+    B_off2e_par: Optional[Tensor] = None
+    B_diag2e_perp: Optional[Tensor] = None
+    B_off2e_perp: Optional[Tensor] = None
+    B_diag2e_rot: Optional[Tensor] = None
+    B_off2e_rot: Optional[Tensor] = None
+    B_diag2e_prol: Optional[Tensor] = None
+    B_off2e_prol: Optional[Tensor] = None
+
+    if use_true_sheaf and E > 0 and level.edge_W_sqrt_hat is not None:
+        src_2e = torch.cat([edges.src, edges.dst], dim=0)
+        dst_2e = torch.cat([edges.dst, edges.src], dim=0)
+        D_act_free = torch.bmm(level.D_inv_sqrt, P_act_free)
+        use_j = (edges.J_src is not None) and (edges.J_dst is not None)
+        if use_j:
+            assert edges.J_src is not None and edges.J_dst is not None
+            J_du = torch.bmm(edges.J_src, D_act_free[edges.src])
+            J_dv = torch.bmm(edges.J_dst, D_act_free[edges.dst])
+        else:
+            J_du = D_act_free[edges.src]
+            J_dv = D_act_free[edges.dst]
+        G_u = torch.bmm(level.edge_W_sqrt_hat, J_du)
+        G_v = torch.bmm(level.edge_W_sqrt_hat, J_dv)
+        d_e = int(G_u.shape[1])
+
+        def _pack_basis(uu: Tensor, vv: Tensor, uv: Tensor) -> tuple[Tensor, Tensor]:
+            uu_s = 0.5 * (uu + uu.transpose(-1, -2))
+            vv_s = 0.5 * (vv + vv.transpose(-1, -2))
+            return torch.cat([uu_s, vv_s], dim=0), torch.cat([uv, uv.transpose(-1, -2)], dim=0)
+
+        Gu_p = G_u if d_e == 3 else G_u[:, :3, :]
+        Gv_p = G_v if d_e == 3 else G_v[:, :3, :]
+        Gu_pt = Gu_p.transpose(-1, -2)
+        Gv_pt = Gv_p.transpose(-1, -2)
+        P_uu_all = torch.bmm(Gu_pt, Gu_p)
+        P_vv_all = torch.bmm(Gv_pt, Gv_p)
+        P_uv_all = -torch.bmm(Gu_pt, Gv_p)
+
+        if has_aniso_spatial and edge_sp_mask is not None:
+            eh = edges.edge_dir.unsqueeze(1)  # (E, 1, 3)
+            gu_par = torch.bmm(eh, Gu_p)  # (E, 1, d)
+            gv_par = torch.bmm(eh, Gv_p)  # (E, 1, d)
+            P_uu_eh = torch.bmm(gu_par.transpose(-1, -2), gu_par)
+            P_vv_eh = torch.bmm(gv_par.transpose(-1, -2), gv_par)
+            P_uv_eh = -torch.bmm(gu_par.transpose(-1, -2), gv_par)
+            sp3 = edge_sp_mask.unsqueeze(-1)  # (E, 1, 1)
+            one_m_sp3 = 1.0 - sp3
+            B_diag2e_par, B_off2e_par = _pack_basis(
+                sp3 * P_uu_eh + one_m_sp3 * P_uu_all,
+                sp3 * P_vv_eh + one_m_sp3 * P_vv_all,
+                sp3 * P_uv_eh + one_m_sp3 * P_uv_all,
+            )
+            B_diag2e_perp, B_off2e_perp = _pack_basis(
+                sp3 * (P_uu_all - P_uu_eh),
+                sp3 * (P_vv_all - P_vv_eh),
+                sp3 * (P_uv_all - P_uv_eh),
+            )
+        else:
+            B_diag2e_par, B_off2e_par = _pack_basis(P_uu_all, P_vv_all, P_uv_all)
+
+        if d_e > 3:
+            Gu_r = G_u[:, 3:6, :]
+            Gv_r = G_v[:, 3:6, :]
+            Gu_rt = Gu_r.transpose(-1, -2)
+            Gv_rt = Gv_r.transpose(-1, -2)
+            R_uu = torch.bmm(Gu_rt, Gu_r)
+            R_vv = torch.bmm(Gv_rt, Gv_r)
+            R_uv = -torch.bmm(Gu_rt, Gv_r)
+            B_diag2e_rot, B_off2e_rot = _pack_basis(R_uu, R_vv, R_uv)
+            B_diag2e_prol, B_off2e_prol = _pack_basis(P_uu_all + R_uu, P_vv_all + R_vv, P_uv_all + R_uv)
+        else:
+            if has_aniso_spatial:
+                B_diag2e_prol, B_off2e_prol = _pack_basis(P_uu_all, P_vv_all, P_uv_all)
+            else:
+                B_diag2e_prol, B_off2e_prol = B_diag2e_par, B_off2e_par
+
+    static = _LevelOpStatic(
+        free_mask_f=free_mask_f,
+        inv_sqrt_deg=inv_sqrt_deg,
+        edge_feats_base=edge_feats_base,
+        node_feats_base=node_feats_base,
+        edge_sp_mask=edge_sp_mask,
+        has_aniso_spatial=has_aniso_spatial,
+        P_act_free=P_act_free,
+        M_tilde_act=M_tilde_act,
+        P_pol_proj=P_pol_proj,
+        P_rot_proj=P_rot_proj,
+        Phi_pol_block=Phi_pol_block,
+        Phi_rot_block=Phi_rot_block,
+        src_2e=src_2e,
+        dst_2e=dst_2e,
+        B_diag2e_par=B_diag2e_par,
+        B_off2e_par=B_off2e_par,
+        B_diag2e_perp=B_diag2e_perp,
+        B_off2e_perp=B_off2e_perp,
+        B_diag2e_rot=B_diag2e_rot,
+        B_off2e_rot=B_off2e_rot,
+        B_diag2e_prol=B_diag2e_prol,
+        B_off2e_prol=B_off2e_prol,
+    )
+    if can_cache:
+        if level._cached_op_static is None:
+            level._cached_op_static = {}
+        level._cached_op_static[key] = static
+    return static
 
 
 def _bmv(A: Tensor, x: Tensor) -> Tensor:
@@ -1078,9 +1453,31 @@ class GeodeLinearOperator:
         self.caches = caches
         self.gauge_map = gauge_map
         zm = graph.nullspace_zero_mean
+        self._zm_gid: Optional[Tensor] = None
+        self._zm_inv_cnt: Optional[Tensor] = None
+        self._zm_num_graphs: int = 1
         if zm is not None:
             idx = torch.nonzero(zm & graph.free_mask, as_tuple=False).squeeze(-1)
             self._active_zm_idx: Optional[Tensor] = idx if idx.numel() > 0 else None
+            lvl0 = caches[0].level
+            if (
+                self._active_zm_idx is not None
+                and lvl0.batch_graph_id is not None
+                and lvl0.batch_node_counts is not None
+                and len(lvl0.batch_node_counts) > 1
+            ):
+                B = len(lvl0.batch_node_counts)
+                ext_gid = (
+                    lvl0.batch_graph_id[gauge_map.ext_to_gauge]
+                    if (gauge_map is not None and not gauge_map.is_native_6dof)
+                    else lvl0.batch_graph_id
+                )
+                zm_gid = ext_gid[self._active_zm_idx]
+                cnt = torch.zeros(B, dtype=D_inv_sqrt.dtype, device=D_inv_sqrt.device)
+                cnt.index_add_(0, zm_gid, torch.ones(zm_gid.numel(), dtype=D_inv_sqrt.dtype, device=D_inv_sqrt.device))
+                self._zm_gid = zm_gid
+                self._zm_inv_cnt = torch.where(cnt > 0.5, 1.0 / cnt.clamp_min(1.0), torch.zeros_like(cnt))
+                self._zm_num_graphs = B
         else:
             self._active_zm_idx = None
 
@@ -1111,6 +1508,8 @@ class GeodeLinearOperator:
 
     def _apply_W(self, cache: _LevelOperatorCache, x: Tensor) -> Tensor:
         """Apply exact symmetric commuting smoother W_l in [omega_min P_act, omega_max P_act]."""
+        if cache.W_mat is not None and cache.W_mat.dtype == x.dtype:
+            return self._bmv(cache.W_mat, x)
         lvl = cache.level
         cfg = self.solver.cfg
         mask_2d = (
@@ -1166,6 +1565,8 @@ class GeodeLinearOperator:
 
     def _apply_S0(self, cache0: _LevelOperatorCache, x: Tensor) -> Tensor:
         """Apply Level-0 symmetric positive-definite outer congruence S_0 on range(P_active)."""
+        if cache0.S0_mat is not None and cache0.S0_mat.dtype == x.dtype:
+            return self._bmv(cache0.S0_mat, x)
         lvl0 = cache0.level
         is_3d = x.ndim == 3
         mask = self._free_mask(cache0, x)
@@ -1184,6 +1585,11 @@ class GeodeLinearOperator:
         return out
 
     def _apply_A_hat(self, cache: _LevelOperatorCache, x: Tensor) -> Tensor:
+        if cache.A_diag is not None and cache.A_diag.dtype == x.dtype:
+            out = self._bmv(cache.A_diag, x)
+            if cache.A_off_2e is not None and cache.src_2e is not None and cache.dst_2e is not None:
+                out = out.index_add(0, cache.src_2e, self._bmv(cache.A_off_2e, x[cache.dst_2e]))
+            return out
         cfg = self.solver.cfg
         return _apply_surrogate_sheaf_op(
             x,
@@ -1202,6 +1608,11 @@ class GeodeLinearOperator:
 
     def _apply_prol_smoother(self, cache: _LevelOperatorCache, x: Tensor) -> Tensor:
         """Gamblet learned symmetric smoothed prolongator factor S_{prol,l} = P_act - L_hat(w_prol)."""
+        if cache.P_diag is not None and cache.P_diag.dtype == x.dtype:
+            out = self._bmv(cache.P_diag, x)
+            if cache.P_off_2e is not None and cache.src_2e is not None and cache.dst_2e is not None:
+                out = out.index_add(0, cache.src_2e, self._bmv(cache.P_off_2e, x[cache.dst_2e]))
+            return out
         lvl = cache.level
         mask = self._free_mask(cache, x)
         x_act = x * mask
@@ -1308,23 +1719,32 @@ class GeodeLinearOperator:
         cache = self.caches[lvl_idx]
         cfg = self.solver.cfg
         lvl = cache.level
-        mask = self._free_mask(cache, v)
-        v_act = v * mask
-        if lvl.P_active is not None:
-            v_act = self._bmv(lvl.P_active, v_act)
+        use_fused = cache.P_act_free is not None and cache.P_act_free.dtype == v.dtype
+        if use_fused:
+            assert cache.P_act_free is not None
+            v_act = self._bmv(cache.P_act_free, v)
+        else:
+            mask = self._free_mask(cache, v)
+            v_act = v * mask
+            if lvl.P_active is not None:
+                v_act = self._bmv(lvl.P_active, v_act)
 
         is_coarsest = (lvl_idx == len(self.caches) - 1) or (not cfg.use_multigrid)
         if is_coarsest:
             if cache.coarsest_chol is not None:
+                mask = self._free_mask(cache, v)
                 return self._apply_coarsest_chol(cache, v_act, mask)
             if cfg.use_multigrid and lvl_idx > 0:
                 return self._apply_coarsest_poly(cache, v_act)
             # 1-level smoother: (2 W - W A_hat W) v_act > 0
             x1 = self._apply_W(cache, v_act)
             r1 = v_act - self._apply_A_hat(cache, x1)
-            out = (x1 + self._apply_W(cache, r1)) * mask
-            if lvl.P_active is not None:
-                out = self._bmv(lvl.P_active, out)
+            out = x1 + self._apply_W(cache, r1)
+            if not use_fused:
+                mask = self._free_mask(cache, v)
+                out = out * mask
+                if lvl.P_active is not None:
+                    out = self._bmv(lvl.P_active, out)
             return out
 
         # Pre-smooth: x1 = W_l v
@@ -1334,7 +1754,8 @@ class GeodeLinearOperator:
 
         # Coarse-grid correction: c_l = gamma_l P_tilde_l B_{l+1} P_tilde_l^T r1
         next_lvl = self.caches[lvl_idx + 1].level
-        if cfg.use_smoothed_prolongation and lvl.edges.num_edges > 0:
+        smoothed_p = cfg.use_smoothed_prolongation and lvl.edges.num_edges > 0
+        if smoothed_p:
             r1_s = self._apply_prol_smoother(cache, r1)
             v_c = restrict_vec(r1_s, next_lvl)
             u_c = self._apply_vcycle_level(lvl_idx + 1, v_c)
@@ -1348,9 +1769,16 @@ class GeodeLinearOperator:
 
         # Post-smooth: x_out = x1 + c_l + W_l (r1 - A_hat_l c_l)
         r2 = r1 - self._apply_A_hat(cache, c_l)
-        out = (x1 + c_l + self._apply_W(cache, r2)) * mask
-        if lvl.P_active is not None:
-            out = self._bmv(lvl.P_active, out)
+        out = x1 + c_l + self._apply_W(cache, r2)
+        if use_fused:
+            if not smoothed_p:
+                assert cache.P_act_free is not None
+                out = self._bmv(cache.P_act_free, out)
+        else:
+            mask = self._free_mask(cache, v)
+            out = out * mask
+            if lvl.P_active is not None:
+                out = self._bmv(lvl.P_active, out)
         return out
 
     def _apply_additive_level(self, lvl_idx: int, v: Tensor) -> Tensor:
@@ -1432,7 +1860,16 @@ class GeodeLinearOperator:
             return x
         out = x.clone()
         vals = out[idx, 0]
-        out[idx, 0] = vals - vals.mean(dim=0, keepdim=True)
+        if self._zm_gid is not None and self._zm_inv_cnt is not None and self._zm_num_graphs > 1:
+            sums = torch.zeros((self._zm_num_graphs,) + vals.shape[1:], dtype=vals.dtype, device=vals.device)
+            sums.index_add_(0, self._zm_gid, vals)
+            inv_c = self._zm_inv_cnt.to(vals.dtype)
+            if vals.ndim > 1:
+                inv_c = inv_c.unsqueeze(-1)
+            means = sums * inv_c
+            out[idx, 0] = vals - means[self._zm_gid]
+        else:
+            out[idx, 0] = vals - vals.mean(dim=0, keepdim=True)
         return out
 
     def whiten_grad(self, r_phys: Tensor) -> Tensor:
@@ -1610,6 +2047,7 @@ class GeodeSolver(nn.Module):
         self,
         level: AmgLevel,
         lvl_frac: float,
+        static: Optional[_LevelOpStatic] = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Compute strictly residual-free, symmetric, O(3)-invariant edge weights `(w_par, w_perp, w_rot, w_prol)`."""
         edges = level.edges
@@ -1618,79 +2056,23 @@ class GeodeSolver(nn.Module):
         device = level.D_phys.device
         N = level.num_nodes
 
-        # Ensure Track 11 Anderson-Duffin edge tensors are populated even on hand-crafted AmgLevels
-        if level.edge_W_sqrt_hat is None:
-            compute_anisotropic_sheaf_edge_tensors(
+        if static is None:
+            static = _get_level_op_static(
                 level,
+                use_anisotropic=self.cfg.use_anisotropic_edge,
                 use_true_sheaf=self.cfg.use_true_sheaf,
                 use_aniso_tensor_sheaf=self.cfg.use_aniso_tensor_sheaf,
             )
 
-        if edges.num_edges == 0:
+        if edges.num_edges == 0 or static.edge_feats_base is None:
             z = torch.empty(0, dtype=dtype, device=device)
-            return z, z, z, z, torch.ones(N, dtype=dtype, device=device)
+            return z, z, z, z, static.inv_sqrt_deg
 
-        w_raw = edges.stiffness.clamp_min(1e-12)
-        deg_s = torch.zeros(N, dtype=dtype, device=device)
-        deg_s.index_add_(0, edges.src, w_raw)
-        deg_s.index_add_(0, edges.dst, w_raw)
-        inv_sqrt_deg = torch.where(deg_s > 1e-12, deg_s.clamp_min(1e-12).rsqrt(), torch.ones_like(deg_s))
-
-        assert level.edge_k_norm is not None and level.edge_k_eff_ratio is not None
-        k_norm_f = level.edge_k_norm.clamp(0.0, 2.0)
-        k_eff_f = level.edge_k_eff_ratio.clamp(0.0, 1.0)
-
-        # Exact O(3)- & scale-invariant symmetric endpoint stiffness contrast log|tr(D_u)/tr(D_v)|
-        D_act = torch.bmm(level.P_active, torch.bmm(level.D_phys, level.P_active))
-        tr_D = torch.diagonal(D_act, dim1=-2, dim2=-1).sum(dim=-1).clamp_min(1e-30)
-        log_d_contrast = (
-            torch.log(tr_D[edges.src] / tr_D[edges.dst]).abs().clamp(0.0, 14.0) / 14.0
-        )
-
-        ek = edges.edge_kind
-        iso_feat = (
-            edges.iso_ratio.clamp(0.0, 1.0)
-            if edges.iso_ratio is not None
-            else torch.full_like(k_norm_f, 0.5)
-        )
-        if edges.stiffness_rot is not None:
-            l2 = edges.rest_len.clamp_min(1e-4).pow(2)
-            rot_ratio_raw = (
-                edges.stiffness_rot.clamp_min(0.0) / (edges.stiffness.clamp_min(1e-12) * l2)
-            ).clamp(0.0, 1e3)
-            rot_stiff_feat = torch.log1p(rot_ratio_raw) / 7.0
+        if lvl_frac == 0.0:
+            edge_feats = static.edge_feats_base
         else:
-            rot_stiff_feat = torch.zeros_like(k_norm_f)
-
-        aniso_feat = (
-            edges.edge_aniso.clamp(0.0, 1.0)
-            if edges.edge_aniso is not None
-            else torch.zeros_like(k_norm_f)
-        )
-
-        # Strictly residual-free 17-scalar symmetric edge invariants (GEODE_EDGE_SCALARS = 17)
-        edge_feats = torch.stack(
-            [
-                k_norm_f,
-                k_eff_f,
-                edges.strain.clamp(-5.0, 5.0),
-                log_d_contrast,
-                torch.full_like(k_norm_f, lvl_frac),
-                iso_feat,
-                rot_stiff_feat,
-                aniso_feat,
-                (ek == EDGE_ELASTIC).to(dtype),
-                (ek == EDGE_BENDING).to(dtype),
-                (ek == EDGE_CONTACT).to(dtype),
-                (ek == EDGE_COUPLING).to(dtype),
-                (ek == EDGE_SCALAR_FLUX).to(dtype),
-                (ek == EDGE_FSI_COUPLE).to(dtype),
-                (ek == EDGE_TIMOSHENKO_6DOF).to(dtype),
-                (ek == EDGE_RADIATIVE_ANISO).to(dtype),
-                (ek == EDGE_ACOUSTIC_FLUX).to(dtype),
-            ],
-            dim=-1,
-        )
+            edge_feats = static.edge_feats_base.clone()
+            edge_feats[:, 4] = lvl_frac
 
         raw = self.edge_mlp(edge_feats)
         gain = 1.0 if self.cfg.use_multiplicative_vcycle else self.cfg.edge_gain_max
@@ -1710,7 +2092,7 @@ class GeodeSolver(nn.Module):
             if self.cfg.use_smoothed_prolongation
             else torch.zeros_like(w_par)
         )
-        return w_par, w_perp, w_rot, w_prol, inv_sqrt_deg
+        return w_par, w_perp, w_rot, w_prol, static.inv_sqrt_deg
 
     def _compute_coarse_gain(
         self,
@@ -1724,76 +2106,92 @@ class GeodeSolver(nn.Module):
     ) -> Tensor:
         """Track 8/12 — Continuous scale-invariant RG coarse gain gamma_{l+1} > 0 (4 -> 8 -> 1)."""
         if self.rg_gain_mlp is not None:
+            rg_cache_key = ("rg_in", id(next_level), lvl_frac, dtype)
+            rg_cached = (
+                level._cached_op_static.get(rg_cache_key)
+                if (level._cached_op_static is not None and not level.D_phys.requires_grad)
+                else None
+            )
             if (
                 level.batch_node_counts is not None
                 and level.batch_graph_id is not None
                 and next_level.batch_node_counts is not None
                 and next_level.batch_graph_id is not None
             ):
-                B = len(level.batch_node_counts)
-                ratio_log_b = torch.tensor(
-                    [
-                        math.log(max(float(nf) / float(max(nc, 1)), 1.0)) / 3.0
-                        for nf, nc in zip(level.batch_node_counts, next_level.batch_node_counts)
-                    ],
-                    dtype=dtype,
-                    device=device,
-                )
-                lvl_frac_b = torch.full((B,), lvl_frac, dtype=dtype, device=device)
-                assert level.stiff_ratio is not None
-                stiff_sum = torch.zeros(B, dtype=dtype, device=device)
-                stiff_sum.index_add_(0, level.batch_graph_id, level.stiff_ratio.to(dtype))
-                cnt_f = torch.tensor(level.batch_node_counts, dtype=dtype, device=device).clamp_min(1.0)
-                mean_stiff_b = (stiff_sum / cnt_f).clamp(0.0, 1.0)
-                if next_level.D_sum is not None and next_level.D_phys is not None and next_level.P_active is not None:
-                    tr_sum_n = torch.diagonal(
-                        torch.bmm(next_level.P_active, torch.bmm(next_level.D_sum, next_level.P_active)),
-                        dim1=-2,
-                        dim2=-1,
-                    ).sum(dim=-1)
-                    tr_gal_n = torch.diagonal(
-                        torch.bmm(next_level.P_active, torch.bmm(next_level.D_phys, next_level.P_active)),
-                        dim1=-2,
-                        dim2=-1,
-                    ).sum(dim=-1)
-                    tr_sum_b = torch.zeros(B, dtype=tr_sum_n.dtype, device=device)
-                    tr_gal_b = torch.zeros(B, dtype=tr_gal_n.dtype, device=device)
-                    tr_sum_b.index_add_(0, next_level.batch_graph_id, tr_sum_n)
-                    tr_gal_b.index_add_(0, next_level.batch_graph_id, tr_gal_n)
-                    gal_amp_log_b = (
-                        torch.log((tr_sum_b.clamp_min(1e-30) / tr_gal_b.clamp_min(1e-30)).clamp(1.0, 1e6)).to(dtype)
-                        / 5.0
-                    )
+                if rg_cached is not None:
+                    rg_in_b = rg_cached
                 else:
-                    gal_amp_log_b = torch.zeros(B, dtype=dtype, device=device)
-                rg_in_b = torch.stack([lvl_frac_b, ratio_log_b, mean_stiff_b, gal_amp_log_b], dim=-1)
+                    B = len(level.batch_node_counts)
+                    ratio_log_b = torch.tensor(
+                        [
+                            math.log(max(float(nf) / float(max(nc, 1)), 1.0)) / 3.0
+                            for nf, nc in zip(level.batch_node_counts, next_level.batch_node_counts)
+                        ],
+                        dtype=dtype,
+                        device=device,
+                    )
+                    lvl_frac_b = torch.full((B,), lvl_frac, dtype=dtype, device=device)
+                    assert level.stiff_ratio is not None
+                    stiff_sum = torch.zeros(B, dtype=dtype, device=device)
+                    stiff_sum.index_add_(0, level.batch_graph_id, level.stiff_ratio.to(dtype))
+                    cnt_f = torch.tensor(level.batch_node_counts, dtype=dtype, device=device).clamp_min(1.0)
+                    mean_stiff_b = (stiff_sum / cnt_f).clamp(0.0, 1.0)
+                    if next_level.D_sum is not None and next_level.D_phys is not None and next_level.P_active is not None:
+                        tr_sum_n = torch.diagonal(
+                            torch.bmm(next_level.P_active, torch.bmm(next_level.D_sum, next_level.P_active)),
+                            dim1=-2,
+                            dim2=-1,
+                        ).sum(dim=-1)
+                        tr_gal_n = torch.diagonal(
+                            torch.bmm(next_level.P_active, torch.bmm(next_level.D_phys, next_level.P_active)),
+                            dim1=-2,
+                            dim2=-1,
+                        ).sum(dim=-1)
+                        tr_sum_b = torch.zeros(B, dtype=tr_sum_n.dtype, device=device)
+                        tr_gal_b = torch.zeros(B, dtype=tr_gal_n.dtype, device=device)
+                        tr_sum_b.index_add_(0, next_level.batch_graph_id, tr_sum_n)
+                        tr_gal_b.index_add_(0, next_level.batch_graph_id, tr_gal_n)
+                        gal_amp_log_b = (
+                            torch.log((tr_sum_b.clamp_min(1e-30) / tr_gal_b.clamp_min(1e-30)).clamp(1.0, 1e6)).to(dtype)
+                            / 5.0
+                        )
+                    else:
+                        gal_amp_log_b = torch.zeros(B, dtype=dtype, device=device)
+                    rg_in_b = torch.stack([lvl_frac_b, ratio_log_b, mean_stiff_b, gal_amp_log_b], dim=-1)
+                    if level._cached_op_static is not None and not level.D_phys.requires_grad:
+                        level._cached_op_static[rg_cache_key] = rg_in_b
                 gamma_b = torch.exp(GEODE_RG_GAIN_DELTA_MAX * torch.tanh(self.rg_gain_mlp(rg_in_b).squeeze(-1)))
                 return gamma_b[level.batch_graph_id]
 
-            ratio_log = math.log(max(float(level.num_nodes) / float(max(next_level.num_nodes, 1)), 1.0)) / 3.0
-            if next_level.D_sum is not None and next_level.D_phys is not None and next_level.P_active is not None:
-                tr_sum = torch.diagonal(
-                    torch.bmm(next_level.P_active, torch.bmm(next_level.D_sum, next_level.P_active)),
-                    dim1=-2,
-                    dim2=-1,
-                ).sum().clamp_min(1e-30)
-                tr_gal = torch.diagonal(
-                    torch.bmm(next_level.P_active, torch.bmm(next_level.D_phys, next_level.P_active)),
-                    dim1=-2,
-                    dim2=-1,
-                ).sum().clamp_min(1e-30)
-                gal_amp_log = torch.log((tr_sum / tr_gal).clamp(1.0, 1e6)).to(dtype) / 5.0
+            if rg_cached is not None:
+                rg_in = rg_cached
             else:
-                gal_amp_log = torch.zeros((), dtype=dtype, device=device)
+                ratio_log = math.log(max(float(level.num_nodes) / float(max(next_level.num_nodes, 1)), 1.0)) / 3.0
+                if next_level.D_sum is not None and next_level.D_phys is not None and next_level.P_active is not None:
+                    tr_sum = torch.diagonal(
+                        torch.bmm(next_level.P_active, torch.bmm(next_level.D_sum, next_level.P_active)),
+                        dim1=-2,
+                        dim2=-1,
+                    ).sum().clamp_min(1e-30)
+                    tr_gal = torch.diagonal(
+                        torch.bmm(next_level.P_active, torch.bmm(next_level.D_phys, next_level.P_active)),
+                        dim1=-2,
+                        dim2=-1,
+                    ).sum().clamp_min(1e-30)
+                    gal_amp_log = torch.log((tr_sum / tr_gal).clamp(1.0, 1e6)).to(dtype) / 5.0
+                else:
+                    gal_amp_log = torch.zeros((), dtype=dtype, device=device)
 
-            rg_in = torch.stack(
-                [
-                    torch.tensor(lvl_frac, dtype=dtype, device=device),
-                    torch.tensor(ratio_log, dtype=dtype, device=device),
-                    mean_stiff.to(dtype).clamp(0.0, 1.0),
-                    gal_amp_log,
-                ]
-            ).unsqueeze(0)
+                rg_in = torch.stack(
+                    [
+                        torch.tensor(lvl_frac, dtype=dtype, device=device),
+                        torch.tensor(ratio_log, dtype=dtype, device=device),
+                        mean_stiff.to(dtype).clamp(0.0, 1.0),
+                        gal_amp_log,
+                    ]
+                ).unsqueeze(0)
+                if level._cached_op_static is not None and not level.D_phys.requires_grad:
+                    level._cached_op_static[rg_cache_key] = rg_in
             return torch.exp(GEODE_RG_GAIN_DELTA_MAX * torch.tanh(self.rg_gain_mlp(rg_in).squeeze()))
         if self.coarse_gain_logits is not None and self.coarse_gain_logits.numel() > 0:
             idx = min(lvl_idx, self.coarse_gain_logits.numel() - 1)
@@ -1823,58 +2221,17 @@ class GeodeSolver(nn.Module):
         device = level.D_phys.device
         lvl_frac = float(lvl_idx) / float(max(num_levels - 1, 1))
 
-        w_par, w_perp, w_rot, w_prol, inv_sqrt_deg = self._extract_level_edge_weights(level, lvl_frac)
+        static = _get_level_op_static(
+            level,
+            use_anisotropic=self.cfg.use_anisotropic_edge,
+            use_true_sheaf=self.cfg.use_true_sheaf,
+            use_aniso_tensor_sheaf=self.cfg.use_aniso_tensor_sheaf,
+        )
+        w_par, w_perp, w_rot, w_prol, inv_sqrt_deg = self._extract_level_edge_weights(
+            level, lvl_frac, static=static
+        )
 
-        # Residual-free graph-geometric node invariants (GEODE_NODE_SCALARS = 15)
-        D_act = torch.bmm(level.P_active, torch.bmm(level.D_phys, level.P_active))
-        D_pinv = torch.bmm(level.D_inv_sqrt, level.D_inv_sqrt)
-        d_act = torch.diagonal(level.P_active, dim1=-2, dim2=-1).sum(dim=-1).clamp_min(1.0)
-        d_trace = torch.diagonal(D_act, dim1=-2, dim2=-1).sum(dim=-1).clamp_min(1e-30)
-        d_pinv_trace = torch.diagonal(D_pinv, dim1=-2, dim2=-1).sum(dim=-1).clamp_min(0.0)
-        d_frob = torch.sqrt((D_act * D_act).sum(dim=(-1, -2)).clamp_min(1e-60))
-        aniso = ((d_frob / d_trace) * torch.sqrt(d_act) - 1.0).clamp(0.0, 2.5)
-        # Exact O(3)- & scale-invariant condition-number proxy tr(D) * tr(D^+) / d_act^2
-        cond_proxy = (d_trace * d_pinv_trace / (d_act * d_act)).clamp_min(1.0)
-        log_cond_D = torch.log(cond_proxy).clamp(0.0, 14.0) / 14.0
-
-        edges = level.edges
-        deg_cnt = torch.zeros(N, dtype=dtype, device=device)
-        mean_k_norm_v = torch.zeros(N, dtype=dtype, device=device)
-        mean_k_eff_v = torch.zeros(N, dtype=dtype, device=device)
-        free_nbr_cnt = torch.zeros(N, dtype=dtype, device=device)
-        if edges.num_edges > 0:
-            assert level.edge_k_norm is not None and level.edge_k_eff_ratio is not None
-            ones_e = torch.ones(edges.num_edges, dtype=dtype, device=device)
-            deg_cnt.index_add_(0, edges.src, ones_e)
-            deg_cnt.index_add_(0, edges.dst, ones_e)
-            mean_k_norm_v.index_add_(0, edges.src, level.edge_k_norm)
-            mean_k_norm_v.index_add_(0, edges.dst, level.edge_k_norm)
-            mean_k_eff_v.index_add_(0, edges.src, level.edge_k_eff_ratio)
-            mean_k_eff_v.index_add_(0, edges.dst, level.edge_k_eff_ratio)
-            free_nbr_cnt.index_add_(0, edges.src, level.free_mask[edges.dst].to(dtype))
-            free_nbr_cnt.index_add_(0, edges.dst, level.free_mask[edges.src].to(dtype))
-            deg_safe = deg_cnt.clamp_min(1.0)
-            mean_k_norm_v = (mean_k_norm_v / deg_safe).clamp(0.0, 2.0)
-            mean_k_eff_v = (mean_k_eff_v / deg_safe).clamp(0.0, 1.0)
-            free_nbr_frac = (free_nbr_cnt / deg_safe).clamp(0.0, 1.0)
-        else:
-            free_nbr_frac = torch.ones(N, dtype=dtype, device=device)
-        log_deg_v = torch.log1p(deg_cnt).clamp(0.0, 6.0) / 3.0
-
-        if level.D_sum is not None:
-            D_sum_act = torch.bmm(level.P_active, torch.bmm(level.D_sum, level.P_active))
-            tr_sum_v = torch.diagonal(D_sum_act, dim1=-2, dim2=-1).sum(dim=-1).clamp_min(1e-30)
-            gal_amp_v = torch.log((tr_sum_v / d_trace).clamp(1.0, 1e6)) / 10.0
-        else:
-            gal_amp_v = torch.zeros(N, dtype=dtype, device=device)
-
-        if d == 6:
-            tr_rot = (D_act[:, 3, 3] + D_act[:, 4, 4] + D_act[:, 5, 5]).clamp_min(0.0)
-            rot_energy_frac = (tr_rot / d_trace).clamp(0.0, 1.0)
-        else:
-            rot_energy_frac = torch.zeros(N, dtype=dtype, device=device)
-
-        lvl_feat = torch.full((N,), lvl_frac, dtype=dtype, device=device)
+        # Fill level-position columns (7: lvl_frac, 8: rg_scale_feat) into cached static node features
         if (
             level.batch_node_counts is not None
             and level.batch_level0_counts is not None
@@ -1889,37 +2246,17 @@ class GeodeSolver(nn.Module):
                 device=device,
             )
             rg_scale_feat = rg_vals[level.batch_graph_id]
+            node_feats = static.node_feats_base.clone()
+            node_feats[:, 7] = lvl_frac
+            node_feats[:, 8] = rg_scale_feat
         else:
             rg_scale_val = math.log(max(float(n_level0) / float(max(N, 1)), 1.0)) / 10.0
-            rg_scale_feat = torch.full((N,), rg_scale_val, dtype=dtype, device=device)
-
-        fk = level.fiber_kind
-        is_rigid_lin = (fk == FIBER_RIGID_LIN).to(dtype)
-        is_rigid_ang = (fk == FIBER_RIGID_ANG).to(dtype)
-        is_rod_frame = (fk == FIBER_ROD_FRAME).to(dtype)
-        is_scalar_field = (fk == FIBER_SCALAR_FIELD).to(dtype)
-        is_rigid_6dof = (fk == FIBER_RIGID_6DOF).to(dtype)
-
-        node_feats = torch.stack(
-            [
-                level.stiff_ratio.clamp(0.0, 1.0),
-                aniso,
-                log_cond_D,
-                mean_k_norm_v,
-                mean_k_eff_v,
-                log_deg_v,
-                gal_amp_v,
-                lvl_feat,
-                rg_scale_feat,
-                rot_energy_frac,
-                is_rigid_lin + 0.5 * is_rod_frame,
-                is_rigid_ang,
-                is_scalar_field,
-                is_rigid_6dof,
-                free_nbr_frac,
-            ],
-            dim=-1,
-        )
+            if lvl_frac == 0.0 and rg_scale_val == 0.0:
+                node_feats = static.node_feats_base
+            else:
+                node_feats = static.node_feats_base.clone()
+                node_feats[:, 7] = lvl_frac
+                node_feats[:, 8] = rg_scale_val
 
         enc = self.node_enc(node_feats)
         spd_raw = self.spd_head(enc)
@@ -1981,21 +2318,80 @@ class GeodeSolver(nn.Module):
                     )
                     coarsest_free_idx = free_idx
 
-        free_mask_f = level.free_mask.unsqueeze(-1).to(dtype)
-        edges_c = level.edges
-        if edges_c.num_edges > 0 and self.cfg.use_anisotropic_edge:
-            e_hat_c = edges_c.edge_dir
-            dir_norm_c = (e_hat_c * e_hat_c).sum(dim=-1)
-            edge_sp_mask: Optional[Tensor] = _is_directional_vector_edge(
-                level, edges_c, dir_norm_c
-            ).unsqueeze(-1).to(dtype)
-            has_aniso_spatial = True
-        elif edges_c.num_edges > 0:
-            edge_sp_mask = torch.zeros((edges_c.num_edges, 1), dtype=dtype, device=device)
-            has_aniso_spatial = False
-        else:
-            edge_sp_mask = None
-            has_aniso_spatial = False
+        # Algebraically fuse S_0, W_l, A_hat_l, and S_{prol,l} from static bases (ZERO bmm()s!)
+        S0_mat: Optional[Tensor] = None
+        if lvl_idx == 0:
+            if d == 3:
+                S0_mat = scale_pol[:, None, None] * static.P_pol_proj
+            else:
+                assert static.P_rot_proj is not None
+                S0_mat = scale_pol[:, None, None] * static.P_pol_proj + scale_rot[:, None, None] * static.P_rot_proj
+
+        W_mat: Optional[Tensor] = None
+        A_diag: Optional[Tensor] = None
+        A_off_2e: Optional[Tensor] = None
+        P_diag: Optional[Tensor] = None
+        P_off_2e: Optional[Tensor] = None
+        need_level_ops = (not is_coarsest) or (coarsest_chol is None)
+        if need_level_ops:
+            use_phi = (
+                self.cfg.use_phi_gating
+                and (static.Phi_pol_block is not None)
+                and (level.M_tilde is not None)
+            )
+            if use_phi:
+                assert static.Phi_pol_block is not None
+                if d == 3:
+                    W_mat = (
+                        omega_pol[:, None, None] * static.Phi_pol_block
+                        + omega_mass[:, None, None] * static.M_tilde_act
+                    )
+                else:
+                    assert static.Phi_rot_block is not None
+                    W_mat = (
+                        omega_pol[:, None, None] * static.Phi_pol_block
+                        + omega_rot[:, None, None] * static.Phi_rot_block
+                        + omega_mass[:, None, None] * static.M_tilde_act
+                    )
+            else:
+                if d == 3:
+                    W_mat = omega_pol[:, None, None] * static.P_pol_proj
+                else:
+                    assert static.P_rot_proj is not None
+                    W_mat = (
+                        omega_pol[:, None, None] * static.P_pol_proj
+                        + omega_rot[:, None, None] * static.P_rot_proj
+                    )
+
+            if self.cfg.use_true_sheaf:
+                if static.B_diag2e_par is not None and static.B_off2e_par is not None and static.src_2e is not None:
+                    wp_2e = torch.cat([w_par, w_par], dim=0)[:, None, None]
+                    d_terms = wp_2e * static.B_diag2e_par
+                    o_terms = wp_2e * static.B_off2e_par
+                    if static.B_diag2e_perp is not None and static.B_off2e_perp is not None:
+                        wt_2e = torch.cat([w_perp, w_perp], dim=0)[:, None, None]
+                        d_terms = d_terms + wt_2e * static.B_diag2e_perp
+                        o_terms = o_terms + wt_2e * static.B_off2e_perp
+                    if static.B_diag2e_rot is not None and static.B_off2e_rot is not None:
+                        wr_2e = torch.cat([w_rot, w_rot], dim=0)[:, None, None]
+                        d_terms = d_terms + wr_2e * static.B_diag2e_rot
+                        o_terms = o_terms + wr_2e * static.B_off2e_rot
+                    A_diag = static.M_tilde_act.index_add(0, static.src_2e, d_terms)
+                    A_off_2e = o_terms
+
+                    if (
+                        (not is_coarsest)
+                        and self.cfg.use_smoothed_prolongation
+                        and static.B_diag2e_prol is not None
+                        and static.B_off2e_prol is not None
+                    ):
+                        wpr_2e = torch.cat([w_prol, w_prol], dim=0)[:, None, None]
+                        P_diag = static.P_act_free.index_add(0, static.src_2e, -wpr_2e * static.B_diag2e_prol)
+                        P_off_2e = -wpr_2e * static.B_off2e_prol
+                else:
+                    A_diag = static.M_tilde_act
+                    if (not is_coarsest) and self.cfg.use_smoothed_prolongation:
+                        P_diag = static.P_act_free
 
         return _LevelOperatorCache(
             level=level,
@@ -2014,9 +2410,18 @@ class GeodeSolver(nn.Module):
             coarsest_free_idx=coarsest_free_idx,
             coarsest_batch_slot=coarsest_batch_slot,
             coarsest_batch_nf_max=coarsest_batch_nf_max,
-            free_mask_f=free_mask_f,
-            edge_sp_mask=edge_sp_mask,
-            has_aniso_spatial=has_aniso_spatial,
+            free_mask_f=static.free_mask_f,
+            edge_sp_mask=static.edge_sp_mask,
+            has_aniso_spatial=static.has_aniso_spatial,
+            P_act_free=static.P_act_free,
+            S0_mat=S0_mat,
+            W_mat=W_mat,
+            A_diag=A_diag,
+            A_off_2e=A_off_2e,
+            P_diag=P_diag,
+            P_off_2e=P_off_2e,
+            src_2e=static.src_2e,
+            dst_2e=static.dst_2e,
         )
 
     def build_operator(
@@ -2129,9 +2534,24 @@ class GeodeSolver(nn.Module):
             else torch.zeros(N0, dtype=dtype, device=device)
         )
 
-        s_rob = robust_scale(torch.linalg.norm(g_tilde, dim=-1), eps=1e-12)
+        g_norms = torch.linalg.norm(g_tilde, dim=-1)
+        if (
+            lvl0.batch_graph_id is not None
+            and lvl0.batch_node_offsets is not None
+            and lvl0.batch_node_counts is not None
+            and len(lvl0.batch_node_counts) > 1
+        ):
+            offs = lvl0.batch_node_offsets
+            s_rob_b = torch.stack(
+                [robust_scale(g_norms[offs[b] : offs[b + 1]], eps=1e-12) for b in range(len(lvl0.batch_node_counts))]
+            )
+            s_rob = s_rob_b[lvl0.batch_graph_id]
+            s_rob_u = s_rob.unsqueeze(-1)
+        else:
+            s_rob = robust_scale(g_norms, eps=1e-12)
+            s_rob_u = s_rob
         eps_s = 1e-12 * s_rob
-        eps_u = 1e-10 * s_rob
+        eps_u = 1e-10 * s_rob_u
 
         has_trunc = (tr > 1e-4).to(dtype)
         rt_in = rt * has_trunc.unsqueeze(-1) if self.cfg.use_r_trunc_feedback else zeros0
@@ -2221,7 +2641,7 @@ class GeodeSolver(nn.Module):
         b2 = 0.50 * torch.tanh(mom_raw[:, 1]).unsqueeze(-1)
         b3 = 0.80 * torch.tanh(mom_raw[:, 2]).unsqueeze(-1)
         g_raw_norm = torch.linalg.norm(g_tilde, dim=-1, keepdim=True)
-        active_scale = g_raw_norm / (g_raw_norm + 1e-8 * s_rob)
+        active_scale = g_raw_norm / (g_raw_norm + 1e-8 * s_rob_u)
         rt_perp = rt_in - (rt_in * g_hat).sum(dim=-1, keepdim=True) * g_hat
         d_mom = active_scale * (b1 * s1 + b2 * s2 + b3 * rt_perp)
         return d_mom, h_new
@@ -2314,17 +2734,35 @@ class GeodeSolver(nn.Module):
 
         d_total = d_spd
         if use_momentum and self.cfg.use_momentum_head and self.mom_enc is not None and self.mom_head is not None:
+            lvl0_m = op.caches[0].level
             d_mom, h_new = self._compute_stage1_momentum(
-                op.caches[0].level, g_tilde, p_g, prev_state, iteration
+                lvl0_m, g_tilde, p_g, prev_state, iteration
             )
             if h_new is not None:
                 next_state.mem_levels = [h_new]
-            g_pg = (g_tilde * p_g).sum()
-            g_dm = (g_tilde * d_mom).sum()
             eta = self.cfg.momentum_max_ratio
-            limit = eta * g_pg
-            scale = torch.where(g_dm > limit, limit / g_dm.clamp_min(1e-18), g_dm.new_ones(()))
-            d_mom = d_mom * scale
+            if (
+                lvl0_m.batch_graph_id is not None
+                and lvl0_m.batch_node_counts is not None
+                and len(lvl0_m.batch_node_counts) > 1
+            ):
+                gid_m = lvl0_m.batch_graph_id
+                B_m = len(lvl0_m.batch_node_counts)
+                g_pg_b = torch.zeros(B_m, dtype=g_tilde.dtype, device=g_tilde.device)
+                g_dm_b = torch.zeros(B_m, dtype=g_tilde.dtype, device=g_tilde.device)
+                g_pg_b.index_add_(0, gid_m, (g_tilde * p_g).sum(dim=-1))
+                g_dm_b.index_add_(0, gid_m, (g_tilde * d_mom).sum(dim=-1))
+                limit_b = eta * g_pg_b
+                scale_b = torch.where(
+                    g_dm_b > limit_b, limit_b / g_dm_b.clamp_min(1e-18), torch.ones_like(g_dm_b)
+                )
+                d_mom = d_mom * scale_b[gid_m].unsqueeze(-1)
+            else:
+                g_pg = (g_tilde * p_g).sum()
+                g_dm = (g_tilde * d_mom).sum()
+                limit = eta * g_pg
+                scale = torch.where(g_dm > limit, limit / g_dm.clamp_min(1e-18), g_dm.new_ones(()))
+                d_mom = d_mom * scale
             d_total = d_spd + d_mom
 
         if op.gauge_map is not None and op.gauge_map.matches_external(g_phys):

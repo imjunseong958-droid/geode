@@ -2762,3 +2762,308 @@ def test_kaggle_t4_fast_jacobi_sync_free_rollout_and_signature_batching():
         cell3_src = "".join(code_cells[2].get("source", []))
         assert "USE_COMPILE = DEVICE == 'cuda'" not in cell3_src
         assert "GEODE_COMPILE" in cell3_src
+
+
+def test_fused_bilinear_operator_ebe_hessian_and_diagonal_eigh_parity():
+    """Verify exact numerical, autograd, SPD, and O(3) parity for GEODE 0003 GPU speed optimizations:
+    1. Fused bilinear `_LevelOpStatic` V-cycle (`_apply_S0`, `_apply_W`, `_apply_A_hat`, `_apply_prol_smoother`)
+       matches unfused `_surrogate_sheaf_kernel` & `_apply_W_kernel` in both forward outputs and backward
+       parameter gradients across 3-DOF cloth, native 6-DOF rigid gauge, and pure Grade-0 scalar scenes.
+    2. Analytical pure-scalar fast path and `MergedSceneBatch` vectorized contacts + 1-shot EBE exact
+       block-diagonal Hessian (`assemble_ebe_grad_and_block_hessian` + `bmm` HVP) match single-scene
+       autograd across perturbed nonlinear, left-trivialized SO(3), VT-contact, FSI, and scalar scenes.
+    3. `diagonal_only=True` eigensolver, `sym_psd_sqrt`, and `anderson_duffin_parallel_sum` match dense FP64.
+    4. Batched Super-Graph `refresh_amg_metrics` matches individual per-scene `refresh_amg_metrics` + merge.
+    """
+    from geode.math_utils import _safe_sym_eigh, anderson_duffin_parallel_sum, sym_psd_sqrt
+    from geode.physics import (
+        make_cloth_scene,
+        make_cosserat_rod_scene,
+        make_coupled_multiphysics_scene,
+        make_kirchhoff_bending_shell_scene,
+        make_radiative_vef_cloud_scene,
+        make_rigid_stack_and_fracture_scene,
+        make_surface_radiosity_dsa_scene,
+        make_tet_softbody_scene,
+        make_vibro_acoustic_scene,
+        merge_scenes_batch,
+    )
+    from geode.sheaf import merge_amg_hierarchies, merge_sheaf_graphs, refresh_amg_metrics
+
+    torch.manual_seed(301)
+
+    # 1. Fused bilinear operator forward + backward gradient parity vs unfused kernels
+    sc_cloth, st_cloth = make_cloth_scene(grid_n=5, with_sphere=True, dtype=torch.float64)
+    sc_rigid, st_rigid = make_rigid_stack_and_fracture_scene(num_blocks=8, glued=True, dtype=torch.float64)
+    sc_vef, st_vef = make_radiative_vef_cloud_scene(nx=4, ny=4, nz=4, optical_contrast=1e4, dtype=torch.float64)
+
+    for label, sc, st, use_gauge in (
+        ("cloth_3dof", sc_cloth, st_cloth, False),
+        ("rigid_6dof", sc_rigid, st_rigid, True),
+        ("vef_scalar", sc_vef, st_vef, False),
+    ):
+        g = sc.build_sheaf_graph(st)
+        h = build_amg_hierarchy(
+            g, num_levels=3, adaptive_levels=True, min_coarse_nodes=3, use_native_6dof_gauge=use_gauge,
+            use_aniso_tensor_sheaf=True, use_galerkin_coarse=True,
+        )
+        solver = GeodeSolver(GeodeConfig.core()).double()
+        op, _, _ = solver.build_operator(g, h)
+        lvl0 = h.levels[0]
+        c0 = op.caches[0]
+        assert c0.A_diag is not None and c0.S0_mat is not None and c0.W_mat is not None
+        v2 = torch.randn((lvl0.num_nodes, lvl0.dof_dim, 2), dtype=torch.float64)
+
+        # Forward + backward autograd parity: fused bilinear cache vs exact unfused fallback path!
+        w_fused = op._apply_W(c0, v2)
+        s0_fused = op._apply_S0(c0, v2)
+        a_fused = op._apply_A_hat(c0, v2)
+        p_fused = op._apply_prol_smoother(c0, v2)
+        z_fused = op.apply_whitened(v2)
+        params = [p for p in solver.parameters() if p.requires_grad]
+        grads_fused = torch.autograd.grad((z_fused * z_fused).sum(), params, allow_unused=True)
+
+        # Rebuild op and disable fused matrices to exercise exact unfused fallback path
+        op_ref, _, _ = solver.build_operator(g, h)
+        for ck in op_ref.caches:
+            ck.S0_mat = None
+            ck.W_mat = None
+            ck.A_diag = None
+            ck.A_off_2e = None
+            ck.P_diag = None
+            ck.P_off_2e = None
+        c0_ref = op_ref.caches[0]
+        assert torch.allclose(w_fused, op_ref._apply_W(c0_ref, v2), rtol=1e-11, atol=1e-12), f"{label} _apply_W mismatch"
+        assert torch.allclose(s0_fused, op_ref._apply_S0(c0_ref, v2), rtol=1e-11, atol=1e-12), f"{label} _apply_S0 mismatch"
+        assert torch.allclose(a_fused, op_ref._apply_A_hat(c0_ref, v2), rtol=1e-11, atol=1e-12), f"{label} _apply_A_hat mismatch"
+        assert torch.allclose(p_fused, op_ref._apply_prol_smoother(c0_ref, v2), rtol=1e-11, atol=1e-12), f"{label} _apply_prol mismatch"
+        z_ref = op_ref.apply_whitened(v2)
+        assert torch.allclose(z_fused, z_ref, rtol=1e-11, atol=1e-12), f"{label} full V-cycle forward mismatch"
+        grads_ref = torch.autograd.grad((z_ref * z_ref).sum(), params, allow_unused=True)
+        for gf, gr in zip(grads_fused, grads_ref):
+            assert (gf is None) == (gr is None)
+            if gf is not None and gr is not None:
+                assert torch.allclose(gf, gr, rtol=1e-9, atol=1e-10), f"{label} V-cycle grad mismatch"
+
+        # Verify SPD symmetry of fused V-cycle
+        u1 = torch.randn((lvl0.num_nodes, lvl0.dof_dim), dtype=torch.float64)
+        v1 = torch.randn((lvl0.num_nodes, lvl0.dof_dim), dtype=torch.float64)
+        Mu1 = op.apply_whitened(u1)
+        Mv1 = op.apply_whitened(v1)
+        sym_err = abs(float((u1 * Mv1).sum().item() - (v1 * Mu1).sum().item())) / max(abs(float((u1 * Mv1).sum().item())), 1e-12)
+        assert sym_err < 1e-11, f"{label} fused V-cycle symmetry broken: {sym_err}"
+
+    # 2. Pure scalar fast path + MergedSceneBatch (vectorized contacts + EBE bmm HVP) parity
+    sc_s1, st_s1 = make_radiative_vef_cloud_scene(nx=4, ny=4, nz=4, optical_contrast=1e3, seed=11)
+    sc_s2, st_s2 = make_surface_radiosity_dsa_scene(grid_n=4, seed=12)
+    sc_s2.dt = 0.025  # heterogeneous dt check
+    assert sc_s1.is_pure_scalar_quadratic() and sc_s2.is_pure_scalar_quadratic()
+    mb_sc = merge_scenes_batch([sc_s1, sc_s2], [st_s1, st_s2])
+    assert mb_sc.all_pure_scalar
+    E_sc_b, g_sc_b = mb_sc.energy_and_grad_per_graph(mb_sc.merged_state)
+    v_sc = torch.randn((mb_sc.merged_state.x.shape[0], 3, 2))
+    g_sc_h, hvp_sc_fn = mb_sc.build_batched_hvp_and_grad(mb_sc.merged_state)
+    hv_sc = hvp_sc_fn(v_sc)
+    for b, (sc_i, st_i) in enumerate(((sc_s1, st_s1), (sc_s2, st_s2))):
+        s, e = mb_sc.ext_offsets[b], mb_sc.ext_offsets[b + 1]
+        # Compare against direct autograd energy
+        dq_r = torch.zeros_like(st_i.x, requires_grad=True)
+        E_r = sc_i.energy(st_i, dq_tangent=dq_r)
+        (g_r,) = torch.autograd.grad(E_r, dq_r, create_graph=True)
+        g_r = g_r * sc_i.lane_mask(g_r.dtype)
+        assert abs(float(E_sc_b[b].item() - E_r.item())) <= 1e-4 * max(abs(float(E_r.item())), 1.0)
+        assert torch.allclose(g_sc_b[s:e], g_r.detach(), rtol=1e-5, atol=1e-5)
+        assert torch.allclose(g_sc_h[s:e], g_r.detach(), rtol=1e-5, atol=1e-5)
+        for k in range(2):
+            (hv_rk,) = torch.autograd.grad((g_r * v_sc[s:e, :, k]).sum(), dq_r, retain_graph=True)
+            hv_rk = hv_rk * sc_i.lane_mask(hv_rk.dtype)
+            assert torch.allclose(hv_sc[s:e, :, k], hv_rk.detach(), rtol=1e-5, atol=1e-5)
+
+    # Nonlinear mixed batch (cloth + VT multi-cloth + bending shell + tet + rod + rigid + coupled + vibro-acoustic)
+    sc_cm, st_cm = make_cloth_scene(grid_n=5, layers=2, with_sphere=True)
+    sc_cm.contacts.friction_mu = 0.35
+    nl_pairs = [
+        (sc_cm, st_cm),
+        make_kirchhoff_bending_shell_scene(grid_n=5, bending_k=2.0),
+        make_tet_softbody_scene(nx=3, ny=3, nz=3),
+        make_cosserat_rod_scene(num_pts=8),
+        make_rigid_stack_and_fracture_scene(num_blocks=3, glued=True),
+        make_coupled_multiphysics_scene(cloth_n=4, rigid_mass=10.0),
+        make_vibro_acoustic_scene(nx=4, ny=3, nz=3),
+    ]
+    nl_scenes = []
+    nl_states = []
+    for idx_nl, (sc_i, st_i) in enumerate(nl_pairs):
+        sc_i.dt = 1.0 / (50.0 + 10.0 * idx_nl)  # distinct dt per scene
+        dq_p = 0.02 * torch.randn_like(st_i.x) * sc_i.lane_mask(st_i.x.dtype)
+        nl_scenes.append(sc_i)
+        nl_states.append(sc_i.retract(st_i, dq_p).detach())
+
+    mb_nl = merge_scenes_batch(nl_scenes, nl_states)
+    assert not mb_nl.all_pure_scalar and not mb_nl.extra_contact_slices and not mb_nl.fluid_slices
+    E_nl_b, g_nl_b = mb_nl.energy_and_grad_per_graph(mb_nl.merged_state)
+    g_ebe, hvp_ebe_fn = mb_nl.build_batched_hvp_and_grad(mb_nl.merged_state)
+    v_nl = torch.randn((mb_nl.merged_state.x.shape[0], 3, 2))
+    hv_ebe = hvp_ebe_fn(v_nl)
+    for b, (sc_i, st_i) in enumerate(zip(nl_scenes, nl_states)):
+        s, e = mb_nl.ext_offsets[b], mb_nl.ext_offsets[b + 1]
+        E_r, g_r = sc_i.energy_and_grad(st_i)
+        hv_r = sc_i.build_cached_hvp(st_i)(v_nl[s:e])
+        assert abs(float(E_nl_b[b].item() - E_r.item())) <= 1e-4 * max(abs(float(E_r.item())), 1.0)
+        assert (g_nl_b[s:e] - g_r).norm().item() <= 1e-4 * max(g_r.norm().item(), 1.0)
+        assert (g_ebe[s:e] - g_r).norm().item() <= 1e-4 * max(g_r.norm().item(), 1.0)
+        assert (hv_ebe[s:e] - hv_r).norm().item() <= 1e-4 * max(hv_r.norm().item(), 1.0)
+
+    # 3. Diagonal-only FP64 eigensolver / sym_psd_sqrt / Anderson-Duffin exact parity
+    d_vals = torch.tensor([[3.0, 0.0, 0.0], [1e-4, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
+    A_diag = torch.diag_embed(d_vals)
+    B_diag = torch.diag_embed(torch.tensor([[2.0, 0.0, 0.0], [5.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.float64))
+    ev_d, Q_d = _safe_sym_eigh(A_diag, diagonal_only=True)
+    ev_f, Q_f = _safe_sym_eigh(A_diag, diagonal_only=False)
+    assert torch.allclose(ev_d, ev_f, rtol=1e-12, atol=1e-12)
+    assert torch.allclose(sym_psd_sqrt(A_diag, diagonal_only=True), sym_psd_sqrt(A_diag, diagonal_only=False), rtol=1e-12, atol=1e-12)
+    ad_d = anderson_duffin_parallel_sum(A_diag, B_diag, all_A_scalar_eye=True, diagonal_only=True)
+    ad_f = anderson_duffin_parallel_sum(A_diag, B_diag, all_A_scalar_eye=False, diagonal_only=False)
+    assert torch.allclose(ad_d, ad_f, rtol=1e-12, atol=1e-12)
+
+    # 4. Batched Super-Graph refresh_amg_metrics parity vs individual refresh + merge
+    sc_a, st_a = make_cloth_scene(grid_n=5, with_sphere=False)
+    sc_b, st_b = make_tet_softbody_scene(nx=3, ny=3, nz=3)
+    ga0, gb0 = sc_a.build_sheaf_graph(st_a), sc_b.build_sheaf_graph(st_b)
+    ha0 = build_amg_hierarchy(ga0, num_levels=2, adaptive_levels=False, use_native_6dof_gauge=False)
+    hb0 = build_amg_hierarchy(gb0, num_levels=2, adaptive_levels=False, use_native_6dof_gauge=False)
+    _, sup_h0 = merge_amg_hierarchies([ga0, gb0], [ha0, hb0])
+    st_a1 = sc_a.retract(st_a, 0.03 * torch.randn_like(st_a.x) * sc_a.lane_mask(st_a.x.dtype))
+    st_b1 = sc_b.retract(st_b, 0.03 * torch.randn_like(st_b.x) * sc_b.lane_mask(st_b.x.dtype))
+    ga1, gb1 = sc_a.build_sheaf_graph(st_a1), sc_b.build_sheaf_graph(st_b1)
+    sup_g1 = merge_sheaf_graphs([ga1, gb1])
+    sup_h_batched = refresh_amg_metrics(sup_h0, sup_g1)
+    _, sup_h_ref = merge_amg_hierarchies([ga1, gb1], [refresh_amg_metrics(ha0, ga1), refresh_amg_metrics(hb0, gb1)])
+    assert sup_h_batched.levels[0].batch_node_counts == sup_h_ref.levels[0].batch_node_counts
+    for l_i in range(sup_h_ref.num_levels):
+        assert torch.allclose(sup_h_batched.levels[l_i].D_inv_sqrt, sup_h_ref.levels[l_i].D_inv_sqrt, rtol=1e-5, atol=1e-5)
+        assert torch.allclose(sup_h_batched.levels[l_i].edge_W_sqrt_hat, sup_h_ref.levels[l_i].edge_W_sqrt_hat, rtol=1e-4, atol=1e-4)
+
+
+def test_training_stability_fixes_head1_ema_impm_and_batched_stage1():
+    """Regression tests for GEODE 0003 training stability & iMPM physics fixes:
+    - Fix 1: `_run_stage1_rollout` refreshes `(graph_precond, hier_precond)` when `k_best > 0`.
+    - Fix 2: Head-1 EMA & checkpoint restore NEVER rewind Stage-1 (`mom_*`/`mem_*`) or SGS weights.
+    - Fix 3: `_sample_signature_batch(..., exclude_sigs=...)` rotates across distinct signature buckets.
+    - Fix 4: `_aggregate_stage1_safe` isolates per-entry residual spikes without dropping healthy updates.
+    - Fix 5: `make_mpm_elastoplastic_grid_scene` couples exact FEM cotangent stiffness + yielded isotropy
+             and delivers >= 1.8x step-0 PCG speedup vs Block-Jacobi.
+    - Fix 6: `_evaluate_validation_suite` avoids the FP32 MINRES round-off cliff on `saddle_fsi_100x`.
+    - Opt 3: `_run_stage1_rollout_batched` matches single-scene `_run_stage1_rollout`.
+    """
+    import random
+    from geode.baselines import benchmark_linear_pcg
+    from geode.physics import make_cloth_scene, make_mpm_elastoplastic_grid_scene, make_tet_softbody_scene
+    from geode.sheaf import hierarchy_batch_signature
+    from geode.train import (
+        TrainConfig,
+        _Head1Ema,
+        _PoolEntry,
+        _aggregate_stage1_safe,
+        _build_validation_suite,
+        _evaluate_validation_suite,
+        _is_head1_param,
+        _restore_head1_state,
+        _run_stage1_rollout,
+        _run_stage1_rollout_batched,
+        _sample_procedural_scene,
+        _sample_signature_batch,
+        _snapshot_head1_state,
+    )
+
+    torch.manual_seed(404)
+    device = torch.device("cpu")
+    solver = GeodeSolver(GeodeConfig.core())
+    cfg = TrainConfig(total_steps=4, batch_size=2, unroll_iters=3, rollout_refresh_every=0, device="cpu")
+
+    # Fix 1 + Opt 3: Rollout refreshes moved nonlinear graph_precond and batched rollout matches single rollout
+    sc1, st1 = make_cloth_scene(grid_n=5, with_sphere=True)
+    sc2, st2 = make_tet_softbody_scene(nx=3, ny=3, nz=3)
+    g1, g2 = sc1.build_sheaf_graph(st1), sc2.build_sheaf_graph(st2)
+    h1 = build_amg_hierarchy(g1, num_levels=2, adaptive_levels=False, use_native_6dof_gauge=False)
+    h2 = build_amg_hierarchy(g2, num_levels=2, adaptive_levels=False, use_native_6dof_gauge=False)
+    e1 = _PoolEntry(scene=sc1, state=st1, graph=g1, hierarchy=h1, age=0, domain="cloth")
+    e2 = _PoolEntry(scene=sc2, state=st2, graph=g2, hierarchy=h2, age=0, domain="tet")
+
+    r1_s = _run_stage1_rollout(solver, e1, 2, cfg, True, device)
+    r2_s = _run_stage1_rollout(solver, e2, 2, cfg, True, device)
+    assert r1_s[0] and r2_s[0] and r1_s[2] is not None and r1_s[3] is not None
+    # graph_precond must match exact SheafGraph built at st_precond!
+    g1_expected = sc1.build_sheaf_graph(r1_s[2])
+    assert torch.allclose(r1_s[3].D_phys, g1_expected.D_phys, rtol=1e-5, atol=1e-5)
+
+    res_b, pack_b, _ = _run_stage1_rollout_batched(solver, [e1, e2], 2, cfg, True, device)
+    assert len(res_b) == 2 and res_b[0][0] and res_b[1][0]
+    assert torch.allclose(res_b[0][5].detach(), r1_s[5].detach(), rtol=1e-4, atol=1e-4)
+    assert torch.allclose(res_b[1][5].detach(), r2_s[5].detach(), rtol=1e-4, atol=1e-4)
+    # Secondary co-training tier mode (`need_precond_state=False`) works cleanly reusing `pack_b`
+    res_sec, _, pre_sec = _run_stage1_rollout_batched(
+        GeodeSolver(GeodeConfig.nano()), [e1, e2], 2, cfg, True, device, pre_merged=pack_b, need_precond_state=False
+    )
+    assert pre_sec is None and all(r[0] and r[2] is None for r in res_sec)
+
+    # Fix 2: Head-1 snapshot/EMA/restore never touches Stage-1 (`mom_*`/`mem_*`) or SGS (`sgs_flux_head.*`)
+    h1_snap = _snapshot_head1_state(solver)
+    ema = _Head1Ema(solver, decay=0.9)
+    assert any(_is_head1_param(k) for k in solver.state_dict())
+    assert any(not _is_head1_param(k) for k in solver.state_dict())
+    non_h1_keys = [k for k in solver.state_dict() if not _is_head1_param(k)]
+    with torch.no_grad():
+        for k, p in solver.named_parameters():
+            p.add_(0.25)
+    ema.update(solver)
+    non_h1_after_step = {k: v.detach().clone() for k, v in solver.state_dict().items() if k in non_h1_keys}
+    _restore_head1_state(solver, h1_snap, device)
+    for k in non_h1_keys:
+        assert torch.equal(solver.state_dict()[k], non_h1_after_step[k]), f"Non-Head-1 param {k} was rewound!"
+    for k, v0 in h1_snap.items():
+        assert torch.allclose(solver.state_dict()[k], v0, atol=0.0, rtol=0.0)
+
+    # Fix 3: exclude_sigs rotates across distinct signature buckets
+    rng = random.Random(19)
+    pool = [_sample_procedural_scene(2, rng, device, solver.cfg.num_levels) for _ in range(32)]
+    all_sigs = {hierarchy_batch_signature(e.hierarchy) for e in pool}
+    assert len(all_sigs) >= 2
+    b1 = _sample_signature_batch(pool, 4, rng)
+    sig1 = hierarchy_batch_signature(pool[b1[0]].hierarchy)
+    b2 = _sample_signature_batch(pool, 4, rng, exclude_sigs={sig1})
+    sig2 = hierarchy_batch_signature(pool[b2[0]].hierarchy)
+    assert sig2 != sig1, "exclude_sigs failed to select a distinct signature bucket"
+
+    # Fix 4: _aggregate_stage1_safe masks spiked entries without dropping healthy entries
+    l_ok = torch.tensor(1.5, requires_grad=True)
+    l_bad = torch.tensor(1e6, requires_grad=True)
+    loss_agg, r_agg, d_agg = _aggregate_stage1_safe(
+        [
+            (l_ok, torch.tensor(0.4), torch.tensor(0.8)),
+            (l_bad, torch.tensor(1e5), torch.tensor(-50.0)),
+        ],
+        torch.float32,
+        device,
+    )
+    assert bool(torch.isfinite(loss_agg).item()) and abs(float(loss_agg.item()) - 1.5) < 1e-6
+    assert abs(float(r_agg.item()) - 0.4) < 1e-6 and abs(float(d_agg.item()) - 0.8) < 1e-6
+    loss_all_bad, _, _ = _aggregate_stage1_safe(
+        [(l_bad, torch.tensor(1e5), torch.tensor(-50.0))], torch.float32, device
+    )
+    assert bool(torch.isfinite(loss_all_bad).item()) and float(loss_all_bad.item()) == 0.0
+
+    # Fix 5: iMPM elastoplastic exact FEM cotangent edge coupling reflects shear band + strong PCG speedup
+    sc_mpm, st_mpm = make_mpm_elastoplastic_grid_scene(nx=6, ny=4, nz=4, contrast=1e4)
+    assert sc_mpm.base_edges_k is not None and sc_mpm.base_edges_iso is not None
+    assert float(sc_mpm.base_edges_k.max().item()) > 100.0 * float(sc_mpm.base_edges_k.min().item()), (
+        "iMPM base_edges_k failed to encode yielded shear-band contrast!"
+    )
+    assert float(sc_mpm.base_edges_iso.max().item()) > float(sc_mpm.base_edges_iso.min().item()) + 0.05
+    mpm_rep = benchmark_linear_pcg(GeodeSolver(GeodeConfig.core()), sc_mpm, st_mpm, max_iters=150, tol=1e-6)
+    assert mpm_rep["speedup_vs_jacobi"] >= 1.8, f"iMPM PCG speedup regressed: {mpm_rep}"
+
+    # Fix 6: Validation suite saddle_fsi_100x avoids 180-iter FP32 round-off cliff
+    val_suite = _build_validation_suite(solver, device, precompute_hessians=True)
+    _, val_map = _evaluate_validation_suite(solver, val_suite)
+    assert val_map["saddle_fsi_100x"] <= 50, f"saddle_fsi_100x hit MINRES cliff: {val_map}"
