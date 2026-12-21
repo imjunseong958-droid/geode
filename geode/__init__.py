@@ -1,11 +1,13 @@
-"""GEODE 0002: Gauge-Equivariant Anisotropic-Sheaf Galerkin Multiplicative Unified 4D Multiphysics Operator."""
+"""GEODE 0003: Gauge-Equivariant Anisotropic-Sheaf Galerkin Multiplicative Unified 4D Mechanics/Optics/Acoustics Operator."""
 
 from geode.spec import (
+    EDGE_ACOUSTIC_FLUX,
     EDGE_BENDING,
     EDGE_CONTACT,
     EDGE_COUPLING,
     EDGE_ELASTIC,
     EDGE_FSI_COUPLE,
+    EDGE_RADIATIVE_ANISO,
     EDGE_SCALAR_FLUX,
     EDGE_TIMOSHENKO_6DOF,
     FIBER_DEFORMABLE,
@@ -25,6 +27,8 @@ from geode.spec import (
     GEODE_RG_GAIN_DELTA_MAX,
     GEODE_RG_GAIN_SCALARS,
     GEODE_SCALE_DELTA_MAX,
+    GEODE_SGS_CLUMPING_MAX,
+    GEODE_SGS_OUT_CHANNELS,
     GEODE_SGS_SCALARS,
     GeodeConfig,
 )
@@ -55,11 +59,13 @@ except ModuleNotFoundError as _exc:  # Allow zero-torch `geode.spec` & `geode.ex
 
 __all__ = [
     "AmgHierarchy",
+    "EDGE_ACOUSTIC_FLUX",
     "EDGE_BENDING",
     "EDGE_CONTACT",
     "EDGE_COUPLING",
     "EDGE_ELASTIC",
     "EDGE_FSI_COUPLE",
+    "EDGE_RADIATIVE_ANISO",
     "EDGE_SCALAR_FLUX",
     "EDGE_TIMOSHENKO_6DOF",
     "FIBER_DEFORMABLE",
@@ -79,6 +85,8 @@ __all__ = [
     "GEODE_RG_GAIN_DELTA_MAX",
     "GEODE_RG_GAIN_SCALARS",
     "GEODE_SCALE_DELTA_MAX",
+    "GEODE_SGS_CLUMPING_MAX",
+    "GEODE_SGS_OUT_CHANNELS",
     "GEODE_SGS_SCALARS",
     "GeodeConfig",
     "GeodeLinearOperator",
