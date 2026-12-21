@@ -2413,3 +2413,107 @@ def test_geode_0003_rc_duality_ggl2_clumped_surface_radiosity_and_laplace_acoust
     assert energies[0] > energies[1] > energies[2] > 0.0, f"Laplace poles not strictly decreasing: {energies}"
 
 
+def test_geode_0003_cayley_dirac_redheffer_schur_isomorphism_and_hybrid_port():
+    """Verify exact Redheffer ★ ≅ Schur/Anderson-Duffin isomorphism via Cayley transform Y=(I-S)(I+S)^{-1},
+    exact zero thin-wall light leak, improper O(3) invariance, SPD, and GEODE 0003 PCG convergence."""
+    from geode.physics import make_cayley_dirac_hybrid_port_scene
+    from geode.sheaf import SheafEdgeBatch, SheafGraph, build_amg_hierarchy
+
+    # 1. Exact Redheffer ★ ≅ Schur complement isomorphism & Cayley round-trip
+    pairs = [
+        ((0.5, 1.0), (2.0, 1.0)),
+        ((0.8, 0.9), (1.7, 0.6)),
+        ((3.0, 0.0), (0.4, 0.95)),
+        ((18.0, 0.99), (0.05, 0.98)),
+    ]
+    for (ta, wa), (tb, wb) in pairs:
+        ra, t_a = GeodeSolver.redheffer_slab_2port(
+            torch.tensor(ta, dtype=torch.float64), torch.tensor(wa, dtype=torch.float64)
+        )
+        rb, t_b = GeodeSolver.redheffer_slab_2port(
+            torch.tensor(tb, dtype=torch.float64), torch.tensor(wb, dtype=torch.float64)
+        )
+        rl, rr, tr = GeodeSolver.redheffer_star_merge_2port(ra, ra, t_a, rb, rb, t_b)
+        yl_s, yr_s, ge_s = GeodeSolver.redheffer_to_cayley_admittance(rl, rr, tr)
+
+        yla, yra, gea = GeodeSolver.redheffer_to_cayley_admittance(ra, ra, t_a)
+        ylb, yrb, geb = GeodeSolver.redheffer_to_cayley_admittance(rb, rb, t_b)
+        mid = yra + gea + ylb + geb
+        ge_c = (gea * geb) / mid
+        yl_c = (yla + gea - (gea * gea) / mid) - ge_c
+        yr_c = (yrb + geb - (geb * geb) / mid) - ge_c
+        assert abs(float((yl_s - yl_c).item())) < 1e-13
+        assert abs(float((yr_s - yr_c).item())) < 1e-13
+        assert abs(float((ge_s - ge_c).item())) < 1e-13
+
+        rl_rt, rr_rt, tr_rt = GeodeSolver.cayley_admittance_to_redheffer(yl_s, yr_s, ge_s)
+        assert abs(float((rl_rt - rl).item())) < 1e-13
+        assert abs(float((rr_rt - rr).item())) < 1e-13
+        assert abs(float((tr_rt - tr).item())) < 1e-13
+
+    # Thick absorbing Chandrasekhar half-space limit: y -> sqrt(1 - w)
+    rt, tt = GeodeSolver.redheffer_slab_2port(
+        torch.tensor(100.0, dtype=torch.float64), torch.tensor(0.91, dtype=torch.float64)
+    )
+    yt_l, _, gt = GeodeSolver.redheffer_to_cayley_admittance(rt, rt, tt)
+    assert abs(float(yt_l.item()) - 0.3) < 1e-12
+    assert float(gt.item()) < 1e-12
+
+    # 2. Opaque wall (portal_trans=0.0) produces exact ZERO crossing edges across wall_x
+    sc_opaque, _ = make_cayley_dirac_hybrid_port_scene(
+        nx=6, ny=4, nz=4, portal_trans=0.0, portal_refl=0.25, seed=41, dtype=torch.float64
+    )
+    assert sc_opaque.scalar_edges is not None
+    eu_o, ev_o = sc_opaque.scalar_edges[:, 0], sc_opaque.scalar_edges[:, 1]
+    ix_u = eu_o % 6
+    ix_v = ev_o % 6
+    cross_o = ((ix_u == 2) & (ix_v == 3)) | ((ix_u == 3) & (ix_v == 2))
+    assert not bool(cross_o.any().item()), "Opaque Cayley-Dirac wall leaked edges!"
+
+    # 3. Hybrid void + clumped cloud + portal scene: SPD, O(3) invariance, and GEODE PCG convergence
+    torch.manual_seed(42)
+    sc, st = make_cayley_dirac_hybrid_port_scene(
+        nx=6, ny=4, nz=4, portal_trans=0.88, clumping_beta=1.0, seed=42, dtype=torch.float64
+    )
+    solver = GeodeSolver(GeodeConfig.core()).double()
+    g = sc.build_sheaf_graph(st)
+    h = build_amg_hierarchy(g, num_levels=3, use_aniso_tensor_sheaf=True, use_galerkin_coarse=True)
+    op, _, _ = solver.build_operator(g, h)
+    lane = sc.lane_mask(torch.float64)
+    u = torch.randn((g.num_nodes, 3), dtype=torch.float64) * lane
+    v = torch.randn((g.num_nodes, 3), dtype=torch.float64) * lane
+    Mu, Mv = op.apply_physical(u), op.apply_physical(v)
+    sym_err = abs(float((u * Mv).sum().item() - (v * Mu).sum().item())) / max(abs(float((u * Mv).sum().item())), 1e-12)
+    assert sym_err < 1e-11 and float((u * Mu).sum().item()) > 0.0
+
+    R_imp = _random_orthogonal(42, proper=False, dtype=torch.float64)
+    g_rot = SheafGraph(
+        num_nodes=g.num_nodes,
+        fiber_kind=g.fiber_kind,
+        free_mask=g.free_mask,
+        D_phys=g.D_phys,
+        stiff_ratio=g.stiff_ratio,
+        edges=SheafEdgeBatch(
+            src=g.edges.src,
+            dst=g.edges.dst,
+            stiffness=g.edges.stiffness,
+            rest_len=g.edges.rest_len,
+            edge_dir=g.edges.edge_dir @ R_imp.T,
+            strain=g.edges.strain,
+            edge_kind=g.edges.edge_kind,
+            iso_ratio=g.edges.iso_ratio,
+            edge_aniso=g.edges.edge_aniso,
+        ),
+        D_mass=g.D_mass,
+        D_ext=g.D_ext,
+        node_pos=(g.node_pos @ R_imp.T) if g.node_pos is not None else None,
+        nullspace_zero_mean=g.nullspace_zero_mean,
+    )
+    h_rot = build_amg_hierarchy(g_rot, num_levels=3, use_aniso_tensor_sheaf=True, use_galerkin_coarse=True)
+    op_rot, _, _ = solver.build_operator(g_rot, h_rot)
+    assert torch.allclose(op_rot.apply_physical(u), Mu, rtol=1e-7, atol=1e-9)
+
+    pcg_rep = benchmark_linear_pcg(solver, sc, st, max_iters=120, tol=1e-7)
+    assert pcg_rep["geode_iters"] <= 60, f"Cayley-Dirac hybrid port PCG did not converge quickly: {pcg_rep}"
+
+

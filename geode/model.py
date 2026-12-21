@@ -2396,6 +2396,68 @@ class GeodeSolver(nn.Module):
         out = (w_m / (lam_m * lam_m)) * _phi3d(lam_m * t0) + (w_p / (lam_p * lam_p)) * _phi3d(lam_p * t0)
         return out.clamp(1e-12, 3.6)
 
+    @staticmethod
+    def redheffer_slab_2port(dtau: Tensor, albedo: Tensor) -> tuple[Tensor, Tensor]:
+        """Exact symmetric 2-stream radiative slab scattering `(r, t)` across optical depth `dtau`.
+
+        Matches `industrial-kerf/crates/compute/kerf-sim/src/accel/transport.rs::redheffer_slab_2port`.
+        """
+        t = dtau.clamp_min(0.0)
+        one_m_w = 1.0 - albedo.clamp(0.0, 1.0)
+        r_pure = t / (2.0 + t)
+        t_pure = 1.0 - r_pure
+        k = torch.sqrt(one_m_w.clamp_min(1e-14))
+        r_inf = (1.0 - k) / (1.0 + k)
+        e = torch.exp(-k * t)
+        e2, r2 = e * e, r_inf * r_inf
+        denom = (1.0 - r2 * e2).clamp_min(1e-15)
+        r_abs = (r_inf * (1.0 - e2) / denom).clamp(0.0, 1.0)
+        t_abs = ((1.0 - r2) * e / denom).clamp(0.0, 1.0)
+        is_pure = one_m_w <= 1e-10
+        r = torch.where(is_pure, r_pure, r_abs)
+        tr = torch.where(is_pure, t_pure, t_abs)
+        is_zero = t <= 1e-12
+        return (
+            torch.where(is_zero, torch.zeros_like(r), r),
+            torch.where(is_zero, torch.ones_like(tr), tr),
+        )
+
+    @staticmethod
+    def redheffer_star_merge_2port(
+        r_a_l: Tensor,
+        r_a_r: Tensor,
+        t_a: Tensor,
+        r_b_l: Tensor,
+        r_b_r: Tensor,
+        t_b: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Exact reciprocal 2-port Redheffer Star-Product `S_A ★ S_B` for `(r_L, r_R, t)` ports."""
+        inv = 1.0 / (1.0 - r_a_r * r_b_l).clamp_min(1e-15)
+        r_l = (r_a_l + (t_a * t_a) * r_b_l * inv).clamp(0.0, 1.0)
+        r_r = (r_b_r + (t_b * t_b) * r_a_r * inv).clamp(0.0, 1.0)
+        t = (t_a * t_b * inv).clamp(0.0, 1.0)
+        return r_l, r_r, t
+
+    @staticmethod
+    def redheffer_to_cayley_admittance(r_l: Tensor, r_r: Tensor, t: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Exact Cayley transform `Y = (I - S)(I + S)^{-1}` lowering `(r_L, r_R, t)` to `(y_L, y_R, g_e)`."""
+        delta = ((1.0 + r_l) * (1.0 + r_r) - t * t).clamp_min(1e-15)
+        g_e = (2.0 * t) / delta
+        y11 = ((1.0 - r_l) * (1.0 + r_r) + t * t) / delta
+        y22 = ((1.0 - r_r) * (1.0 + r_l) + t * t) / delta
+        return y11 - g_e, y22 - g_e, g_e
+
+    @staticmethod
+    def cayley_admittance_to_redheffer(y_l: Tensor, y_r: Tensor, g_e: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Exact inverse Cayley transform `S = (I - Y)(I + Y)^{-1}` lifting `(y_L, y_R, g_e)` to `(r_L, r_R, t)`."""
+        y11 = y_l + g_e
+        y22 = y_r + g_e
+        delta = ((1.0 + y11) * (1.0 + y22) - g_e * g_e).clamp_min(1e-15)
+        r_l = ((1.0 - y11) * (1.0 + y22) + g_e * g_e) / delta
+        r_r = ((1.0 - y22) * (1.0 + y11) + g_e * g_e) / delta
+        t = (2.0 * g_e) / delta
+        return r_l, r_r, t
+
     def apply_metriplectic_sgs_with_clumping(
         self,
         u_vel: Tensor,

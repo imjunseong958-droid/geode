@@ -4216,3 +4216,181 @@ def make_multiroom_acoustic_diffusion_scene(
     return scene, state
 
 
+def make_cayley_dirac_hybrid_port_scene(
+    nx: int = 8,
+    ny: int = 5,
+    nz: int = 5,
+    void_sigma_t: float = 0.005,
+    cloud_sigma_t: float = 45.0,
+    cloud_albedo: float = 0.96,
+    clumping_beta: float = 1.0,
+    portal_trans: float = 0.88,
+    portal_refl: float = 0.06,
+    wall_refl: float = 0.25,
+    dt: float = 1.0 / 60.0,
+    seed: int = 0,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[UnifiedScene, UnifiedState]:
+    """B20 Benchmark: 3D Cayley-Dirac Hybrid Knudsen-Regime Port Transport (`EDGE_RADIATIVE_ANISO`).
+
+    Constructs a heterogeneous 3D radiative transport domain directly via the exact algebraic
+    isomorphism `Redheffer Star-Product S_A ★ S_B -> Cayley-Dirac Admittance Y = (I - S)(I + S)^{-1}`:
+      - Left chamber (`ix < nx // 2`): High-Knudsen free-streaming void (`void_sigma_t`, zero spurious absorption)
+      - Right chamber (`ix >= nx // 2`): Low-Knudsen optically thick clumped cloud (`cloud_sigma_t`, `clumping_beta`)
+      - Interface (`ix = nx // 2 - 1 <-> nx // 2`): Thin opaque partition wall (`t_b = 0` -> exact zero light leak!)
+        with an optional semi-transparent portal aperture (`portal_trans > 0`).
+    Matches `industrial-kerf/crates/compute/kerf-sim/src/accel/transport.rs::build_grid_cayley_dirac_3d`.
+    """
+    from geode.model import GeodeSolver
+
+    g_rng = torch.Generator().manual_seed(seed)
+    h = 0.25
+    tau_floor = 1e-2
+    y_vac = 1.5
+    port_area = (h * h) / 3.0
+    N = nx * ny * nz
+    wall_x = max(1, nx // 2)
+    portal_y = range(max(0, ny // 2 - 1), min(ny, ny // 2 + 1))
+    portal_z = range(max(0, nz // 2 - 1), min(nz, nz // 2 + 1))
+
+    def cid(ix: int, iy: int, iz: int) -> int:
+        return ix + nx * (iy + ny * iz)
+
+    sigma_t = [0.0] * N
+    albedo = [0.995] * N
+    beta_v = [0.0] * N
+    coords: list[list[float]] = []
+    rhs_list = [0.0] * N
+    for iz in range(nz):
+        for iy in range(ny):
+            for ix in range(nx):
+                u = cid(ix, iy, iz)
+                coords.append([(ix + 0.5) * h, (iy + 0.5) * h, (iz + 0.5) * h])
+                if ix < wall_x:
+                    sigma_t[u] = max(0.0, float(void_sigma_t))
+                    albedo[u] = 0.995
+                    beta_v[u] = 0.0
+                else:
+                    sigma_t[u] = max(1e-4, float(cloud_sigma_t))
+                    albedo[u] = max(0.0, min(1.0, float(cloud_albedo)))
+                    beta_v[u] = max(0.0, min(2.0, float(clumping_beta)))
+                if ix == max(0, wall_x - 2) and iy == ny // 2 and iz == nz // 2:
+                    rhs_list[u] = 15.0 * (h**3)
+                else:
+                    rhs_list[u] = 0.05 * (h**3)
+
+    st_t = torch.tensor(sigma_t, dtype=torch.float64)
+    al_t = torch.tensor(albedo, dtype=torch.float64)
+    be_t = torch.tensor(beta_v, dtype=torch.float64)
+    tau_raw = st_t * h
+    tau_eff = tau_raw.clamp_min(tau_floor)
+    w_eff = (1.0 - tau_raw * (1.0 - al_t) / tau_eff).clamp(0.0, 1.0)
+    disc = torch.sqrt(be_t * (1.0 + be_t))
+    lam_p = 1.0 + be_t + disc
+    lam_m = (1.0 + be_t) / lam_p.clamp_min(1e-12)
+    r_w = torch.sqrt(be_t / (1.0 + be_t).clamp_min(1e-12))
+    wm, wp = 0.5 + 0.5 * r_w, 0.5 - 0.5 * r_w
+    rm, tm = GeodeSolver.redheffer_slab_2port(0.5 * lam_m * tau_eff, w_eff)
+    rp, tp = GeodeSolver.redheffer_slab_2port(0.5 * lam_p * tau_eff, w_eff)
+    r0, t0 = GeodeSolver.redheffer_slab_2port(0.5 * tau_eff, w_eff)
+    is_clump = be_t > 1e-6
+    half_r = torch.where(is_clump, wm * rm + wp * rp, r0).tolist()
+    half_t = torch.where(is_clump, wm * tm + wp * tp, t0).tolist()
+
+    def _star(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
+        inv = 1.0 / max(1.0 - a[1] * b[0], 1e-15)
+        return (
+            max(0.0, min(1.0, a[0] + a[2] * a[2] * b[0] * inv)),
+            max(0.0, min(1.0, b[1] + b[2] * b[2] * a[1] * inv)),
+            max(0.0, min(1.0, a[2] * b[2] * inv)),
+        )
+
+    def _s_to_y(rl: float, rr: float, tr: float) -> tuple[float, float, float]:
+        delta = max((1.0 + rl) * (1.0 + rr) - tr * tr, 1e-15)
+        ge = (2.0 * tr) / delta
+        y11 = ((1.0 - rl) * (1.0 + rr) + tr * tr) / delta
+        y22 = ((1.0 - rr) * (1.0 + rl) + tr * tr) / delta
+        return max(0.0, y11 - ge), max(0.0, y22 - ge), max(0.0, ge)
+
+    diag_mass = [0.0] * N
+    edge_pairs: list[list[int]] = []
+    edge_cond: list[float] = []
+    edge_len: list[float] = []
+    edge_iso: list[float] = []
+    edge_aniso: list[float] = []
+
+    def _add_bnd(u: int) -> None:
+        yl, yr, ge = _s_to_y(half_r[u], half_r[u], half_t[u])
+        inv = 1.0 / max(ge + yr + y_vac, 1e-18)
+        diag_mass[u] += port_area * (yl + ge * (yr + y_vac) * inv)
+
+    axes = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    dims = (nx, ny, nz)
+    p_r = max(0.0, min(1.0, float(portal_refl)))
+    p_t = max(0.0, min(1.0 - p_r, float(portal_trans)))
+    w_r = max(0.0, min(1.0, float(wall_refl)))
+    for iz in range(nz):
+        for iy in range(ny):
+            for ix in range(nx):
+                u = cid(ix, iy, iz)
+                su = (half_r[u], half_r[u], half_t[u])
+                c_xyz = (ix, iy, iz)
+                for a, (dx_s, dy_s, dz_s) in enumerate(axes):
+                    if c_xyz[a] == 0:
+                        _add_bnd(u)
+                    if c_xyz[a] + 1 < dims[a]:
+                        v = cid(ix + dx_s, iy + dy_s, iz + dz_s)
+                        sv = (half_r[v], half_r[v], half_t[v])
+                        is_wall = (a == 0) and (ix + 1 == wall_x)
+                        is_portal = is_wall and (iy in portal_y) and (iz in portal_z)
+                        if is_wall:
+                            sb = (p_r, p_r, p_t) if is_portal else (w_r, w_r, 0.0)
+                            suv = _star(_star(su, sb), sv)
+                        else:
+                            suv = _star(su, sv)
+                        yl, yr, ge = _s_to_y(*suv)
+                        diag_mass[u] += port_area * yl
+                        diag_mass[v] += port_area * yr
+                        w = port_area * ge
+                        if w > 1e-18:
+                            edge_pairs.append([u, v])
+                            edge_cond.append(w)
+                            edge_len.append(h)
+                            edge_iso.append(max(0.05, min(1.0, suv[2] if is_portal else 1.0)))
+                            edge_aniso.append(0.85 if is_portal else (0.35 if (ix < wall_x) else 0.05))
+                    else:
+                        _add_bnd(u)
+
+    scalar_nodes = torch.arange(N, dtype=torch.long, device=device)
+    x0 = torch.zeros((N, 3), dtype=dtype, device=device)
+    R = torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(N, 3, 3).clone()
+    pos_t = torch.tensor(coords, dtype=dtype, device=device)
+    noise = 0.05 * torch.randn(N, generator=g_rng, dtype=dtype).to(device).abs() * (h**3)
+
+    scene = UnifiedScene(
+        num_nodes=N,
+        fiber_kind=torch.full((N,), FIBER_SCALAR_FIELD, dtype=torch.long, device=device),
+        free_mask=torch.ones(N, dtype=torch.bool, device=device),
+        mass=torch.zeros(N, dtype=dtype, device=device),
+        inertia_body=torch.zeros((N, 3), dtype=dtype, device=device),
+        x_tilde=x0.clone(),
+        R_tilde=R.clone(),
+        dt=dt,
+        gravity=torch.zeros(3, dtype=dtype, device=device),
+        scalar_nodes=scalar_nodes,
+        scalar_pos=pos_t,
+        scalar_edges=torch.tensor(edge_pairs, dtype=torch.long, device=device),
+        scalar_edge_cond=torch.tensor(edge_cond, dtype=dtype, device=device),
+        scalar_edge_len=torch.tensor(edge_len, dtype=dtype, device=device),
+        scalar_diag_mass=torch.tensor(diag_mass, dtype=dtype, device=device),
+        scalar_rhs=torch.tensor(rhs_list, dtype=dtype, device=device) + noise,
+        scalar_zero_mean=False,
+        scalar_edge_kind=torch.full((len(edge_pairs),), EDGE_RADIATIVE_ANISO, dtype=torch.long, device=device),
+        scalar_edge_iso=torch.tensor(edge_iso, dtype=dtype, device=device),
+        scalar_edge_aniso=torch.tensor(edge_aniso, dtype=dtype, device=device),
+    )
+    state = UnifiedState(x=x0, x_prev=x0.clone(), R=R, R_prev=R.clone())
+    return scene, state
+
+

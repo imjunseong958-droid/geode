@@ -52,6 +52,7 @@ from geode.physics import (
     UnifiedScene,
     UnifiedState,
     make_3d_bending_bar_scene,
+    make_cayley_dirac_hybrid_port_scene,
     make_cloth_scene,
     make_coarse_brick_fluid_fsi_scene,
     make_coarse_fluid_velocity_graph,
@@ -182,8 +183,9 @@ def _sample_procedural_scene(
                 "mesh_sss",
                 "surface_radiosity_dsa",
                 "acoustic_multiroom",
+                "cayley_dirac_hybrid",
             ],
-            weights=[0.16, 0.13, 0.10, 0.10, 0.08, 0.09, 0.08, 0.08, 0.06, 0.06, 0.06],
+            weights=[0.15, 0.12, 0.09, 0.09, 0.08, 0.08, 0.08, 0.08, 0.06, 0.06, 0.05, 0.06],
         )[0]
     elif stage == 1:
         domain = rng.choices(
@@ -204,8 +206,9 @@ def _sample_procedural_scene(
                 "mesh_sss",
                 "surface_radiosity_dsa",
                 "acoustic_multiroom",
+                "cayley_dirac_hybrid",
             ],
-            weights=[0.09, 0.06, 0.06, 0.07, 0.06, 0.05, 0.07, 0.06, 0.06, 0.07, 0.06, 0.05, 0.08, 0.05, 0.05, 0.06],
+            weights=[0.08, 0.06, 0.06, 0.06, 0.06, 0.05, 0.07, 0.06, 0.06, 0.06, 0.06, 0.05, 0.07, 0.05, 0.05, 0.05, 0.05],
         )[0]
     else:
         domain = rng.choices(
@@ -228,8 +231,9 @@ def _sample_procedural_scene(
                 "mesh_sss",
                 "surface_radiosity_dsa",
                 "acoustic_multiroom",
+                "cayley_dirac_hybrid",
             ],
-            weights=[0.07, 0.05, 0.05, 0.06, 0.05, 0.05, 0.06, 0.06, 0.06, 0.04, 0.06, 0.06, 0.05, 0.05, 0.07, 0.05, 0.05, 0.06],
+            weights=[0.06, 0.05, 0.05, 0.05, 0.05, 0.05, 0.06, 0.06, 0.06, 0.04, 0.05, 0.06, 0.05, 0.05, 0.06, 0.05, 0.05, 0.05, 0.05],
         )[0]
 
     stiff_exp = rng.uniform(0.0, 5.0)
@@ -471,6 +475,22 @@ def _sample_procedural_scene(
             seed=rng.randint(0, 100_000),
             device=device,
         )
+    elif domain == "cayley_dirac_hybrid":
+        nx_c = rng.choice([6, 8] if is_cuda else [6])
+        nyz_c = rng.choice([4, 5] if is_cuda else [4])
+        scene, state = make_cayley_dirac_hybrid_port_scene(
+            nx=nx_c,
+            ny=nyz_c,
+            nz=nyz_c,
+            void_sigma_t=10.0 ** rng.uniform(-3.0, -1.5),
+            cloud_sigma_t=10.0 ** rng.uniform(1.0, 2.3),
+            cloud_albedo=rng.uniform(0.88, 0.995),
+            clumping_beta=rng.uniform(0.0, 1.8),
+            portal_trans=rng.uniform(0.35, 0.92),
+            dt=dt,
+            seed=rng.randint(0, 100_000),
+            device=device,
+        )
     else:  # coupled
         scene, state = make_coupled_multiphysics_scene(
             cloth_n=rng.choice([5, 6, 8] if is_cuda else [4, 6]),
@@ -490,6 +510,7 @@ def _sample_procedural_scene(
         "mesh_sss",
         "surface_radiosity_dsa",
         "acoustic_multiroom",
+        "cayley_dirac_hybrid",
     ):
         free = scene.free_mask & (
             ~(
@@ -1572,6 +1593,21 @@ def _build_validation_suite(
                 wall_absorption=0.32,
                 room_b_wall_absorption=0.03,
                 laplace_pole_s=10.0,
+                seed=77,
+                device=device,
+            ),
+        ),
+        (
+            "cayley_dirac_hybrid",
+            *make_cayley_dirac_hybrid_port_scene(
+                nx=6,
+                ny=4,
+                nz=4,
+                void_sigma_t=0.005,
+                cloud_sigma_t=45.0,
+                cloud_albedo=0.96,
+                clumping_beta=1.0,
+                portal_trans=0.88,
                 seed=77,
                 device=device,
             ),
