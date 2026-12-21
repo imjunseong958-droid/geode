@@ -22,3 +22,7 @@ dev = [
 
 [tool.setuptools.packages.find]
 include = ["geode*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra"]

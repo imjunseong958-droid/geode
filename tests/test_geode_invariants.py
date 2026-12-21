@@ -32,6 +32,7 @@ from geode.math_utils import (
 from geode.model import GeodeConfig, GeodeSolver, GeodeStepState, _apply_surrogate_sheaf_op
 from geode.physics import (
     make_3d_bending_bar_scene,
+    make_cayley_dirac_hybrid_port_scene,
     make_cloth_scene,
     make_coarse_brick_fluid_fsi_scene,
     make_coarse_fluid_velocity_graph,
@@ -39,11 +40,15 @@ from geode.physics import (
     make_coupled_multiphysics_scene,
     make_fluid_buoyancy_scene,
     make_kirchhoff_bending_shell_scene,
+    make_mesh_sss_scene,
     make_metriplectic_fluid_graph,
     make_monolithic_fsi_saddle_scene,
     make_mpm_elastoplastic_grid_scene,
     make_multiphase_variable_density_scene,
+    make_multiroom_acoustic_diffusion_scene,
+    make_radiative_vef_cloud_scene,
     make_rigid_stack_and_fracture_scene,
+    make_surface_radiosity_dsa_scene,
     make_tet_softbody_scene,
     make_vibro_acoustic_scene,
 )
@@ -65,6 +70,12 @@ from geode.sheaf import (
     stalk_lane_mask,
 )
 from geode.train import TrainConfig, train_geode
+
+
+@pytest.fixture(autouse=True)
+def _reset_rng_state() -> None:
+    """Guarantee test-order-independent deterministic RNG state across the entire suite."""
+    torch.manual_seed(0)
 
 
 def _random_orthogonal(seed: int = 0, proper: bool = True, dtype=torch.float64) -> torch.Tensor:
@@ -532,10 +543,17 @@ def test_generic_sgs_flux_conservation_passivity_and_o3():
         lambda: make_vibro_acoustic_scene(nx=3, ny=3, nz=3, dtype=torch.float64),
         lambda: make_multiphase_variable_density_scene(nx=3, ny=3, nz=3, dtype=torch.float64),
         lambda: make_mpm_elastoplastic_grid_scene(nx=2, ny=2, nz=2, dtype=torch.float64),
+        lambda: make_radiative_vef_cloud_scene(nx=3, ny=3, nz=3, clumping_beta=1.2, dtype=torch.float64),
+        lambda: make_mesh_sss_scene(nu=6, nv=4, dtype=torch.float64),
+        lambda: make_surface_radiosity_dsa_scene(grid_n=3, dtype=torch.float64),
+        lambda: make_multiroom_acoustic_diffusion_scene(
+            nx=4, ny=3, nz=3, laplace_pole_s=10.0, dtype=torch.float64
+        ),
+        lambda: make_cayley_dirac_hybrid_port_scene(nx=4, ny=3, nz=3, dtype=torch.float64),
     ],
 )
 def test_all_physics_energies_match_central_finite_differences(builder):
-    """Verify exact Riemannian tangent gradients across ALL 12 4D physics builders vs central FD."""
+    """Verify exact Riemannian tangent gradients across ALL 17 4D physics builders vs central FD."""
     scene, state = builder()
     _, g_ana = scene.energy_and_grad(state)
     eps = 1e-6
@@ -1942,21 +1960,32 @@ def test_cholesky_solve_safe_exactness_and_no_cholesky_solve_call(monkeypatch):
     for shape_prefix, M in (((), 24), ((4,), 36)):
         for K in (1, 2):
             A_raw = torch.randn((*shape_prefix, M, M), dtype=torch.float64)
-            A = A_raw @ A_raw.transpose(-1, -2) + 0.5 * torch.eye(M, dtype=torch.float64)
-            L_ref = torch.linalg.cholesky(A).detach().requires_grad_(True)
+            A_base = A_raw @ A_raw.transpose(-1, -2) + 0.5 * torch.eye(M, dtype=torch.float64)
+            A_ref = A_base.clone().requires_grad_(True)
+            L_ref = torch.linalg.cholesky(A_ref)
+            L_ref.retain_grad()
             rhs_ref = torch.randn((*shape_prefix, M, K), dtype=torch.float64, requires_grad=True)
             sol_ref = torch.cholesky_solve(rhs_ref, L_ref)
             (sol_ref.pow(2).sum()).backward()
 
-            L_safe = L_ref.detach().clone().requires_grad_(True)
+            A_safe = A_base.clone().requires_grad_(True)
+            L_safe = torch.linalg.cholesky(A_safe)
+            L_safe.retain_grad()
             rhs_safe = rhs_ref.detach().clone().requires_grad_(True)
             sol_safe = _cholesky_solve_safe(rhs_safe, L_safe)
             (sol_safe.pow(2).sum()).backward()
 
             assert (sol_safe - sol_ref).abs().max().item() < 1e-12
+            assert A_safe.grad is not None and A_ref.grad is not None
             assert L_safe.grad is not None and L_ref.grad is not None
             assert rhs_safe.grad is not None and rhs_ref.grad is not None
-            assert (L_safe.grad - L_ref.grad).abs().max().item() < 1e-11
+            # PyTorch <=2.10 cholesky_solve backward leaves non-zero entries in the unused strict
+            # upper triangle of L.grad (discarded by cholesky backward), whereas solve_triangular
+            # strictly zeros it. Verify exact match on tril(L.grad), clean triu(L_safe.grad)==0,
+            # and exact end-to-end gradient w.r.t. the SPD matrix A.
+            assert torch.triu(L_safe.grad, diagonal=1).abs().max().item() == 0.0
+            assert (torch.tril(L_safe.grad) - torch.tril(L_ref.grad)).abs().max().item() < 1e-11
+            assert (A_safe.grad - A_ref.grad).abs().max().item() < 1e-11
             assert (rhs_safe.grad - rhs_ref.grad).abs().max().item() < 1e-11
 
     # Verify runtime helper sets cuSOLVER env preference safely on CPU
@@ -2517,3 +2546,133 @@ def test_geode_0003_cayley_dirac_redheffer_schur_isomorphism_and_hybrid_port():
     assert pcg_rep["geode_iters"] <= 60, f"Cayley-Dirac hybrid port PCG did not converge quickly: {pcg_rep}"
 
 
+def test_supergraph_split_3dof_rigid_whitening_and_scene_cache_invalidation():
+    """Verify merge_amg_hierarchies preserves split-3DOF rigid_pairs/D_rigid6 whitening when
+    use_native_6dof_gauge=False, and UnifiedScene._get_node_index_cache invalidates on in-place
+    free_mask edits."""
+    from geode.sheaf import merge_amg_hierarchies
+
+    torch.manual_seed(501)
+    sc_r, st_r = make_rigid_stack_and_fracture_scene(num_blocks=4, glued=True, dtype=torch.float64)
+    sc_c, st_c = make_cloth_scene(grid_n=4, with_sphere=False, dtype=torch.float64)
+    g_r = sc_r.build_sheaf_graph(st_r)
+    g_c = sc_c.build_sheaf_graph(st_c)
+    h_r = build_amg_hierarchy(g_r, num_levels=2, adaptive_levels=False, use_native_6dof_gauge=False)
+    h_c = build_amg_hierarchy(g_c, num_levels=2, adaptive_levels=False, use_native_6dof_gauge=False)
+    sg, _ = merge_amg_hierarchies([g_r, g_c], [h_r, h_c])
+
+    assert sg.rigid_pairs is not None and sg.D_rigid6 is not None
+    assert sg.rigid_pairs.shape == g_r.rigid_pairs.shape
+    _, dr_inv, _, rr6_inv = g_r.whiten_blocks()
+    _, dc_inv, _, rc6_inv = g_c.whiten_blocks()
+    _, ds_inv, _, rs6_inv = sg.whiten_blocks()
+    assert rs6_inv is not None
+
+    xr = torch.randn_like(st_r.x)
+    xc = torch.randn_like(st_c.x)
+    wr_ser = torch.cat([g_r.whiten_grad(xr, dr_inv, rr6_inv), g_c.whiten_grad(xc, dc_inv, rc6_inv)], dim=0)
+    wr_sup = sg.whiten_grad(torch.cat([xr, xc], dim=0), ds_inv, rs6_inv)
+    assert torch.allclose(wr_sup, wr_ser, rtol=1e-10, atol=1e-11)
+
+    ur_ser = torch.cat(
+        [g_r.unwhiten_disp(wr_ser[: g_r.num_nodes], dr_inv, rr6_inv), g_c.unwhiten_disp(wr_ser[g_r.num_nodes :], dc_inv, rc6_inv)],
+        dim=0,
+    )
+    ur_sup = sg.unwhiten_disp(wr_sup, ds_inv, rs6_inv)
+    assert torch.allclose(ur_sup, ur_ser, rtol=1e-10, atol=1e-11)
+
+    # In-place mutation of free_mask after lane_mask/energy must invalidate _node_idx_cache
+    sc_bar, _ = make_3d_bending_bar_scene(nx=4, ny=2, nz=2, dtype=torch.float64)
+    lm_before = sc_bar.lane_mask(torch.float64)
+    assert not bool((lm_before > 0.5).all().item())
+    sc_bar.free_mask[:] = True
+    lm_after = sc_bar.lane_mask(torch.float64)
+    assert bool((lm_after > 0.5).all().item()), "Stale _node_idx_cache after in-place free_mask mutation"
+
+
+def test_all_presets_kmdl_export_and_kaggle_notebook_contract(tmp_path: Path):
+    """Verify Nano/SPD-Core/Core/Pro .kmdl FP16 capsules and Kaggle suite notebook syntax & Pro hyper contract."""
+    import ast
+    import json
+    from geode.spec import GEODE_MODEL_VERSION
+
+    for model_id, cfg in (
+        ("kerf.geode.nano", GeodeConfig.nano()),
+        ("kerf.geode.spd_core", GeodeConfig.spd_core()),
+        ("kerf.geode.core", GeodeConfig.core()),
+        ("kerf.geode.pro", GeodeConfig.pro()),
+    ):
+        solver = GeodeSolver(cfg)
+        out_p = tmp_path / f"{model_id.replace('.', '_')}.kmdl"
+        meta = export_geode_to_kmdl(solver, out_p, model_id=model_id, version=GEODE_MODEL_VERSION, dtype="f16")
+        manifest, tensors, sha = verify_and_read_kmdl(out_p)
+        assert sha == meta["sha256"]
+        assert manifest["architecture"] == "geode"
+        assert manifest["slot"] == "variational_step"
+        assert manifest["version"] == GEODE_MODEL_VERSION
+        assert manifest["metadata"]["generation"] == GEODE_MODEL_VERSION
+        assert manifest["max_storage_buffers"] <= 8
+        assert meta["slab_bytes"] <= 64 * 1024
+        assert tensors["geode_hyper"].shape == (32,)
+        expected_h4 = [
+            float(cfg.hidden_node),
+            float(cfg.hidden_edge),
+            float(cfg.mem_dim if cfg.use_scalar_memory else 0),
+            float(cfg.num_levels),
+        ]
+        assert tensors["geode_hyper"][:4].tolist() == expected_h4
+
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "geode_kaggle_suite.ipynb"
+    if nb_path.exists():
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+        assert len(code_cells) >= 6
+        for cell in code_cells:
+            src = "".join(cell.get("source", []))
+            ast.parse(src)
+        export_src = "".join(code_cells[-1].get("source", []))
+        assert "[96.0, 32.0, 16.0, 3.0]" not in export_src, "Stale GeodeConfig.pro() num_levels=3.0 in Cell 6"
+
+
+def test_safe_optimizer_step_and_kmdl_corruption_guards(tmp_path: Path):
+    """Verify non-finite gradients never poison weights and corrupted .kmdl capsules fail fast."""
+    from geode.train import _safe_optimizer_step
+
+    w = torch.nn.Parameter(torch.tensor([1.0, -2.0, 3.0], dtype=torch.float32))
+    opt = torch.optim.AdamW([w], lr=1e-1)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=10)
+    w_before = w.detach().clone()
+
+    # Non-finite gradient (NaN or Inf) must skip optimizer.step() and leave weights untouched
+    w.grad = torch.tensor([1.0, float("nan"), 0.5], dtype=torch.float32)
+    assert _safe_optimizer_step([w], opt, sched, grad_clip=1.0) is False
+    assert torch.equal(w.detach(), w_before)
+    assert w.grad is None
+
+    w.grad = torch.tensor([float("inf"), 0.0, 0.0], dtype=torch.float32)
+    assert _safe_optimizer_step([w], opt, sched, grad_clip=1.0) is False
+    assert torch.equal(w.detach(), w_before)
+
+    # Healthy finite gradient steps normally
+    w.grad = torch.tensor([0.5, -0.5, 0.25], dtype=torch.float32)
+    assert _safe_optimizer_step([w], opt, sched, grad_clip=1.0) is True
+    assert not torch.equal(w.detach(), w_before)
+    assert bool(torch.isfinite(w).all().item())
+
+    # Corrupted SHA-256 and truncated .kmdl files must raise ValueError
+    solver = GeodeSolver(GeodeConfig.nano())
+    good_p = tmp_path / "good.kmdl"
+    export_geode_to_kmdl(solver, good_p, dtype="f16")
+    raw = bytearray(good_p.read_bytes())
+
+    bad_sha_p = tmp_path / "bad_sha.kmdl"
+    raw_sha = bytearray(raw)
+    raw_sha[-1] ^= 0xFF
+    bad_sha_p.write_bytes(bytes(raw_sha))
+    with pytest.raises(ValueError, match="SHA-256"):
+        verify_and_read_kmdl(bad_sha_p)
+
+    trunc_p = tmp_path / "trunc.kmdl"
+    trunc_p.write_bytes(bytes(raw[:56]))
+    with pytest.raises(ValueError, match="Truncated"):
+        verify_and_read_kmdl(trunc_p)

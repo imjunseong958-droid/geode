@@ -229,6 +229,8 @@ def verify_and_read_kmdl(path: str | Path) -> tuple[dict[str, Any], dict[str, np
     expected_sha = raw[16:48]
     m_end = HEADER_BYTES + m_len
     slab_start = _align_up(m_end, KMDL_ALIGNMENT)
+    if m_end > len(raw) or slab_start > len(raw):
+        raise ValueError("Truncated .kmdl v2 manifest or slab header")
     manifest_json = raw[HEADER_BYTES:m_end]
     slab = raw[slab_start:]
     actual_sha = _compute_kmdl_sha256(manifest_json, slab)
@@ -241,9 +243,23 @@ def verify_and_read_kmdl(path: str | Path) -> tuple[dict[str, Any], dict[str, np
     for spec in manifest["tensors"]:
         off = int(spec["byte_offset"])
         blen = int(spec["byte_len"])
+        if off < 0 or blen < 0 or off + blen > len(slab):
+            raise ValueError(
+                f"Tensor '{spec['name']}' slice [{off}:{off + blen}] out of slab bounds ({len(slab)})"
+            )
         if off % KMDL_ALIGNMENT != 0:
             raise ValueError(f"Tensor '{spec['name']}' offset {off} not 64-byte aligned")
-        np_dt = dtype_map[str(spec["dtype"]).lower()]
+        dt_key = str(spec["dtype"]).lower()
+        if dt_key not in dtype_map:
+            raise ValueError(f"Tensor '{spec['name']}' has unsupported dtype '{spec['dtype']}'")
+        np_dt = dtype_map[dt_key]
+        expected_elems = int(np.prod(spec["shape"])) if spec["shape"] else 1
+        if blen != expected_elems * np.dtype(np_dt).itemsize:
+            raise ValueError(
+                f"Tensor '{spec['name']}' byte_len {blen} does not match shape {spec['shape']} ({dt_key})"
+            )
         arr = np.frombuffer(slab[off : off + blen], dtype=np_dt).reshape(spec["shape"]).copy()
+        if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+            raise ValueError(f"Tensor '{spec['name']}' contains non-finite values")
         tensors[spec["name"]] = arr
     return manifest, tensors, actual_sha.hex()

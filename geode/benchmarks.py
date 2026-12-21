@@ -49,7 +49,7 @@ from geode.physics import (
     make_tet_softbody_scene,
     make_vibro_acoustic_scene,
 )
-from geode.train import TrainConfig, train_geode
+from geode.train import TrainConfig, _ensure_safe_cuda_linalg_backend, train_geode
 
 
 @dataclass
@@ -324,9 +324,12 @@ def run_benchmark_suite(
 ) -> dict:
     """Run all GEODE 0002 benchmarks: 14 Forward Nonlinear Suites, Linear PCG, Track 9 Saddle MINRES,
     Track 8 Adaptive RG Scaling, B7 IFT Adjoint, and Track 10 Metriplectic SGS."""
-    geode_solver.to(device).eval()
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        _ensure_safe_cuda_linalg_backend(dev)
+    geode_solver.to(dev).eval()
     if nedo_baseline is not None:
-        nedo_baseline.to(device).eval()
+        nedo_baseline.to(dev).eval()
 
     suite = build_commercial_suite(device=device, scale=scale)
     rows: list[BenchRow] = []
@@ -666,9 +669,12 @@ def run_multi_model_benchmark_suite(
     if not models:
         raise ValueError("run_multi_model_benchmark_suite requires at least one model")
 
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        _ensure_safe_cuda_linalg_backend(dev)
     tier_names = list(models.keys())
     for m in models.values():
-        m.to(device).eval()
+        m.to(dev).eval()
 
     model_info = {
         t: {
