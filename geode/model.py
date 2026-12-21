@@ -60,11 +60,13 @@ from torch import Tensor
 
 from geode.math_utils import robust_scale, safe_unit, so3_exp
 from geode.sheaf import (
+    EDGE_ACOUSTIC_FLUX,
     EDGE_BENDING,
     EDGE_CONTACT,
     EDGE_COUPLING,
     EDGE_ELASTIC,
     EDGE_FSI_COUPLE,
+    EDGE_RADIATIVE_ANISO,
     EDGE_SCALAR_FLUX,
     EDGE_TIMOSHENKO_6DOF,
     FIBER_RIGID_6DOF,
@@ -93,11 +95,34 @@ from geode.spec import (
     GEODE_RG_GAIN_HIDDEN,
     GEODE_RG_GAIN_SCALARS,
     GEODE_SCALE_DELTA_MAX,
+    GEODE_SGS_CLUMPING_MAX,
     GEODE_SGS_OUT_CHANNELS,
     GEODE_SGS_SCALARS,
     GEODE_SPD_OUT_CHANNELS,
     GeodeConfig,
 )
+
+
+def _is_directional_vector_edge(level: AmgLevel, edges: SheafEdgeBatch, dir_norm: Tensor) -> Tensor:
+    """Exact O(3)-equivariant mask for edges with active 3D polar directional splitting (w_par, w_perp).
+
+    Excludes Grade-0 scalar endpoints (lane 0 is an O(3)-invariant scalar, never rotated by R)
+    as well as EDGE_SCALAR_FLUX, EDGE_ACOUSTIC_FLUX, and EDGE_FSI_COUPLE, while enabling full
+    3x3 anisotropic Eddington splitting on Grade-1 polar vector EDGE_RADIATIVE_ANISO edges!
+    """
+    if level.fiber_kind is not None:
+        is_scalar_end = (level.fiber_kind[edges.src] == FIBER_SCALAR_FIELD) | (
+            level.fiber_kind[edges.dst] == FIBER_SCALAR_FIELD
+        )
+    else:
+        is_scalar_end = torch.zeros(edges.num_edges, dtype=torch.bool, device=dir_norm.device)
+    return (
+        (~is_scalar_end)
+        & (edges.edge_kind != EDGE_SCALAR_FLUX)
+        & (edges.edge_kind != EDGE_ACOUSTIC_FLUX)
+        & (edges.edge_kind != EDGE_FSI_COUPLE)
+        & (dir_norm > 0.25)
+    )
 
 
 @dataclass
@@ -607,11 +632,7 @@ def _apply_surrogate_sheaf_op(
 
     if do_aniso and sp_m is None:
         dir_norm = (e_hat * e_hat).sum(dim=-1)
-        is_spatial = (
-            (edges.edge_kind != EDGE_SCALAR_FLUX)
-            & (edges.edge_kind != EDGE_FSI_COUPLE)
-            & (dir_norm > 0.25)
-        )
+        is_spatial = _is_directional_vector_edge(level, edges, dir_norm)
         sp_m = is_spatial.unsqueeze(-1).to(v.dtype)
 
     if (
@@ -759,11 +780,7 @@ def _assemble_coarsest_chol(
 
         e_hat = edges.edge_dir.to(dtype)
         dir_norm = (e_hat * e_hat).sum(dim=-1)
-        is_spatial = (
-            (edges.edge_kind != EDGE_SCALAR_FLUX)
-            & (edges.edge_kind != EDGE_FSI_COUPLE)
-            & (dir_norm > 0.25)
-        )
+        is_spatial = _is_directional_vector_edge(level, edges, dir_norm)
         wp = w_par.to(dtype)
         wt = w_perp.to(dtype)
         wr = w_rot.to(dtype)
@@ -919,11 +936,7 @@ def _assemble_coarsest_chol_batched(
 
         e_hat = edges.edge_dir.to(dtype)
         dir_norm = (e_hat * e_hat).sum(dim=-1)
-        is_spatial = (
-            (edges.edge_kind != EDGE_SCALAR_FLUX)
-            & (edges.edge_kind != EDGE_FSI_COUPLE)
-            & (dir_norm > 0.25)
-        )
+        is_spatial = _is_directional_vector_edge(level, edges, dir_norm)
         wp = w_par.to(dtype)
         wt = w_perp.to(dtype)
         wr = w_rot.to(dtype)
@@ -1558,7 +1571,8 @@ class GeodeSolver(nn.Module):
 
             if self.sgs_flux_head is not None:
                 nn.init.normal_(self.sgs_flux_head[-1].weight, std=0.02)
-                self.sgs_flux_head[-1].bias.copy_(torch.tensor([-2.2, 0.0, -2.5]))
+                # (nu_diss, theta_rev, backscatter_gate, clumping_beta_raw) — Track 10 + Track 19
+                self.sgs_flux_head[-1].bias.copy_(torch.tensor([-2.2, 0.0, -2.5, -1.5]))
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -1628,7 +1642,7 @@ class GeodeSolver(nn.Module):
             else torch.zeros_like(k_norm_f)
         )
 
-        # Strictly residual-free 15-scalar symmetric edge invariants (GEODE_EDGE_SCALARS = 15)
+        # Strictly residual-free 17-scalar symmetric edge invariants (GEODE_EDGE_SCALARS = 17)
         edge_feats = torch.stack(
             [
                 k_norm_f,
@@ -1646,6 +1660,8 @@ class GeodeSolver(nn.Module):
                 (ek == EDGE_SCALAR_FLUX).to(dtype),
                 (ek == EDGE_FSI_COUPLE).to(dtype),
                 (ek == EDGE_TIMOSHENKO_6DOF).to(dtype),
+                (ek == EDGE_RADIATIVE_ANISO).to(dtype),
+                (ek == EDGE_ACOUSTIC_FLUX).to(dtype),
             ],
             dim=-1,
         )
@@ -1941,10 +1957,8 @@ class GeodeSolver(nn.Module):
         if edges_c.num_edges > 0 and self.cfg.use_anisotropic_edge:
             e_hat_c = edges_c.edge_dir
             dir_norm_c = (e_hat_c * e_hat_c).sum(dim=-1)
-            edge_sp_mask: Optional[Tensor] = (
-                (edges_c.edge_kind != EDGE_SCALAR_FLUX)
-                & (edges_c.edge_kind != EDGE_FSI_COUPLE)
-                & (dir_norm_c > 0.25)
+            edge_sp_mask: Optional[Tensor] = _is_directional_vector_edge(
+                level, edges_c, dir_norm_c
             ).unsqueeze(-1).to(dtype)
             has_aniso_spatial = True
         elif edges_c.num_edges > 0:
@@ -2294,7 +2308,25 @@ class GeodeSolver(nn.Module):
         dq_phys = op._project_zero_mean(dq_phys)
         return dq_phys, op, next_state
 
-    def apply_metriplectic_sgs(
+    @staticmethod
+    def non_exponential_gamma_transmittance(sigma_t_ds: Tensor, clumping_beta: Tensor) -> Tensor:
+        """Track 19 — Non-exponential generalized Gamma transmittance for turbulent clumped media:
+
+            T_eff(tau; beta) = (1 + beta * tau)^(-1 / beta)   for beta > 0,
+                             = exp(-tau)                      as beta -> 0+.
+
+        Satisfies Jensen's inequality `exp(-tau) <= T_eff(tau; beta) <= 1`, strict positivity,
+        and exact Beer-Lambert reduction in laminar regions (`clumping_beta == 0`).
+        """
+        tau = sigma_t_ds.clamp_min(0.0)
+        beta = clumping_beta.clamp(0.0, GEODE_SGS_CLUMPING_MAX)
+        is_clumped = beta > 1e-5
+        beta_safe = torch.where(is_clumped, beta, torch.ones_like(beta))
+        t_gamma = torch.exp(-torch.log1p(beta_safe * tau) / beta_safe)
+        t_beer = torch.exp(-tau)
+        return torch.where(is_clumped, t_gamma, t_beer)
+
+    def apply_metriplectic_sgs_with_clumping(
         self,
         u_vel: Tensor,
         edges: SheafEdgeBatch,
@@ -2305,8 +2337,9 @@ class GeodeSolver(nn.Module):
         visc_decay: float = 0.25,
         cascade_fraction: float = 0.65,
         k_wave: Optional[Tensor] = None,
-    ) -> tuple[Tensor, Tensor, dict[str, float]]:
-        """Track 10 — Full Metriplectic / GENERIC (L, M, e_sgs) Wave-Packet SGS Turbulence Closure.
+    ) -> tuple[Tensor, Tensor, Tensor, dict[str, float]]:
+        """Track 10 + Track 19 — Full Metriplectic / GENERIC (L, M, e_sgs) Wave-Packet SGS Closure
+        plus Non-Exponential Optical Clumping predictor `clumping_beta` in `[0, GEODE_SGS_CLUMPING_MAX]`.
 
         Guarantees structurally for ALL finite neural weights theta:
             1. Exact linear momentum conservation: sum_i (u_new[i] - u_vel[i]) == 0 identically.
@@ -2314,8 +2347,9 @@ class GeodeSolver(nn.Module):
                  E_tot(u_new, e_new) = 0.5*||u_new||^2 + sum(e_new) <= 0.5*||u_vel||^2 + sum(e_old)
                AND when `e_sgs is None`, resolved KE alone satisfies ||u_new||^2 <= ||u_vel||^2.
             3. Exact improper-reflection O(3) equivariance (det(R) = -1) across L, M, backscatter,
-               and optional ZeroModel WKB wavevector `k_wave` anisotropy alignment.
-            4. Beale-Kato-Majda (BKM) shear monitor flagging extreme vortex-stretching cores.
+               WKB `k_wave` alignment, and optical `clumping_beta`.
+            4. Exact Beer-Lambert laminar limit: `e_sgs == 0` => `clumping_beta == 0` identically.
+            5. Beale-Kato-Majda (BKM) shear monitor flagging extreme vortex-stretching cores.
         """
         N = u_vel.shape[0]
         dtype = u_vel.dtype
@@ -2328,7 +2362,8 @@ class GeodeSolver(nn.Module):
         e_tot_before = ke_before + e_sgs_before
 
         if edges.num_edges == 0 or self.sgs_flux_head is None or dt <= 0.0:
-            return u_vel, e_old, {
+            zero_beta = torch.zeros(N, dtype=dtype, device=device)
+            return u_vel, e_old, zero_beta, {
                 "ke_before": ke_before,
                 "ke_after": ke_before,
                 "e_sgs_before": e_sgs_before,
@@ -2340,6 +2375,7 @@ class GeodeSolver(nn.Module):
                 "backscatter_ke": 0.0,
                 "max_shear_dt": 0.0,
                 "bkm_triggered": 0.0,
+                "mean_clumping_beta": 0.0,
             }
 
         src = edges.src
@@ -2388,10 +2424,28 @@ class GeodeSolver(nn.Module):
             ],
             dim=-1,
         )
-        raw = self.sgs_flux_head(feats)  # (E, 3)
+        raw = self.sgs_flux_head(feats)  # (E, 4)
 
         nu_diss = F.softplus(raw[:, 0])
         c_raw = nu_diss * shear_dt.clamp(0.0, 10.0)
+
+        # Track 19: Non-exponential optical clumping parameter beta in [0, GEODE_SGS_CLUMPING_MAX].
+        # Exact zero at e_sgs == 0 (laminar flow -> standard Beer-Lambert law).
+        if raw.shape[-1] >= 4:
+            turb_gate = e_mean_norm / (e_mean_norm + 0.05)
+            beta_edge = GEODE_SGS_CLUMPING_MAX * torch.sigmoid(raw[:, 3]) * turb_gate
+            beta_sum = torch.zeros(N, dtype=dtype, device=device)
+            beta_deg = torch.zeros(N, dtype=dtype, device=device)
+            ones_b = torch.ones(edges.num_edges, dtype=dtype, device=device)
+            beta_sum.index_add_(0, src, beta_edge)
+            beta_sum.index_add_(0, dst, beta_edge)
+            beta_deg.index_add_(0, src, ones_b)
+            beta_deg.index_add_(0, dst, ones_b)
+            # Zero out nodes whose own subgrid energy is strictly zero
+            node_turb_mask = (e_old > 0.0).to(dtype)
+            clumping_beta = (beta_sum / beta_deg.clamp_min(1.0)) * node_turb_mask
+        else:
+            clumping_beta = torch.zeros(N, dtype=dtype, device=device)
 
         # Step A — Reversible Gyroscopic Vortex-Tilting Poisson Bracket L = -L^T
         rev_flux_norm = 0.0
@@ -2494,7 +2548,8 @@ class GeodeSolver(nn.Module):
         e_tot_after = ke_after + e_sgs_after
         mom_drift = float(torch.linalg.norm((u_new - u_vel).sum(dim=0)).detach().item())
         max_shear_dt = float(shear_dt.max().detach().item())
-        return u_new, e_new, {
+        mean_clump = float(clumping_beta.mean().detach().item())
+        return u_new, e_new, clumping_beta, {
             "ke_before": ke_before,
             "ke_after": ke_after,
             "e_sgs_before": e_sgs_before,
@@ -2506,7 +2561,34 @@ class GeodeSolver(nn.Module):
             "backscatter_ke": bs_ke_val,
             "max_shear_dt": max_shear_dt,
             "bkm_triggered": 1.0 if max_shear_dt > bkm_limit else 0.0,
+            "mean_clumping_beta": mean_clump,
         }
+
+    def apply_metriplectic_sgs(
+        self,
+        u_vel: Tensor,
+        edges: SheafEdgeBatch,
+        dt: float,
+        voxel_size: float,
+        e_sgs: Optional[Tensor] = None,
+        bkm_limit: float = 0.8,
+        visc_decay: float = 0.25,
+        cascade_fraction: float = 0.65,
+        k_wave: Optional[Tensor] = None,
+    ) -> tuple[Tensor, Tensor, dict[str, float]]:
+        """Track 10 — Metriplectic / GENERIC (L, M, e_sgs) Wave-Packet SGS Turbulence Closure."""
+        u_new, e_new, _beta, stats = self.apply_metriplectic_sgs_with_clumping(
+            u_vel,
+            edges,
+            dt=dt,
+            voxel_size=voxel_size,
+            e_sgs=e_sgs,
+            bkm_limit=bkm_limit,
+            visc_decay=visc_decay,
+            cascade_fraction=cascade_fraction,
+            k_wave=k_wave,
+        )
+        return u_new, e_new, stats
 
     def apply_sgs_flux(
         self,

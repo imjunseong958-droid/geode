@@ -60,11 +60,13 @@ from geode.math_utils import (
 )
 
 from geode.spec import (
+    EDGE_ACOUSTIC_FLUX,
     EDGE_BENDING,
     EDGE_CONTACT,
     EDGE_COUPLING,
     EDGE_ELASTIC,
     EDGE_FSI_COUPLE,
+    EDGE_RADIATIVE_ANISO,
     EDGE_SCALAR_FLUX,
     EDGE_TIMOSHENKO_6DOF,
     FIBER_DEFORMABLE,
@@ -1540,9 +1542,17 @@ def compute_anisotropic_sheaf_edge_tensors(
     )
     e_dir = edges.edge_dir
     e_norm_sq = (e_dir * e_dir).sum(dim=-1)
+    if level.fiber_kind is not None:
+        is_scalar_end = (level.fiber_kind[edges.src] == FIBER_SCALAR_FIELD) | (
+            level.fiber_kind[edges.dst] == FIBER_SCALAR_FIELD
+        )
+    else:
+        is_scalar_end = torch.zeros(E, dtype=torch.bool, device=device)
     has_dir = (
         (e_norm_sq > 1e-10)
+        & (~is_scalar_end)
         & (edges.edge_kind != EDGE_SCALAR_FLUX)
+        & (edges.edge_kind != EDGE_ACOUSTIC_FLUX)
         & (edges.edge_kind != EDGE_FSI_COUPLE)
     )
     e_hat = torch.where(
@@ -2691,7 +2701,15 @@ def build_amg_hierarchy(
     e0 = lvl0.edges
     has_aniso_edges = False
     if e0.num_edges > 0:
-        sp0 = (e0.edge_kind != EDGE_SCALAR_FLUX) & (e0.edge_kind != EDGE_FSI_COUPLE)
+        is_sc0 = (work_graph.fiber_kind[e0.src] == FIBER_SCALAR_FIELD) | (
+            work_graph.fiber_kind[e0.dst] == FIBER_SCALAR_FIELD
+        )
+        sp0 = (
+            (~is_sc0)
+            & (e0.edge_kind != EDGE_SCALAR_FLUX)
+            & (e0.edge_kind != EDGE_ACOUSTIC_FLUX)
+            & (e0.edge_kind != EDGE_FSI_COUPLE)
+        )
         if e0.iso_ratio is None:
             has_aniso_edges = bool(sp0.any().item())
         else:

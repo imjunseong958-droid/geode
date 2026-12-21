@@ -33,10 +33,15 @@ from geode.physics import (
     make_coupled_multiphysics_scene,
     make_fluid_buoyancy_scene,
     make_kirchhoff_bending_shell_scene,
+    make_mesh_sss_scene,
+    make_metriplectic_clumping_fluid_graph,
     make_metriplectic_fluid_graph,
     make_monolithic_fsi_saddle_scene,
     make_mpm_elastoplastic_grid_scene,
     make_multiphase_variable_density_scene,
+    make_multiroom_acoustic_diffusion_scene,
+    make_radiative_vef_cloud_scene,
+    make_rhd_p1_vef_saddle_scene,
     make_rigid_stack_and_fracture_scene,
     make_static_fracture_cantilever_scene,
     make_tet_softbody_scene,
@@ -234,6 +239,39 @@ def build_commercial_suite(
                 device=device,
             ),
         ),
+        (
+            "B15_Volumetric_VEF_Cloud_1e5",
+            make_radiative_vef_cloud_scene(
+                nx=brick_n,
+                ny=brick_n,
+                nz=brick_n,
+                optical_contrast=1.0e5,
+                albedo=0.995,
+                eddington_chi=0.80,
+                device=device,
+            ),
+        ),
+        (
+            "B16_Mesh_SSS_Curved",
+            make_mesh_sss_scene(
+                nu=14 if scale == "fast" else 24,
+                nv=8 if scale == "fast" else 14,
+                mfp_base=0.14,
+                mfp_contrast=10.0,
+                aspect_stretch=3.0,
+                device=device,
+            ),
+        ),
+        (
+            "B17_MultiRoom_Acoustic_Diff",
+            make_multiroom_acoustic_diffusion_scene(
+                nx=6 if scale == "fast" else 10,
+                ny=4 if scale == "fast" else 6,
+                nz=4 if scale == "fast" else 6,
+                wall_transmission=1.0e-3,
+                device=device,
+            ),
+        ),
     ]
 
 
@@ -292,7 +330,7 @@ def run_benchmark_suite(
     for pname, (psc, pst) in pcg_cases:
         pcg_table[pname] = benchmark_linear_pcg(geode_solver, psc, pst, max_iters=pcg_max, tol=pcg_tol)
 
-    # Track 9: Monolithic Added-Mass FSI Saddle-Point MINRES Table
+    # Track 9/20: Monolithic Added-Mass FSI + RHD P1/VEF Saddle-Point MINRES Table
     sad_n = 6 if scale == "paper" else 4
     sad_max = 220 if scale == "paper" else 140
     sad_tol = 1e-5  # FP32 attainable Lanczos accuracy for kappa ~ 1e5 indefinite saddle systems
@@ -302,6 +340,12 @@ def run_benchmark_suite(
             nx=sad_n, ny=sad_n, nz=sad_n, plate_n=3, rho_fluid=ratio, rho_solid=1.0, device=device
         )
         saddle_table[label] = benchmark_saddle_minres(geode_solver, prob, max_iters=sad_max, tol=sad_tol)
+    rhd_prob = make_rhd_p1_vef_saddle_scene(
+        nx=sad_n, ny=sad_n, nz=sad_n, optical_contrast=1.0e4, albedo=0.99, device=device
+    )
+    saddle_table["Saddle_RHD_P1_VEF_1e4"] = benchmark_saddle_minres(
+        geode_solver, rhd_prob, max_iters=sad_max, tol=sad_tol
+    )
 
     # Track 8: Adaptive-RG O(N) Multiscale Depth Scaling Table
     rg_grids = (8, 16, 24) if scale == "paper" else (6, 10, 14)
@@ -346,19 +390,22 @@ def run_benchmark_suite(
         "adjoint_cosine_similarity": round(cos_sim, 6),
     }
 
-    # Track 10: Metriplectic (L, M, e_sgs) Coarse-Fluid SGS Probe
+    # Track 10/19: Metriplectic (L, M, e_sgs, clumping_beta) Coarse-Fluid SGS Probe
     sgs_n = 8 if scale == "paper" else 6
-    u0_sgs, edges_sgs, e0_sgs, u_ref_sgs, _ = make_metriplectic_fluid_graph(
+    u0_sgs, edges_sgs, e0_sgs, u_ref_sgs, _, beta_ref_sgs = make_metriplectic_clumping_fluid_graph(
         nx=sgs_n, ny=sgs_n, nz=sgs_n, voxel_size=0.20, dt=1.0 / 60.0, seed=123, device=device
     )
     t_sgs = time.perf_counter()
     with torch.no_grad():
-        u_pred_sgs, e_pred_sgs, sgs_stats = geode_solver.apply_metriplectic_sgs(
+        u_pred_sgs, e_pred_sgs, beta_pred_sgs, sgs_stats = geode_solver.apply_metriplectic_sgs_with_clumping(
             u0_sgs, edges_sgs, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e0_sgs
         )
     sgs_ms = (time.perf_counter() - t_sgs) * 1e3
     sgs_rel_err = float(
         (torch.linalg.norm(u_pred_sgs - u_ref_sgs) / torch.linalg.norm(u_ref_sgs - u0_sgs).clamp_min(1e-8)).item()
+    )
+    clumping_rel_err = float(
+        (torch.linalg.norm(beta_pred_sgs - beta_ref_sgs) / torch.linalg.norm(beta_ref_sgs).clamp_min(1e-6)).item()
     )
     sgs_report = {
         "coarse_bricks": sgs_n**3,
@@ -370,6 +417,7 @@ def run_benchmark_suite(
         "rev_flux_norm": float(f"{sgs_stats['rev_flux_norm']:.3e}"),
         "backscatter_ke": float(f"{sgs_stats['backscatter_ke']:.3e}"),
         "rel_flux_err": round(sgs_rel_err, 4),
+        "clumping_rel_err": round(clumping_rel_err, 4),
     }
 
     payload = {
@@ -394,7 +442,7 @@ def _build_pcg_cases(
     device: str | torch.device = "cpu",
     scale: str = "fast",
 ) -> list[tuple[str, tuple]]:
-    """Construct the 9 canonical Linear SPD-PCG acceptance scenes."""
+    """Construct the 12 canonical Linear SPD-PCG acceptance scenes (mechanics + radiative VEF + SSS + acoustic)."""
     sc_het, st_het = make_cloth_scene(
         grid_n=16 if scale == "paper" else 8,
         stiffness_mu=1.0e3,
@@ -487,6 +535,38 @@ def _build_pcg_cases(
             "PCG_Static_Cantilever_24" if scale == "paper" else "PCG_Static_Cantilever_12",
             make_static_fracture_cantilever_scene(
                 num_shards=24 if scale == "paper" else 12,
+                device=device,
+            ),
+        ),
+        (
+            "PCG_Radiative_VEF_1e5",
+            make_radiative_vef_cloud_scene(
+                nx=7 if scale == "paper" else 5,
+                ny=7 if scale == "paper" else 5,
+                nz=7 if scale == "paper" else 5,
+                optical_contrast=1.0e5,
+                eddington_chi=0.80,
+                device=device,
+            ),
+        ),
+        (
+            "PCG_Mesh_SSS_Curved",
+            make_mesh_sss_scene(
+                nu=24 if scale == "paper" else 14,
+                nv=14 if scale == "paper" else 8,
+                mfp_base=0.14,
+                mfp_contrast=10.0,
+                aspect_stretch=3.0,
+                device=device,
+            ),
+        ),
+        (
+            "PCG_MultiRoom_Acoustic_Diff",
+            make_multiroom_acoustic_diffusion_scene(
+                nx=8 if scale == "paper" else 6,
+                ny=5 if scale == "paper" else 4,
+                nz=5 if scale == "paper" else 4,
+                wall_transmission=1.0e-3,
                 device=device,
             ),
         ),
@@ -587,15 +667,32 @@ def run_multi_model_benchmark_suite(
             "models": per_tier,
         }
 
-    # 3. Track 9 Saddle-Point MINRES Table (Unpreconditioned, Block-Jacobi, & cached_matvec computed ONCE)
+    # 3. Track 9/20 Saddle-Point MINRES Table (Unpreconditioned, Block-Jacobi, & cached_matvec computed ONCE)
     sad_n = 6 if scale == "paper" else 4
     sad_max = 220 if scale == "paper" else 140
     sad_tol = 1e-5
     saddle_table: dict[str, dict] = {}
-    for label, ratio in (("Saddle_FSI_AddedMass_10x", 10.0), ("Saddle_FSI_AddedMass_100x", 100.0)):
-        prob = make_monolithic_fsi_saddle_scene(
-            nx=sad_n, ny=sad_n, nz=sad_n, plate_n=3, rho_fluid=ratio, rho_solid=1.0, device=device
-        )
+    saddle_specs = [
+        (
+            "Saddle_FSI_AddedMass_10x",
+            make_monolithic_fsi_saddle_scene(
+                nx=sad_n, ny=sad_n, nz=sad_n, plate_n=3, rho_fluid=10.0, rho_solid=1.0, device=device
+            ),
+        ),
+        (
+            "Saddle_FSI_AddedMass_100x",
+            make_monolithic_fsi_saddle_scene(
+                nx=sad_n, ny=sad_n, nz=sad_n, plate_n=3, rho_fluid=100.0, rho_solid=1.0, device=device
+            ),
+        ),
+        (
+            "Saddle_RHD_P1_VEF_1e4",
+            make_rhd_p1_vef_saddle_scene(
+                nx=sad_n, ny=sad_n, nz=sad_n, optical_contrast=1.0e4, albedo=0.99, device=device
+            ),
+        ),
+    ]
+    for label, prob in saddle_specs:
         cached_mv = prob.make_cached_matvec()
         base_s: Optional[dict] = None
         per_tier_s: dict[str, dict] = {}
@@ -709,9 +806,9 @@ def run_multi_model_benchmark_suite(
         "models": ift_models,
     }
 
-    # 6. Track 10 Metriplectic SGS (shared fluid graph across all tiers)
+    # 6. Track 10/19 Metriplectic SGS + Optical Clumping (shared fluid graph across all tiers)
     sgs_n = 8 if scale == "paper" else 6
-    u0_sgs, edges_sgs, e0_sgs, u_ref_sgs, _ = make_metriplectic_fluid_graph(
+    u0_sgs, edges_sgs, e0_sgs, u_ref_sgs, _, beta_ref_sgs = make_metriplectic_clumping_fluid_graph(
         nx=sgs_n, ny=sgs_n, nz=sgs_n, voxel_size=0.20, dt=1.0 / 60.0, seed=123, device=device
     )
     sgs_models: dict[str, dict] = {}
@@ -719,7 +816,7 @@ def run_multi_model_benchmark_suite(
         m = models[t]
         t_sgs = time.perf_counter()
         with torch.no_grad():
-            u_pred_sgs, e_pred_sgs, sgs_stats = m.apply_metriplectic_sgs(
+            u_pred_sgs, e_pred_sgs, beta_pred_sgs, sgs_stats = m.apply_metriplectic_sgs_with_clumping(
                 u0_sgs, edges_sgs, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e0_sgs
             )
         sgs_ms = (time.perf_counter() - t_sgs) * 1e3
@@ -727,6 +824,12 @@ def run_multi_model_benchmark_suite(
             (
                 torch.linalg.norm(u_pred_sgs - u_ref_sgs)
                 / torch.linalg.norm(u_ref_sgs - u0_sgs).clamp_min(1e-8)
+            ).item()
+        )
+        clumping_rel_err = float(
+            (
+                torch.linalg.norm(beta_pred_sgs - beta_ref_sgs)
+                / torch.linalg.norm(beta_ref_sgs).clamp_min(1e-6)
             ).item()
         )
         sgs_models[t] = {
@@ -737,6 +840,7 @@ def run_multi_model_benchmark_suite(
             "rev_flux_norm": float(f"{sgs_stats['rev_flux_norm']:.3e}"),
             "backscatter_ke": float(f"{sgs_stats['backscatter_ke']:.3e}"),
             "rel_flux_err": round(sgs_rel_err, 4),
+            "clumping_rel_err": round(clumping_rel_err, 4),
         }
     sgs_report = {
         "coarse_bricks": sgs_n**3,
@@ -779,11 +883,11 @@ def run_multi_model_benchmark_suite(
 
 
 def format_multi_model_markdown(payload: dict) -> str:
-    """Format multi-tier GEODE 0002 benchmark payload (Nano / Core / Pro) as GitHub Markdown."""
+    """Format multi-tier GEODE 0003 benchmark payload (Nano / Core / Pro) as GitHub Markdown."""
     tiers: list[str] = payload["tiers"]
     lines = [
         "",
-        "### GEODE 0002 Lineup Summary (Shared Classical Baselines)",
+        "### GEODE 0003 Lineup Summary (Shared Classical Baselines)",
         "| Tier | Params | FP16 KB | PCG GMean Iters | PCG GMean vs Jacobi | Saddle GMean Iters | IFT vs Jacobi | SGS Rel Err |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
@@ -800,7 +904,7 @@ def format_multi_model_markdown(payload: dict) -> str:
     lines.extend(
         [
             "",
-            "### Linear SPD-PCG Comparison (CG vs Block-Jacobi vs GEODE 0002 Tiers)",
+            "### Linear SPD-PCG Comparison (CG vs Block-Jacobi vs GEODE 0003 Tiers)",
             f"| Problem | CG | Jacobi | {tier_hdr} |",
             f"|---|---:|---:| {tier_sep} |",
         ]
@@ -851,7 +955,7 @@ def format_multi_model_markdown(payload: dict) -> str:
     lines.extend(
         [
             "",
-            "### 14-Scene Forward Nonlinear Benchmark (L-BFGS vs GEODE 0002 P-LBFGS)",
+            "### 14-Scene Forward Nonlinear Benchmark (L-BFGS vs GEODE 0003 P-LBFGS)",
             f"| Benchmark | L-BFGS ||g~|| | {pl_hdr} |",
             f"|---|---:| {tier_sep} |",
         ]
@@ -890,9 +994,9 @@ def format_multi_model_markdown(payload: dict) -> str:
 
 
 def format_multi_model_ascii(payload: dict) -> str:
-    """Format multi-tier GEODE 0002 benchmark payload as fixed-width ASCII for stdout."""
+    """Format multi-tier GEODE 0003 benchmark payload as fixed-width ASCII for stdout."""
     tiers: list[str] = payload["tiers"]
-    lines = ["=== GEODE 0002 Multi-Tier Benchmark Summary ==="]
+    lines = ["=== GEODE 0003 Multi-Tier Benchmark Summary ==="]
     lines.append(
         f"{'Tier':12s} | {'Params':>7s} | {'KB':>6s} | {'PCG GMean':>9s} | {'vsJac':>6s} | {'Sad GMean':>9s} | {'IFT':>6s} | {'SGS Err':>7s}"
     )
@@ -925,8 +1029,8 @@ def format_multi_model_ascii(payload: dict) -> str:
 
 
 ABLATION_VARIANTS: list[tuple[str, GeodeConfig]] = [
-    ("GEODE 0002 Core (Full)", GeodeConfig.core()),
-    ("GEODE 0002 SPD-Core (T5/T13)", GeodeConfig.spd_core()),
+    ("GEODE 0003 Core (Full)", GeodeConfig.core()),
+    ("GEODE 0003 SPD-Core (T5/T13)", GeodeConfig.spd_core()),
     ("w/o Aniso Tensor Sheaf (T11)", GeodeConfig(use_aniso_tensor_sheaf=False)),
     ("w/o Galerkin Coarse (T12)", GeodeConfig(use_galerkin_coarse=False)),
     ("w/o Mult V-Cycle (T12)", GeodeConfig(use_multiplicative_vcycle=False)),
@@ -951,7 +1055,7 @@ def run_ablation_study(
     accum_steps: int = 4,
     compile_operator: bool = False,
 ) -> list[dict]:
-    """Run the controlled GEODE 0002 ablation study isolating Tracks 1–15 (supports GPU sharding via `variant_indices`)."""
+    """Run the controlled GEODE 0003 ablation study isolating Tracks 1–15 (supports GPU sharding via `variant_indices`)."""
     selected = (
         [ABLATION_VARIANTS[i] for i in variant_indices]
         if variant_indices is not None
@@ -1011,10 +1115,10 @@ def run_ablation_study(
 
 
 def format_markdown_table(payload: dict) -> str:
-    """Format GEODE 0002 benchmark payload as valid GitHub Markdown."""
+    """Format GEODE 0003 benchmark payload as valid GitHub Markdown."""
     lines = [
         "",
-        "### Forward 4D Multiphysics Benchmark (GEODE 0002)",
+        "### Forward 4D Multiphysics Benchmark (GEODE 0003)",
         "| Benchmark | Method | Params | FP16 KB | Iters | Time (ms) | E_final | Whitened g_norm | Pens |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
@@ -1028,8 +1132,8 @@ def format_markdown_table(payload: dict) -> str:
         lines.extend(
             [
                 "",
-                "### Linear SPD-PCG Acceptance Table (CG vs Block-Jacobi vs GEODE 0002)",
-                "| Problem | CG Iters | Jacobi Iters | GEODE 0002 Iters | Lvls | vs Jacobi | vs CG | Build (ms) | Solve (ms) |",
+                "### Linear SPD-PCG Acceptance Table (CG vs Block-Jacobi vs GEODE 0003)",
+                "| Problem | CG Iters | Jacobi Iters | GEODE 0003 Iters | Lvls | vs Jacobi | vs CG | Build (ms) | Solve (ms) |",
                 "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
@@ -1045,7 +1149,7 @@ def format_markdown_table(payload: dict) -> str:
             [
                 "",
                 "### Track 9: Monolithic Added-Mass FSI Saddle-Point MINRES (Shared-Weight 2-Block Schur)",
-                "| Problem | rho_f/rho_s | MINRES | Block-Jacobi | GEODE 0002 Schur | vs Jacobi | vs MINRES |",
+                "| Problem | rho_f/rho_s | MINRES | Block-Jacobi | GEODE 0003 Schur | vs Jacobi | vs MINRES |",
                 "|---|---:|---:|---:|---:|---:|---:|",
             ]
         )
@@ -1060,7 +1164,7 @@ def format_markdown_table(payload: dict) -> str:
             [
                 "",
                 "### Track 8/12: Adaptive-RG Galerkin V-Cycle Depth L(N) Mesh Scaling",
-                "| Grid | Nodes | RG Depth L | Jacobi PCG | GEODE 0002 PCG | vs Jacobi |",
+                "| Grid | Nodes | RG Depth L | Jacobi PCG | GEODE 0003 PCG | vs Jacobi |",
                 "|---|---:|---:|---:|---:|---:|",
             ]
         )
@@ -1075,7 +1179,7 @@ def format_markdown_table(payload: dict) -> str:
     lines.append("")
     lines.append(
         f"**B7 IFT Adjoint Backward Pass**: Jacobi-PCG = `{ift['jacobi_cg_iters']}` iters "
-        f"({ift['jacobi_ms']:.2f} ms) vs **GEODE 0002 SPD-PCG** = `{ift['geode_spd_cg_iters']}` iters "
+        f"({ift['jacobi_ms']:.2f} ms) vs **GEODE 0003 SPD-PCG** = `{ift['geode_spd_cg_iters']}` iters "
         f"({ift['geode_spd_ms']:.2f} ms, **{speedup:.2f}x fewer CG iters**) | "
         f"cosine sim = `{ift['adjoint_cosine_similarity']}`"
     )
@@ -1092,7 +1196,7 @@ def format_markdown_table(payload: dict) -> str:
 
 
 def format_ascii_table(payload: dict) -> str:
-    """Format GEODE 0002 benchmark payload as a crisp fixed-width ASCII table for stdout."""
+    """Format GEODE 0003 benchmark payload as a crisp fixed-width ASCII table for stdout."""
     header = (
         f"{'Benchmark':28s} | {'Method':18s} | {'Params':>7s} | {'KB':>5s} | {'It':>2s} | "
         f"{'Time(ms)':>8s} | {'E_final':>10s} | {'||g~||':>9s} | {'Pen':>3s}"
@@ -1146,7 +1250,7 @@ def format_ascii_table(payload: dict) -> str:
     lines.append(sep)
     lines.append(
         f"B7 IFT Adjoint: Jacobi-PCG = {ift['jacobi_cg_iters']} iters ({ift['jacobi_ms']:.2f} ms) vs "
-        f"GEODE 0002 SPD-PCG = {ift['geode_spd_cg_iters']} iters ({ift['geode_spd_ms']:.2f} ms, "
+        f"GEODE 0003 SPD-PCG = {ift['geode_spd_cg_iters']} iters ({ift['geode_spd_ms']:.2f} ms, "
         f"{speedup:.2f}x fewer CG iters) | cos_sim = {ift['adjoint_cosine_similarity']}"
     )
     return "\n".join(lines)

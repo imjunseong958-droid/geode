@@ -1,4 +1,4 @@
-"""Pure-Python (zero-torch) GEODE 0002 architectural specification — Single Source of Truth.
+"""Pure-Python (zero-torch) GEODE 0003 architectural specification — Single Source of Truth.
 
 Versioning policy: GEODE uses 4-digit zero-padded sequential revisions (`0001`, `0002`, `0003`, ...),
 incremented by `+1` on every model/architecture update and mirrored to Industrial Kerf via
@@ -16,32 +16,34 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 GEODE_MODEL_FAMILY = "geode"
-GEODE_MODEL_GENERATION = 2  # Bump by +1 on every GEODE update (0001 -> 0002 -> 0003 -> ...)
+GEODE_MODEL_GENERATION = 3  # Bump by +1 on every GEODE update (0001 -> 0002 -> 0003 -> ...)
 GEODE_MODEL_VERSION = f"{GEODE_MODEL_GENERATION:04d}"
 GEODE_NONCOMMERCIAL_LICENSE = "PolyForm-Noncommercial-1.0.0"
 
 # Track 15 (GEODE 0002): RG fixed-point bounded perturbation & Tikhonov-Morozov coarsest regularization
+# Track 19 (GEODE 0003): Metriplectic non-exponential Gamma optical clumping ceiling beta_max
 # Single source of truth mirrored to Industrial Kerf (`schema.rs`).
 GEODE_RG_GAIN_DELTA_MAX = 0.25  # gamma_l = exp(delta * tanh(raw)) in [0.7788, 1.2840], exact 1.0 at raw=0
 GEODE_SCALE_DELTA_MAX = 0.35  # scale = exp(delta * tanh(raw)) in [0.7047, 1.4191], exact 1.0 at raw=0
 GEODE_COARSEST_REG_FLOOR = 1.0e-7  # eps_L = floor + span * sigmoid(logit) in [1e-7, 1.01e-5]
 GEODE_COARSEST_REG_SPAN = 1.0e-5
+GEODE_SGS_CLUMPING_MAX = 2.0  # beta_clump in [0, 2.0], exact 0.0 when e_sgs == 0 (Beer-Lambert limit)
 
-# Exact parity-graded O(3)-invariant scalar feature dimensions for GEODE 0002.
+# Exact parity-graded O(3)-invariant scalar feature dimensions for GEODE 0003.
 # Head-1 SPD Preconditioner (`node_enc`, `edge_mlp`, `rg_gain_mlp`) is strictly residual-free (Track 13)!
 GEODE_NODE_SCALARS = 15
-GEODE_EDGE_SCALARS = 15
+GEODE_EDGE_SCALARS = 17  # 8 geometric/spectral invariants + 9 canonical edge kinds (incl. Radiative Aniso & Acoustic Flux)
 GEODE_MOM_SCALARS = 18  # Stage-1 nonlinear step / momentum / DAT r_trunc head (Level 0 only)
 GEODE_RG_GAIN_SCALARS = 4
 GEODE_SGS_SCALARS = 8  # Track 10 + optional ZeroModel WKB wavevector anisotropy alignment
 
-# Output head widths for GEODE 0002 (single active revision).
+# Output head widths for GEODE 0003 (single active revision).
 GEODE_EDGE_OUT_CHANNELS = 4  # (w_par, w_perp, w_rot, w_prol)
 GEODE_SPD_OUT_CHANNELS = 5  # (omega_pol, omega_rot, omega_mass, scale_pol, scale_rot)
 GEODE_MOM_OUT_CHANNELS = 3  # (b1, b2, b3)
-GEODE_SGS_OUT_CHANNELS = 3  # (nu_diss, theta_rev, backscatter_gate)
+GEODE_SGS_OUT_CHANNELS = 4  # (nu_diss, theta_rev, backscatter_gate, clumping_beta_raw) — Track 19
 GEODE_RG_GAIN_HIDDEN = 8
-GEODE_HYPER_LEN = 32  # Fixed packed hyperparameter vector length in .kmdl (GEODE 0002)
+GEODE_HYPER_LEN = 32  # Fixed packed hyperparameter vector length in .kmdl (GEODE 0003)
 
 # Canonical physical stalk kinds (0-cells).
 FIBER_DEFORMABLE = 0
@@ -60,7 +62,9 @@ EDGE_COUPLING = 3
 EDGE_SCALAR_FLUX = 4
 EDGE_FSI_COUPLE = 5
 EDGE_TIMOSHENKO_6DOF = 6
-NUM_EDGE_KINDS = 7
+EDGE_RADIATIVE_ANISO = 7  # Track 16: Anisotropic VEF / Eddington-tensor radiative diffusion & SSS
+EDGE_ACOUSTIC_FLUX = 8    # Track 23: Multi-room 4D acoustic diffusion & impedance boundary flux
+NUM_EDGE_KINDS = 9
 
 # Ordered GPU weight-offset table (`offsets_buf` slots in `geode_mlp.wgsl`).
 # Each tuple is `(rust_const_name, tensor_name_in_kmdl, optional)`.

@@ -7,6 +7,8 @@ from pathlib import Path
 
 from geode.export_rust_mirror import export_rust_mirror, render_rust_schema, render_wgsl_kernels
 from geode.spec import (
+    EDGE_ACOUSTIC_FLUX,
+    EDGE_RADIATIVE_ANISO,
     GEODE_COARSEST_REG_FLOOR,
     GEODE_COARSEST_REG_SPAN,
     GEODE_EDGE_OUT_CHANNELS,
@@ -19,6 +21,7 @@ from geode.spec import (
     GEODE_RG_GAIN_DELTA_MAX,
     GEODE_RG_GAIN_SCALARS,
     GEODE_SCALE_DELTA_MAX,
+    GEODE_SGS_CLUMPING_MAX,
     GEODE_SGS_OUT_CHANNELS,
     GEODE_SGS_SCALARS,
     GEODE_SPD_OUT_CHANNELS,
@@ -28,17 +31,21 @@ from geode.spec import (
 
 
 def test_spec_presets_and_manifest_dict() -> None:
-    assert GEODE_MODEL_GENERATION == 2
-    assert GEODE_MODEL_VERSION == "0002"
+    assert GEODE_MODEL_GENERATION == 3
+    assert GEODE_MODEL_VERSION == "0003"
     assert GEODE_RG_GAIN_DELTA_MAX == 0.25
     assert GEODE_SCALE_DELTA_MAX == 0.35
     assert GEODE_COARSEST_REG_FLOOR == 1.0e-7
     assert GEODE_COARSEST_REG_SPAN == 1.0e-5
+    assert GEODE_SGS_CLUMPING_MAX == 2.0
+    assert GEODE_SGS_OUT_CHANNELS == 4
+    assert EDGE_RADIATIVE_ANISO == 7
+    assert EDGE_ACOUSTIC_FLUX == 8
     for cfg in (GeodeConfig.nano(), GeodeConfig.spd_core(), GeodeConfig.core(), GeodeConfig.pro()):
         d = cfg.to_manifest_dict()
-        assert d["generation"] == GEODE_MODEL_GENERATION == 2
+        assert d["generation"] == GEODE_MODEL_GENERATION == 3
         assert d["node_scalars"] == GEODE_NODE_SCALARS == 15
-        assert d["edge_scalars"] == GEODE_EDGE_SCALARS == 15
+        assert d["edge_scalars"] == GEODE_EDGE_SCALARS == 17
         assert d["mom_scalars"] == GEODE_MOM_SCALARS == 18
         assert d["rg_gain_scalars"] == GEODE_RG_GAIN_SCALARS == 4
         assert d["sgs_scalars"] == GEODE_SGS_SCALARS == 8
@@ -65,6 +72,10 @@ def test_rust_schema_and_wgsl_mirror_consistency(tmp_path: Path) -> None:
     assert f"GEODE_MOM_SCALARS: usize = {GEODE_MOM_SCALARS};" in schema
     assert f"GEODE_SGS_SCALARS: usize = {GEODE_SGS_SCALARS};" in schema
     assert f"GEODE_SPD_OUT_CHANNELS: usize = {GEODE_SPD_OUT_CHANNELS};" in schema
+    assert f"GEODE_SGS_OUT_CHANNELS: usize = {GEODE_SGS_OUT_CHANNELS};" in schema
+    assert f"GEODE_SGS_CLUMPING_MAX: f32 = {GEODE_SGS_CLUMPING_MAX!r};" in schema
+    assert f"GEODE_EDGE_RADIATIVE_ANISO: u8 = {EDGE_RADIATIVE_ANISO};" in schema
+    assert f"GEODE_EDGE_ACOUSTIC_FLUX: u8 = {EDGE_ACOUSTIC_FLUX};" in schema
     assert f"GEODE_HYPER_LEN: usize = {GEODE_HYPER_LEN};" in schema
     assert f"GEODE_RG_GAIN_DELTA_MAX: f32 = {GEODE_RG_GAIN_DELTA_MAX!r};" in schema
     assert f"GEODE_SCALE_DELTA_MAX: f32 = {GEODE_SCALE_DELTA_MAX!r};" in schema
@@ -96,5 +107,6 @@ def test_rust_schema_and_wgsl_mirror_consistency(tmp_path: Path) -> None:
     assert f"e * {GEODE_EDGE_OUT_CHANNELS}u" in wgsl
     assert f"v * {GEODE_SPD_OUT_CHANNELS}u" in wgsl
     assert f"e * {GEODE_SGS_OUT_CHANNELS}u" in wgsl
+    assert "output_buf[out_base + 3u] = r3;" in wgsl
     # Verify torch was not pulled in by spec/export_rust_mirror when absent
     assert importlib.util.find_spec("geode.spec") is not None

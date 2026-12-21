@@ -585,18 +585,18 @@ def test_falsification_adversarial_extreme_regimes(tmp_path: Path):
     dq_ipc, _, _ = solver.propose_step(g_ipc, h_ipc, grad_ipc)
     assert torch.isfinite(dq_ipc).all()
 
-    # 3. FP32 -> FP16 .kmdl export roundtrip & quantization stability (GEODE 0002)
-    out_file = tmp_path / "geode_0002_core.kmdl"
+    # 3. FP32 -> FP16 .kmdl export roundtrip & quantization stability (GEODE 0003)
+    out_file = tmp_path / "geode_0003_core.kmdl"
     info = export_geode_to_kmdl(solver, out_file, dtype="f16")
     assert info["total_bytes"] < 48_000  # strictly < 48 KB (and well under 64 KB limit!)
     manifest, tensors, sha = verify_and_read_kmdl(out_file)
     assert sha == info["sha256"]
     assert manifest["family"] == "geode"
     assert manifest["architecture"] == "geode"
-    assert manifest["version"] == "0002"
+    assert manifest["version"] == "0003"
     assert manifest["config"]["hidden_node"] == 64
     assert manifest["config"]["max_levels"] == 8
-    assert manifest["metadata"]["generation"] == "0002"
+    assert manifest["metadata"]["generation"] == "0003"
     assert manifest["max_storage_buffers"] <= 8
     assert tensors["geode_hyper"].shape == (32,)
 
@@ -934,9 +934,9 @@ def test_track10_metriplectic_sgs_conservation_total_energy_backscatter_and_o3()
     with torch.no_grad():
         for p in solver.parameters():
             p.normal_(0.0, 1.8)
-        # Ensure strong nonzero reversible + backscatter channels under wild weights
+        # Ensure strong nonzero reversible + backscatter + optical clumping channels under wild weights
         assert solver.sgs_flux_head is not None
-        solver.sgs_flux_head[-1].bias.copy_(torch.tensor([0.5, 1.2, 1.5], dtype=torch.float64))
+        solver.sgs_flux_head[-1].bias.copy_(torch.tensor([0.5, 1.2, 1.5, 0.8], dtype=torch.float64))
 
     u_new, e_new, stats = solver.apply_metriplectic_sgs(
         u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0
@@ -1892,9 +1892,9 @@ def test_multi_tier_cotraining_and_kaggle_runtime(tmp_path):
         assert len(hists[tier]["val_gmean_iters"]) == 2
         assert all(math.isfinite(x) for x in hists[tier]["loss"])
         kmdl_p = tmp_path / f"geode_{tier}.kmdl"
-        export_geode_to_kmdl(model, kmdl_p, model_id=f"kerf.geode.{tier}", version="0002", dtype="f16")
+        export_geode_to_kmdl(model, kmdl_p, model_id=f"kerf.geode.{tier}", version="0003", dtype="f16")
         manifest, _, _ = verify_and_read_kmdl(kmdl_p)
-        assert manifest["version"] == "0002"
+        assert manifest["version"] == "0003"
 
 
 def test_multi_model_benchmark_suite_shared_baselines(tmp_path):
@@ -1918,8 +1918,8 @@ def test_multi_model_benchmark_suite_shared_baselines(tmp_path):
     assert "Nano" in payload["summary"] and "Core" in payload["summary"]
     md = format_multi_model_markdown(payload)
     asc = format_multi_model_ascii(payload)
-    assert "GEODE 0002 Lineup Summary" in md and "VanillaNeDO" not in md
-    assert "GEODE 0002 Multi-Tier Benchmark Summary" in asc
+    assert "GEODE 0003 Lineup Summary" in md and "VanillaNeDO" not in md
+    assert "GEODE 0003 Multi-Tier Benchmark Summary" in asc
 
 
 def test_cholesky_solve_safe_exactness_and_no_cholesky_solve_call(monkeypatch):
@@ -2093,3 +2093,191 @@ def test_compiled_kernels_per_signature_exactness_and_zero_recompile_limit():
     assert not any("recompile_limit" in k or "recompile limit" in k.lower() for k in unimpl), (
         f"Unexpected Dynamo recompile_limit hit: {unimpl}"
     )
+
+
+def test_geode_0003_radiative_vef_sss_and_acoustic_o3_spd_invariants():
+    """GEODE 0003 Tracks 16, 18, 20 & 23 theorem checks:
+    1. Grade-0 EDGE_RADIATIVE_ANISO (VEF cloud), curved Mesh SSS, and EDGE_ACOUSTIC_FLUX (multi-room
+       acoustic diffusion) produce strictly symmetric positive-definite V-cycle preconditioners under
+       wild random weights AND preserve exact improper O(3) invariance (det(R) = -1)!
+    2. Grade-1 polar EDGE_RADIATIVE_ANISO (RHD P1/VEF flux primal block) preserves exact improper
+       O(3) equivariance with full 3x3 directional anisotropy, and Track 20 RHD saddle-point MINRES
+       converges cleanly.
+    """
+    from geode.physics import (
+        make_mesh_sss_scene,
+        make_multiroom_acoustic_diffusion_scene,
+        make_radiative_vef_cloud_scene,
+        make_rhd_p1_vef_saddle_scene,
+    )
+    from geode.spec import EDGE_ACOUSTIC_FLUX, EDGE_RADIATIVE_ANISO
+
+    torch.manual_seed(303)
+    solver = GeodeSolver(GeodeConfig.core()).double()
+    with torch.no_grad():
+        for p in solver.parameters():
+            p.normal_(0.0, 0.8)
+
+    R_imp = _random_orthogonal(307, proper=False, dtype=torch.float64)
+
+    # 1. Grade-0 Radiative VEF, Curved Mesh SSS, and Multi-Room Acoustic Diffusion
+    cases = [
+        ("vef", make_radiative_vef_cloud_scene(nx=4, ny=4, nz=4, optical_contrast=1e5, eddington_chi=0.85, dtype=torch.float64), EDGE_RADIATIVE_ANISO),
+        ("sss", make_mesh_sss_scene(nu=10, nv=6, mfp_base=0.14, mfp_contrast=10.0, dtype=torch.float64), EDGE_RADIATIVE_ANISO),
+        ("acoustic", make_multiroom_acoustic_diffusion_scene(nx=4, ny=3, nz=3, wall_transmission=1e-3, dtype=torch.float64), EDGE_ACOUSTIC_FLUX),
+    ]
+    for label, (sc, st), expected_kind in cases:
+        g = sc.build_sheaf_graph(st)
+        assert (g.edges.edge_kind == expected_kind).all(), f"{label} expected edge_kind {expected_kind}"
+        h = build_amg_hierarchy(g, num_levels=3, use_aniso_tensor_sheaf=True, use_galerkin_coarse=True)
+        op, _, _ = solver.build_operator(g, h)
+
+        # Strict symmetry & positive definiteness on active Grade-0 lane
+        lane = sc.lane_mask(torch.float64)
+        u = torch.randn((g.num_nodes, 3), dtype=torch.float64) * lane
+        v = torch.randn((g.num_nodes, 3), dtype=torch.float64) * lane
+        Mu = op.apply_physical(u)
+        Mv = op.apply_physical(v)
+        sym_err = abs(float((u * Mv).sum().item() - (v * Mu).sum().item())) / max(
+            abs(float((u * Mv).sum().item())), 1e-12
+        )
+        assert sym_err < 1e-11, f"{label} operator not symmetric: {sym_err}"
+        assert float((u * Mu).sum().item()) > 0.0, f"{label} operator not SPD"
+
+        # Exact improper O(3) invariance (Grade-0 scalar field is invariant under rotating positions/edge_dirs)
+        g_rot = SheafGraph(
+            num_nodes=g.num_nodes,
+            fiber_kind=g.fiber_kind,
+            free_mask=g.free_mask,
+            D_phys=g.D_phys,
+            stiff_ratio=g.stiff_ratio,
+            edges=SheafEdgeBatch(
+                src=g.edges.src,
+                dst=g.edges.dst,
+                stiffness=g.edges.stiffness,
+                rest_len=g.edges.rest_len,
+                edge_dir=g.edges.edge_dir @ R_imp.T,
+                strain=g.edges.strain,
+                edge_kind=g.edges.edge_kind,
+                iso_ratio=g.edges.iso_ratio,
+                edge_aniso=g.edges.edge_aniso,
+            ),
+            D_mass=g.D_mass,
+            D_ext=g.D_ext,
+            node_pos=(g.node_pos @ R_imp.T) if g.node_pos is not None else None,
+            nullspace_zero_mean=g.nullspace_zero_mean,
+        )
+        h_rot = build_amg_hierarchy(g_rot, num_levels=3, use_aniso_tensor_sheaf=True, use_galerkin_coarse=True)
+        op_rot, _, _ = solver.build_operator(g_rot, h_rot)
+        Mu_rot = op_rot.apply_physical(u)
+        assert torch.allclose(Mu_rot, Mu, rtol=1e-7, atol=1e-9), f"{label} Grade-0 O(3) invariance failed"
+
+    # 2. Track 20 RHD P1/VEF Saddle-Point: Grade-1 polar O(3) equivariance + MINRES convergence
+    rhd = make_rhd_p1_vef_saddle_scene(nx=4, ny=4, nz=4, optical_contrast=1e4, albedo=0.99, dtype=torch.float64)
+    assert (rhd.primal_graph.edges.edge_kind == EDGE_RADIATIVE_ANISO).all()
+    assert (rhd.dual_graph.edges.edge_kind == EDGE_RADIATIVE_ANISO).all()
+
+    gp = rhd.primal_graph
+    hp = build_amg_hierarchy(gp, num_levels=3, use_aniso_tensor_sheaf=True, use_galerkin_coarse=True)
+    opp, _, _ = solver.build_operator(gp, hp)
+    fp = torch.randn((gp.num_nodes, 3), dtype=torch.float64) * rhd.lane_u()
+    Mfp = opp.apply_physical(fp)
+
+    gp_rot = SheafGraph(
+        num_nodes=gp.num_nodes,
+        fiber_kind=gp.fiber_kind,
+        free_mask=gp.free_mask,
+        D_phys=R_imp @ gp.D_phys @ R_imp.T,
+        stiff_ratio=gp.stiff_ratio,
+        edges=SheafEdgeBatch(
+            src=gp.edges.src,
+            dst=gp.edges.dst,
+            stiffness=gp.edges.stiffness,
+            rest_len=gp.edges.rest_len,
+            edge_dir=gp.edges.edge_dir @ R_imp.T,
+            strain=gp.edges.strain,
+            edge_kind=gp.edges.edge_kind,
+            iso_ratio=gp.edges.iso_ratio,
+            edge_aniso=gp.edges.edge_aniso,
+        ),
+        D_mass=(R_imp @ gp.D_mass @ R_imp.T) if gp.D_mass is not None else None,
+        D_ext=(R_imp @ gp.D_ext @ R_imp.T) if gp.D_ext is not None else None,
+        node_pos=(gp.node_pos @ R_imp.T) if gp.node_pos is not None else None,
+    )
+    hp_rot = build_amg_hierarchy(gp_rot, num_levels=3, use_aniso_tensor_sheaf=True, use_galerkin_coarse=True)
+    opp_rot, _, _ = solver.build_operator(gp_rot, hp_rot)
+    Mfp_rot = opp_rot.apply_physical(fp @ R_imp.T)
+    assert torch.allclose(Mfp_rot, Mfp @ R_imp.T, rtol=1e-7, atol=1e-9), "RHD Grade-1 O(3) equivariance failed"
+
+    # Fresh clean solver MINRES check on RHD saddle-point
+    clean_solver = GeodeSolver(GeodeConfig.nano()).double()
+    res = benchmark_saddle_minres(clean_solver, rhd, max_iters=140, tol=1e-6)
+    b_norm = math.sqrt(float((rhd.f_rhs * rhd.f_rhs).sum().item() + (rhd.g_rhs * rhd.g_rhs).sum().item()))
+    assert res["geode_res"] <= 2e-6 * b_norm
+
+
+def test_geode_0003_track19_metriplectic_clumping_and_non_exponential_transmittance():
+    """Track 19 theorem checks:
+    1. clumping_beta lies strictly in [0, GEODE_SGS_CLUMPING_MAX].
+    2. Exact Beer-Lambert laminar limit: e_sgs == 0 => clumping_beta == 0 and T_gamma == exp(-tau).
+    3. Exact Jensen's inequality: beta > 0 and tau > 0 => T_gamma(tau, beta) > exp(-tau).
+    4. Exact improper O(3) invariance (det(R) = -1) of per-cell clumping_beta!
+    """
+    from geode.physics import make_metriplectic_clumping_fluid_graph
+    from geode.spec import GEODE_SGS_CLUMPING_MAX
+
+    torch.manual_seed(1919)
+    u0, edges, e_sgs0, _, _, beta_ref = make_metriplectic_clumping_fluid_graph(
+        nx=4, ny=4, nz=4, dtype=torch.float64
+    )
+    assert (beta_ref >= 0.0).all() and (beta_ref <= GEODE_SGS_CLUMPING_MAX + 1e-12).all()
+
+    solver = GeodeSolver(GeodeConfig.core()).double()
+    with torch.no_grad():
+        for p in solver.parameters():
+            p.normal_(0.0, 1.2)
+        assert solver.sgs_flux_head is not None
+        solver.sgs_flux_head[-1].bias.copy_(torch.tensor([0.3, 0.8, 0.6, 0.9], dtype=torch.float64))
+
+    u_new, e_new, beta, stats = solver.apply_metriplectic_sgs_with_clumping(
+        u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0
+    )
+    assert stats["momentum_drift"] < 1e-12
+    assert stats["e_tot_after"] <= stats["e_tot_before"] + 1e-12
+    assert (e_new >= -1e-12).all()
+    assert (beta >= 0.0).all() and (beta <= GEODE_SGS_CLUMPING_MAX + 1e-12).all()
+    assert float(beta.max().item()) > 1e-4
+
+    # Laminar limit: e_sgs == 0 => clumping_beta == 0 everywhere
+    _, _, beta_lam, _ = solver.apply_metriplectic_sgs_with_clumping(
+        u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=torch.zeros_like(e_sgs0)
+    )
+    assert torch.allclose(beta_lam, torch.zeros_like(beta_lam), atol=1e-15)
+
+    # Gamma transmittance exact Beer-Lambert limit & strict Jensen's inequality (clumping increases transmittance)
+    tau = torch.tensor([0.0, 0.25, 1.0, 5.0, 20.0], dtype=torch.float64)
+    t_beer = torch.exp(-tau)
+    t_lam = GeodeSolver.non_exponential_gamma_transmittance(tau, torch.zeros_like(tau))
+    assert torch.allclose(t_lam, t_beer, rtol=1e-12, atol=1e-12)
+    t_clumped = GeodeSolver.non_exponential_gamma_transmittance(tau, torch.full_like(tau, 0.75))
+    assert (t_clumped[1:] > t_beer[1:]).all() and (t_clumped <= 1.0 + 1e-12).all() and (t_clumped > 0.0).all()
+
+    # Exact improper O(3) invariance for clumping_beta
+    R_imp = _random_orthogonal(193, proper=False, dtype=torch.float64)
+    rot_edges = SheafEdgeBatch(
+        src=edges.src,
+        dst=edges.dst,
+        stiffness=edges.stiffness,
+        rest_len=edges.rest_len,
+        edge_dir=edges.edge_dir @ R_imp.T,
+        strain=edges.strain,
+        edge_kind=edges.edge_kind,
+        iso_ratio=edges.iso_ratio,
+    )
+    u_rot, e_rot, beta_rot, _ = solver.apply_metriplectic_sgs_with_clumping(
+        u0 @ R_imp.T, rot_edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0
+    )
+    assert torch.allclose(u_rot, u_new @ R_imp.T, rtol=1e-8, atol=1e-9)
+    assert torch.allclose(e_rot, e_new, rtol=1e-8, atol=1e-9)
+    assert torch.allclose(beta_rot, beta, rtol=1e-8, atol=1e-9)
+

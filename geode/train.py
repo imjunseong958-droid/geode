@@ -59,10 +59,15 @@ from geode.physics import (
     make_coupled_multiphysics_scene,
     make_fluid_buoyancy_scene,
     make_kirchhoff_bending_shell_scene,
+    make_mesh_sss_scene,
+    make_metriplectic_clumping_fluid_graph,
     make_metriplectic_fluid_graph,
     make_monolithic_fsi_saddle_scene,
     make_mpm_elastoplastic_grid_scene,
     make_multiphase_variable_density_scene,
+    make_multiroom_acoustic_diffusion_scene,
+    make_radiative_vef_cloud_scene,
+    make_rhd_p1_vef_saddle_scene,
     make_rigid_stack_and_fracture_scene,
     make_static_fracture_cantilever_scene,
     make_tet_softbody_scene,
@@ -172,8 +177,11 @@ def _sample_procedural_scene(
                 "rod",
                 "fluid_brick",
                 "multiphase_1000x",
+                "radiative_vef",
+                "mesh_sss",
+                "acoustic_multiroom",
             ],
-            weights=[0.20, 0.18, 0.14, 0.14, 0.10, 0.12, 0.12],
+            weights=[0.17, 0.14, 0.11, 0.11, 0.08, 0.09, 0.09, 0.08, 0.07, 0.06],
         )[0]
     elif stage == 1:
         domain = rng.choices(
@@ -190,8 +198,11 @@ def _sample_procedural_scene(
                 "multiphase_1000x",
                 "mpm_elastoplastic",
                 "vibro_acoustic",
+                "radiative_vef",
+                "mesh_sss",
+                "acoustic_multiroom",
             ],
-            weights=[0.12, 0.08, 0.08, 0.09, 0.09, 0.06, 0.08, 0.07, 0.09, 0.08, 0.09, 0.07],
+            weights=[0.10, 0.06, 0.06, 0.07, 0.07, 0.05, 0.07, 0.06, 0.07, 0.07, 0.07, 0.05, 0.08, 0.06, 0.06],
         )[0]
     else:
         domain = rng.choices(
@@ -210,8 +221,11 @@ def _sample_procedural_scene(
                 "multiphase_1000x",
                 "mpm_elastoplastic",
                 "vibro_acoustic",
+                "radiative_vef",
+                "mesh_sss",
+                "acoustic_multiroom",
             ],
-            weights=[0.09, 0.06, 0.06, 0.08, 0.07, 0.06, 0.08, 0.08, 0.09, 0.05, 0.07, 0.07, 0.08, 0.06],
+            weights=[0.07, 0.05, 0.05, 0.06, 0.06, 0.05, 0.06, 0.06, 0.07, 0.04, 0.06, 0.06, 0.06, 0.05, 0.08, 0.06, 0.06],
         )[0]
 
     stiff_exp = rng.uniform(0.0, 5.0)
@@ -395,6 +409,47 @@ def _sample_procedural_scene(
             seed=rng.randint(0, 100_000),
             device=device,
         )
+    elif domain == "radiative_vef":
+        bn = rng.choice([5, 6] if is_cuda else [4, 5])
+        scene, state = make_radiative_vef_cloud_scene(
+            nx=bn,
+            ny=bn,
+            nz=bn,
+            optical_contrast=10.0 ** rng.uniform(2.0, 6.0),
+            albedo=1.0 - 10.0 ** rng.uniform(-4.0, -0.5),
+            eddington_chi=rng.uniform(0.34, 0.92),
+            absorption_regime=10.0 ** rng.uniform(-2.0, 2.0),
+            dt=dt,
+            seed=rng.randint(0, 100_000),
+            device=device,
+        )
+    elif domain == "mesh_sss":
+        nu = rng.choice([12, 16, 20] if is_cuda else [10, 12])
+        nv = rng.choice([8, 10] if is_cuda else [6, 8])
+        scene, state = make_mesh_sss_scene(
+            nu=nu,
+            nv=nv,
+            mfp_base=10.0 ** rng.uniform(-1.8, -0.4),
+            mfp_contrast=10.0 ** rng.uniform(0.5, 2.0),
+            aspect_stretch=rng.uniform(1.0, 4.0),
+            dt=dt,
+            seed=rng.randint(0, 100_000),
+            device=device,
+        )
+    elif domain == "acoustic_multiroom":
+        nx_a = rng.choice([6, 8] if is_cuda else [6])
+        nyz_a = rng.choice([4, 5] if is_cuda else [4])
+        scene, state = make_multiroom_acoustic_diffusion_scene(
+            nx=nx_a,
+            ny=nyz_a,
+            nz=nyz_a,
+            wall_transmission=10.0 ** rng.uniform(-4.0, -1.5),
+            air_absorption=10.0 ** rng.uniform(-3.0, -1.0),
+            wall_absorption=rng.uniform(0.03, 0.45),
+            dt=dt,
+            seed=rng.randint(0, 100_000),
+            device=device,
+        )
     else:  # coupled
         scene, state = make_coupled_multiphysics_scene(
             cloth_n=rng.choice([5, 6, 8] if is_cuda else [4, 6]),
@@ -410,6 +465,9 @@ def _sample_procedural_scene(
         "fluid_brick_fsi",
         "multiphase_1000x",
         "vibro_acoustic",
+        "radiative_vef",
+        "mesh_sss",
+        "acoustic_multiroom",
     ):
         free = scene.free_mask & (
             ~(
@@ -1253,20 +1311,31 @@ def _sample_saddle_entry(
     rng: random.Random,
     device: torch.device,
 ) -> _SaddlePoolEntry:
-    """Build one randomized Track 9 Saddle-Point problem + AMG hierarchies for persistent pooling."""
+    """Build one randomized Track 9/20 Saddle-Point problem (FSI or RHD P1/VEF) + AMG hierarchies."""
     bn = rng.choice([4, 5] if device.type == "cuda" else [4])
-    prob = make_monolithic_fsi_saddle_scene(
-        nx=bn,
-        ny=bn,
-        nz=bn,
-        plate_n=3,
-        rho_fluid=10.0 ** rng.uniform(0.5, 2.5),
-        rho_solid=1.0,
-        density_contrast=10.0 ** rng.uniform(0.0, 3.0),
-        with_rubble=rng.random() < 0.7,
-        seed=rng.randint(0, 100_000),
-        device=device,
-    )
+    if rng.random() < 0.35:
+        prob = make_rhd_p1_vef_saddle_scene(
+            nx=bn,
+            ny=bn,
+            nz=bn,
+            optical_contrast=10.0 ** rng.uniform(2.0, 4.5),
+            albedo=rng.uniform(0.95, 0.995),
+            seed=rng.randint(0, 100_000),
+            device=device,
+        )
+    else:
+        prob = make_monolithic_fsi_saddle_scene(
+            nx=bn,
+            ny=bn,
+            nz=bn,
+            plate_n=3,
+            rho_fluid=10.0 ** rng.uniform(0.5, 2.5),
+            rho_solid=1.0,
+            density_contrast=10.0 ** rng.uniform(0.0, 3.0),
+            with_rubble=rng.random() < 0.7,
+            seed=rng.randint(0, 100_000),
+            device=device,
+        )
     h_kw = dict(
         num_levels=scfg.num_levels,
         use_6dof_coarse=scfg.use_6dof_coarse,
@@ -1301,7 +1370,7 @@ def _saddle_schur_loss(
     pcg_unroll_iters: int = 3,
     cached_entry: Optional[_SaddlePoolEntry] = None,
 ) -> Tensor:
-    """Track 9 self-supervised Monolithic FSI Saddle-Point Schur loss."""
+    """Track 9/20 self-supervised Monolithic FSI + RHD P1/VEF Saddle-Point Schur loss."""
     entry = cached_entry if cached_entry is not None else _sample_saddle_entry(solver.cfg, rng, device)
     prob = entry.problem
     p_hier = entry.primal_hier
@@ -1348,15 +1417,15 @@ def _sgs_flux_loss(
     rng: random.Random,
     device: torch.device,
 ) -> Tensor:
-    """Track 10 self-supervised Metriplectic (L, M, e_sgs) conservative flux SGS loss."""
+    """Track 10/19 self-supervised Metriplectic (L, M, e_sgs, clumping_beta) conservative flux SGS loss."""
     if solver.sgs_flux_head is None:
         return torch.zeros((), device=device)
     bn = rng.choice([4, 5, 6] if device.type == "cuda" else [4])
     if solver.cfg.use_metriplectic_sgs:
-        u0, edges, e_sgs0, u_target, e_target = make_metriplectic_fluid_graph(
+        u0, edges, e_sgs0, u_target, e_target, beta_target = make_metriplectic_clumping_fluid_graph(
             nx=bn, ny=bn, nz=bn, voxel_size=0.20, dt=1.0 / 60.0, seed=rng.randint(0, 100_000), device=device
         )
-        u_pred, e_pred, _ = solver.apply_metriplectic_sgs(
+        u_pred, e_pred, beta_pred, _ = solver.apply_metriplectic_sgs_with_clumping(
             u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0
         )
         du_ref = u_target - u0
@@ -1365,7 +1434,9 @@ def _sgs_flux_loss(
         u_loss = ((du_pred - du_ref) ** 2).sum() / u_scale
         e_scale = (e_target * e_target).sum().clamp_min(1e-8)
         e_loss = ((e_pred - e_target) ** 2).sum() / e_scale
-        return u_loss + 0.25 * e_loss
+        b_scale = (beta_target * beta_target).sum().clamp_min(1e-6)
+        b_loss = ((beta_pred - beta_target) ** 2).sum() / b_scale
+        return u_loss + 0.25 * e_loss + 0.25 * b_loss
 
     u0, edges, u_target = make_coarse_fluid_velocity_graph(
         nx=bn, ny=bn, nz=bn, voxel_size=0.20, seed=rng.randint(0, 100_000), device=device
@@ -1425,7 +1496,7 @@ def _build_validation_suite(
     list[tuple[str, UnifiedScene, UnifiedState, SheafGraph, AmgHierarchy, Tensor, Tensor, Optional[tuple[Tensor, Tensor]]]],
     list[tuple[str, SaddlePointProblem, AmgHierarchy, AmgHierarchy, Tensor, Tensor, Tensor, Tensor, Optional[tuple[Tensor, Tensor]]]],
 ]:
-    """Fixed deterministic multi-domain validation suite (pre-built graphs, AMG hierarchies, & FP64 Hessians)."""
+    """Fixed deterministic multi-domain validation suite (mechanics + radiative VEF + SSS + acoustic + RHD)."""
     raw_pcg: list[tuple[str, UnifiedScene, UnifiedState]] = [
         (
             "cloth_100k",
@@ -1449,6 +1520,22 @@ def _build_validation_suite(
             "multiphase_1000x",
             *make_multiphase_variable_density_scene(nx=5, ny=5, nz=5, seed=77, device=device),
         ),
+        (
+            "radiative_vef_1e5",
+            *make_radiative_vef_cloud_scene(
+                nx=5, ny=5, nz=5, optical_contrast=1.0e5, eddington_chi=0.80, seed=77, device=device
+            ),
+        ),
+        (
+            "mesh_sss_curved",
+            *make_mesh_sss_scene(nu=14, nv=8, mfp_base=0.14, mfp_contrast=10.0, seed=77, device=device),
+        ),
+        (
+            "acoustic_multiroom",
+            *make_multiroom_acoustic_diffusion_scene(
+                nx=6, ny=4, nz=4, wall_transmission=1.0e-3, seed=77, device=device
+            ),
+        ),
     ]
     pcg_cases: list[
         tuple[str, UnifiedScene, UnifiedState, SheafGraph, AmgHierarchy, Tensor, Tensor, Optional[tuple[Tensor, Tensor]]]
@@ -1469,31 +1556,44 @@ def _build_validation_suite(
         h64 = _precompute_val_hessian64(sc, st_det, lane, tikhonov=1e-6) if precompute_hessians else None
         pcg_cases.append((name, sc, st_det, graph, hier, rhs.detach(), lane, h64))
 
-    prob = make_monolithic_fsi_saddle_scene(
-        nx=4, ny=4, nz=4, plate_n=3, rho_fluid=100.0, rho_solid=1.0, seed=77, device=device
-    )
-    p_hier = _build_solver_hierarchy(solver, prob.primal_graph)
-    d_hier = _build_solver_hierarchy(solver, prob.dual_graph)
-    lane_u = prob.lane_u()
-    lane_p = prob.lane_p()
-    h64_a = (
-        _precompute_val_hessian64(prob.primal_scene, prob.primal_state, lane_u, tikhonov=prob.tikhonov)
-        if precompute_hessians
-        else None
-    )
-    saddle_cases = [
+    raw_saddles = [
         (
             "saddle_fsi_100x",
-            prob,
-            p_hier,
-            d_hier,
-            (prob.f_rhs * lane_u).detach(),
-            (prob.g_rhs * lane_p).detach(),
-            lane_u,
-            lane_p,
-            h64_a,
-        )
+            make_monolithic_fsi_saddle_scene(
+                nx=4, ny=4, nz=4, plate_n=3, rho_fluid=100.0, rho_solid=1.0, seed=77, device=device
+            ),
+        ),
+        (
+            "saddle_rhd_vef",
+            make_rhd_p1_vef_saddle_scene(
+                nx=4, ny=4, nz=4, optical_contrast=1.0e4, albedo=0.99, seed=77, device=device
+            ),
+        ),
     ]
+    saddle_cases = []
+    for sname, prob in raw_saddles:
+        p_hier = _build_solver_hierarchy(solver, prob.primal_graph)
+        d_hier = _build_solver_hierarchy(solver, prob.dual_graph)
+        lane_u = prob.lane_u()
+        lane_p = prob.lane_p()
+        h64_a = (
+            _precompute_val_hessian64(prob.primal_scene, prob.primal_state, lane_u, tikhonov=prob.tikhonov)
+            if precompute_hessians
+            else None
+        )
+        saddle_cases.append(
+            (
+                sname,
+                prob,
+                p_hier,
+                d_hier,
+                (prob.f_rhs * lane_u).detach(),
+                (prob.g_rhs * lane_p).detach(),
+                lane_u,
+                lane_p,
+                h64_a,
+            )
+        )
     return pcg_cases, saddle_cases
 
 
@@ -1987,10 +2087,24 @@ def _eval_sgs_on_sample(
     sgs_sample: tuple,
     device: torch.device,
 ) -> Tensor:
-    """Evaluate Track 10 Metriplectic SGS loss for one solver on a pre-generated shared fluid graph."""
+    """Evaluate Track 10/19 Metriplectic SGS + Optical Clumping loss on a shared fluid graph."""
     if solver.sgs_flux_head is None:
         return torch.zeros((), device=device)
     if solver.cfg.use_metriplectic_sgs:
+        if len(sgs_sample) == 6:
+            u0, edges, e_sgs0, u_target, e_target, beta_target = sgs_sample
+            u_pred, e_pred, beta_pred, _ = solver.apply_metriplectic_sgs_with_clumping(
+                u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0
+            )
+            du_ref = u_target - u0
+            du_pred = u_pred - u0
+            u_scale = (du_ref * du_ref).sum().clamp_min(1e-8)
+            u_loss = ((du_pred - du_ref) ** 2).sum() / u_scale
+            e_scale = (e_target * e_target).sum().clamp_min(1e-8)
+            e_loss = ((e_pred - e_target) ** 2).sum() / e_scale
+            b_scale = (beta_target * beta_target).sum().clamp_min(1e-6)
+            b_loss = ((beta_pred - beta_target) ** 2).sum() / b_scale
+            return u_loss + 0.25 * e_loss + 0.25 * b_loss
         u0, edges, e_sgs0, u_target, e_target = sgs_sample
         u_pred, e_pred, _ = solver.apply_metriplectic_sgs(
             u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0
@@ -2002,7 +2116,7 @@ def _eval_sgs_on_sample(
         e_scale = (e_target * e_target).sum().clamp_min(1e-8)
         e_loss = ((e_pred - e_target) ** 2).sum() / e_scale
         return u_loss + 0.25 * e_loss
-    u0, edges, _, u_target, _ = sgs_sample
+    u0, edges, _, u_target, *_ = sgs_sample
     u_pred, _ = solver.apply_sgs_flux(u0, edges, dt=1.0 / 60.0, voxel_size=0.20)
     du_ref = u_target - u0
     du_pred = u_pred - u0
@@ -2014,9 +2128,9 @@ def train_geode_multi_tier(
     solvers: dict[str, GeodeSolver],
     cfg: Optional[TrainConfig] = None,
 ) -> dict[str, dict[str, list[float]]]:
-    """Co-train multiple GEODE 0002 tiers (e.g. `{'core': core, 'nano': nano}` on cuda:1) sharing ONE
+    """Co-train multiple GEODE 0003 tiers (e.g. `{'core': core, 'nano': nano}` on cuda:1) sharing ONE
     procedural scene pool, AMG hierarchy cache, Disjoint-Union Super-Graph, energy Hessian AD graph,
-    initial probe HVPs, Saddle-Point pool, Metriplectic SGS targets, and FP64 validation suite.
+    initial probe HVPs, Saddle-Point pool, Metriplectic SGS+Clumping targets, and FP64 validation suite.
 
     Each tier maintains strictly independent weights, Stage-1 rollouts, optimizers, LR schedules,
     and fixed-validation best-checkpoint selection while amortizing >90% of CPU/physics overhead!
@@ -2186,7 +2300,7 @@ def train_geode_multi_tier(
                             )
                         )
 
-            # 3. Prepare SHARED Track 9 Saddle-Point contexts ONCE on step % 4 == 0
+            # 3. Prepare SHARED Track 9/20 Saddle-Point contexts ONCE on step % 4 == 0
             sad_ctxs: Optional[tuple[_SuperGraphSpectralContext, _SuperGraphSpectralContext]] = None
             sad_iters = min(cfg.pcg_unroll_iters, 4)
             if cfg.lambda_saddle > 0.0 and (step % 4 == 0):
@@ -2218,13 +2332,13 @@ def train_geode_multi_tier(
                     ),
                 )
 
-            # 4. Prepare SHARED Track 10 Metriplectic SGS fluid graph ONCE on step % 2 == 0
+            # 4. Prepare SHARED Track 10/19 Metriplectic SGS+Clumping fluid graph ONCE on step % 2 == 0
             sgs_sample: Optional[tuple] = None
             if cfg.lambda_sgs > 0.0 and (step % 2 == 0) and any(
                 solvers[t].sgs_flux_head is not None for t in tier_names
             ):
                 bn = rng.choice([4, 5, 6] if device.type == "cuda" else [4])
-                sgs_sample = make_metriplectic_fluid_graph(
+                sgs_sample = make_metriplectic_clumping_fluid_graph(
                     nx=bn, ny=bn, nz=bn, voxel_size=0.20, dt=1.0 / 60.0, seed=rng.randint(0, 100_000), device=device
                 )
 

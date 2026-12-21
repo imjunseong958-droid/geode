@@ -16,11 +16,13 @@ import argparse
 from pathlib import Path
 
 from geode.spec import (
+    EDGE_ACOUSTIC_FLUX,
     EDGE_BENDING,
     EDGE_CONTACT,
     EDGE_COUPLING,
     EDGE_ELASTIC,
     EDGE_FSI_COUPLE,
+    EDGE_RADIATIVE_ANISO,
     EDGE_SCALAR_FLUX,
     EDGE_TIMOSHENKO_6DOF,
     FIBER_DEFORMABLE,
@@ -45,6 +47,7 @@ from geode.spec import (
     GEODE_RG_GAIN_HIDDEN,
     GEODE_RG_GAIN_SCALARS,
     GEODE_SCALE_DELTA_MAX,
+    GEODE_SGS_CLUMPING_MAX,
     GEODE_SGS_OUT_CHANNELS,
     GEODE_SGS_SCALARS,
     GEODE_SPD_OUT_CHANNELS,
@@ -143,6 +146,7 @@ pub const GEODE_RG_GAIN_DELTA_MAX: f32 = {_rust_val(GEODE_RG_GAIN_DELTA_MAX)};
 pub const GEODE_SCALE_DELTA_MAX: f32 = {_rust_val(GEODE_SCALE_DELTA_MAX)};
 pub const GEODE_COARSEST_REG_FLOOR: f64 = {_rust_val(GEODE_COARSEST_REG_FLOOR)};
 pub const GEODE_COARSEST_REG_SPAN: f64 = {_rust_val(GEODE_COARSEST_REG_SPAN)};
+pub const GEODE_SGS_CLUMPING_MAX: f32 = {_rust_val(GEODE_SGS_CLUMPING_MAX)};
 
 pub const GEODE_FIBER_DEFORMABLE: u8 = {FIBER_DEFORMABLE};
 pub const GEODE_FIBER_RIGID_LINEAR: u8 = {FIBER_RIGID_LIN};
@@ -158,6 +162,8 @@ pub const GEODE_EDGE_COUPLING: u8 = {EDGE_COUPLING};
 pub const GEODE_EDGE_SCALAR_FLUX: u8 = {EDGE_SCALAR_FLUX};
 pub const GEODE_EDGE_FSI_COUPLE: u8 = {EDGE_FSI_COUPLE};
 pub const GEODE_EDGE_TIMOSHENKO_6DOF: u8 = {EDGE_TIMOSHENKO_6DOF};
+pub const GEODE_EDGE_RADIATIVE_ANISO: u8 = {EDGE_RADIATIVE_ANISO};
+pub const GEODE_EDGE_ACOUSTIC_FLUX: u8 = {EDGE_ACOUSTIC_FLUX};
 
 // Named GPU weight-slab offset slots (kept in lockstep with `geode_mlp.wgsl`).
 pub const GPU_TENSOR_SLOT_COUNT: usize = {len(GPU_TENSOR_SLOTS)};
@@ -651,7 +657,7 @@ fn geode_mom_heads(
     }}
 }}
 
-// Pass 8: Track 10 Metriplectic SGS head ({GEODE_SGS_SCALARS} -> H_sgs SiLU -> {GEODE_SGS_OUT_CHANNELS} raw outputs)
+// Pass 8: Track 10/19 Metriplectic SGS + Optical Clumping head ({GEODE_SGS_SCALARS} -> H_sgs SiLU -> {GEODE_SGS_OUT_CHANNELS} raw outputs)
 @compute @workgroup_size(64)
 fn geode_sgs_edge_coeffs(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -671,6 +677,7 @@ fn geode_sgs_edge_coeffs(
     var r0 = weights_slab[b1_off];
     var r1 = weights_slab[b1_off + 1u];
     var r2 = weights_slab[b1_off + 2u];
+    var r3 = weights_slab[b1_off + 3u];
     for (var c = 0u; c < h_sgs; c = c + 1u) {{
         let row = w0_off + c * {GEODE_SGS_SCALARS}u;
         var z = weights_slab[b0_off + c];
@@ -681,11 +688,13 @@ fn geode_sgs_edge_coeffs(
         r0 += weights_slab[w1_off + c] * h;
         r1 += weights_slab[w1_off + h_sgs + c] * h;
         r2 += weights_slab[w1_off + 2u * h_sgs + c] * h;
+        r3 += weights_slab[w1_off + 3u * h_sgs + c] * h;
     }}
     let out_base = e * {GEODE_SGS_OUT_CHANNELS}u;
     output_buf[out_base] = r0;
     output_buf[out_base + 1u] = r1;
     output_buf[out_base + 2u] = r2;
+    output_buf[out_base + 3u] = r3;
 }}
 """
 

@@ -186,7 +186,8 @@ def export_geode_to_kmdl(
                 f"res_free={int(cfg.use_residual_free_spd)},native6dof={int(cfg.use_native_6dof_gauge)},"
                 f"wrot={int(cfg.use_anisotropic_rot_weight)},rg={int(cfg.adaptive_levels)},"
                 f"rgmlp={int(cfg.use_continuous_rg_gain)},schur=1,metriplectic={int(cfg.use_metriplectic_sgs)},"
-                f"gamblet={int(cfg.use_smoothed_prolongation)},sgs={int(cfg.use_sgs_flux_head)}"
+                f"gamblet={int(cfg.use_smoothed_prolongation)},sgs={int(cfg.use_sgs_flux_head)},"
+                f"radiative_aniso=1,acoustic_flux=1,clumping=1"
             ),
         },
     }

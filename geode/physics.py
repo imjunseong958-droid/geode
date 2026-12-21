@@ -25,11 +25,13 @@ from torch import Tensor
 
 from geode.math_utils import safe_unit, skew, so3_exp, so3_log
 from geode.sheaf import (
+    EDGE_ACOUSTIC_FLUX,
     EDGE_BENDING,
     EDGE_CONTACT,
     EDGE_COUPLING,
     EDGE_ELASTIC,
     EDGE_FSI_COUPLE,
+    EDGE_RADIATIVE_ANISO,
     EDGE_SCALAR_FLUX,
     EDGE_TIMOSHENKO_6DOF,
     FIBER_DEFORMABLE,
@@ -178,9 +180,12 @@ class UnifiedScene:
     scalar_edges: Optional[Tensor] = None  # (Es, 2) int64 neighbor brick pairs
     scalar_edge_cond: Optional[Tensor] = None  # (Es,) float conductance (rho^{-1} A / h, kappa, c^2)
     scalar_edge_len: Optional[Tensor] = None  # (Es,) float spacing h_e
-    scalar_diag_mass: Optional[Tensor] = None  # (Ns,) float Helmholtz/thermal mass (0 => pure Poisson)
-    scalar_rhs: Optional[Tensor] = None  # (Ns,) float divergence / acoustic source RHS
+    scalar_diag_mass: Optional[Tensor] = None  # (Ns,) float Helmholtz/thermal/absorption mass (0 => pure Poisson)
+    scalar_rhs: Optional[Tensor] = None  # (Ns,) float divergence / radiative / acoustic source RHS
     scalar_zero_mean: bool = False  # True for closed Neumann fluid domain (constant pressure nullspace)
+    scalar_edge_kind: Optional[Tensor] = None  # (Es,) optional edge_kind override (EDGE_RADIATIVE_ANISO / EDGE_ACOUSTIC_FLUX)
+    scalar_edge_aniso: Optional[Tensor] = None  # (Es,) optional O(3)-invariant Eddington/aperture anisotropy in [0, 1]
+    scalar_edge_iso: Optional[Tensor] = None  # (Es,) optional O(3)-invariant isotropy ratio in [0, 1]
     fsi_links: Optional[Tensor] = None  # (Ef, 2) int64 [scalar_node, solid_node]
     fsi_normals: Optional[Tensor] = None  # (Ef, 3) float unit normal n_e
     fsi_k: Optional[Tensor] = None  # (Ef,) float normal-flux coupling stiffness
@@ -1267,6 +1272,21 @@ class UnifiedScene:
                     if self.scalar_edge_len is not None
                     else torch.ones_like(ce)
                 )
+                kind_se = (
+                    self.scalar_edge_kind
+                    if self.scalar_edge_kind is not None
+                    else torch.full_like(su, EDGE_SCALAR_FLUX)
+                )
+                iso_se = (
+                    self.scalar_edge_iso
+                    if self.scalar_edge_iso is not None
+                    else torch.full_like(ce, 1.0)
+                )
+                aniso_se = (
+                    self.scalar_edge_aniso
+                    if self.scalar_edge_aniso is not None
+                    else torch.zeros_like(ce)
+                )
                 j_sc = e0_outer.unsqueeze(0).expand(n_se, 3, 3).clone()
                 src_list.append(su)
                 dst_list.append(sv)
@@ -1274,10 +1294,10 @@ class UnifiedScene:
                 l_list.append(len_se)
                 dir_list.append(torch.zeros((n_se, 3), dtype=dtype, device=device))
                 strain_list.append(torch.zeros_like(ce))
-                kind_list.append(torch.full_like(su, EDGE_SCALAR_FLUX))
-                iso_list.append(torch.full_like(ce, 1.0))
+                kind_list.append(kind_se)
+                iso_list.append(iso_se)
                 k_rot_list.append(torch.zeros_like(ce))
-                aniso_list.append(torch.zeros_like(ce))
+                aniso_list.append(aniso_se)
                 mid_list.append(None)
                 j_src_list.append(j_sc)
                 j_dst_list.append(j_sc)
@@ -3419,4 +3439,569 @@ def make_metriplectic_fluid_graph(
     deduct = (dk_actual / e_mid.sum().clamp_min(1e-18)).clamp(0.0, 1.0)
     e_sgs_target = (e_mid * (1.0 - deduct)).clamp_min(0.0)
     return u0, edges, e_sgs0, u_target, e_sgs_target
+
+
+def make_metriplectic_clumping_fluid_graph(
+    nx: int = 5,
+    ny: int = 5,
+    nz: int = 5,
+    voxel_size: float = 0.20,
+    dt: float = 1.0 / 60.0,
+    seed: int = 0,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[Tensor, SheafEdgeBatch, Tensor, Tensor, Tensor, Tensor]:
+    """Track 19 Benchmark: Metriplectic (L, M, e_sgs) + Non-Exponential Gamma Optical Clumping target.
+
+    Extends `make_metriplectic_fluid_graph` with a physically grounded subgrid density clumping
+    reference `beta_target = Var(rho) / mean(rho)^2` calibrated from turbulent intensity
+    `e_sgs / u_scale^2` and shear intermittency (strictly 0 when `e_sgs == 0`, capped below 2.0).
+    """
+    u0, edges, e_sgs0, u_target, e_sgs_target = make_metriplectic_fluid_graph(
+        nx=nx, ny=ny, nz=nz, voxel_size=voxel_size, dt=dt, seed=seed, device=device, dtype=dtype
+    )
+    N = u0.shape[0]
+    src, dst = edges.src, edges.dst
+    du = u0[dst] - u0[src]
+    du_n = torch.linalg.norm(du, dim=-1)
+    u_rms = torch.sqrt((u0 * u0).sum(dim=-1).mean().clamp_min(1e-8))
+    u_sq = (u_rms * u_rms).clamp_min(1e-8)
+
+    # Local turbulent intensity r_e = e_mean / u_rms^2 + shear intermittency -> Gamma clumping beta
+    e_mean = 0.5 * (e_sgs0[src] + e_sgs0[dst]) / u_sq
+    du_hat, _ = safe_unit(du, eps=1e-12)
+    div_al = (du_hat * edges.edge_dir).sum(dim=-1).abs().clamp(0.0, 1.0)
+    shear_al = torch.sqrt((1.0 - div_al * div_al).clamp_min(0.0))
+    # Subgrid density variance grows with turbulent energy reservoir and transverse shear filaments
+    beta_edge_ref = (1.6 * (e_mean / (e_mean + 0.05)) * (0.45 + 0.55 * shear_al)).clamp(0.0, 1.95)
+    beta_sum = torch.zeros(N, dtype=dtype, device=u0.device)
+    deg = torch.zeros(N, dtype=dtype, device=u0.device)
+    ones_e = torch.ones(edges.num_edges, dtype=dtype, device=u0.device)
+    beta_sum.index_add_(0, src, beta_edge_ref)
+    beta_sum.index_add_(0, dst, beta_edge_ref)
+    deg.index_add_(0, src, ones_e)
+    deg.index_add_(0, dst, ones_e)
+    beta_target = (beta_sum / deg.clamp_min(1.0)) * (e_sgs0 > 0.0).to(dtype)
+    return u0, edges, e_sgs0, u_target, e_sgs_target, beta_target
+
+
+def make_radiative_vef_cloud_scene(
+    nx: int = 6,
+    ny: int = 6,
+    nz: int = 6,
+    optical_contrast: float = 1.0e5,
+    albedo: float = 0.985,
+    eddington_chi: float = 0.78,
+    absorption_regime: float = 1.0,
+    dt: float = 1.0 / 60.0,
+    seed: int = 0,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[UnifiedScene, UnifiedState]:
+    """Track 16 & 20 Benchmark: 3D Heterogeneous Cloud-Vacuum Radiative VEF / RC-DSA Reaction-Diffusion.
+
+    Models `(-div(D_VEF grad) + sigma_a) J = Q` with:
+      - `10^4..10^6x` cloud-to-vacuum extinction contrast,
+      - Anisotropic M1 Eddington tensor `E = ((1 - chi)/2) I + ((3*chi - 1)/2) f_hat f_hat^T`,
+      - Exact 3D Marshak vacuum boundary conductance (`alpha_3 = 0.5`),
+      - Reaction-diffusion ratio spanning pure scattering (`varpi -> 1`) to strong absorption.
+    Uses `EDGE_RADIATIVE_ANISO` with O(3)-invariant Eddington alignment features.
+    """
+    g_rng = torch.Generator().manual_seed(seed)
+    h = 1.0 / float(max(nx, ny, nz))
+    cell_vol = h * h * h
+    N = nx * ny * nz
+    alpha_3d = 0.5
+    chi = max(1.0 / 3.0, min(0.96, float(eddington_chi)))
+
+    # Random unit beam axis f_hat (exact O(3)-invariant when rotated with geometry)
+    f_raw = torch.randn(3, generator=g_rng, dtype=torch.float64)
+    f_hat = f_raw / f_raw.norm().clamp_min(1e-8)
+    lam_par = chi
+    lam_perp = 0.5 * (1.0 - chi)
+    iso_ratio_val = lam_perp / max(lam_par, 1e-6)
+
+    def cid(ix: int, iy: int, iz: int) -> int:
+        return ix + nx * (iy + ny * iz)
+
+    coords: list[list[float]] = []
+    sigma_t_list: list[float] = []
+    sigma_a_list: list[float] = []
+    rhs_list: list[float] = []
+
+    st_cloud = 60.0
+    st_vac = st_cloud / max(optical_contrast, 10.0)
+    void_floor = 1.0 / (max(nx, ny, nz) * h)
+
+    for iz in range(nz):
+        for iy in range(ny):
+            for ix in range(nx):
+                x = (ix + 0.5) * h - 0.5
+                y = (iy + 0.5) * h - 0.5
+                z = (iz + 0.5) * h - 0.5
+                coords.append([x, y, z])
+                r = math.sqrt((x / 0.34) ** 2 + ((y - 0.04) / 0.28) ** 2 + (z / 0.32) ** 2)
+                if r < 1.0:
+                    st = st_cloud * (0.35 + 0.65 * (1.0 - r * r))
+                    w_loc = min(0.9999, max(0.05, albedo))
+                else:
+                    st = st_vac
+                    w_loc = 0.5
+                sa = st * (1.0 - w_loc) * max(absorption_regime, 1e-4)
+                sigma_t_list.append(st)
+                sigma_a_list.append(sa)
+                # Hot glowing core + top-lit cloud boundary source
+                rf = math.sqrt(x * x + (y + 0.14) ** 2 + z * z)
+                q = (12.0 if rf < 0.14 else 0.0) + (2.5 if (r < 1.0 and y > 0.06) else 0.05)
+                rhs_list.append(q * cell_vol)
+
+    # Precompute per-axis Eddington directional projection e_a^T E e_a (strictly O(3)-invariant!)
+    axes = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    axis_e_proj = [
+        lam_perp + (lam_par - lam_perp) * float(f_hat[a].item() ** 2) for a in range(3)
+    ]
+    axis_aniso = [
+        (axis_e_proj[a] - lam_perp) / max(lam_par - lam_perp, 1e-6) for a in range(3)
+    ]
+
+    diag_mass = [sa * cell_vol for sa in sigma_a_list]
+    edge_pairs: list[list[int]] = []
+    edge_cond: list[float] = []
+    edge_len: list[float] = []
+    edge_iso: list[float] = []
+    edge_aniso: list[float] = []
+
+    def bnd_cond(d_val: float) -> float:
+        if d_val <= 1e-18:
+            return 0.0
+        return alpha_3d * h * h / (1.0 + alpha_3d * h / (2.0 * d_val))
+
+    for iz in range(nz):
+        for iy in range(ny):
+            for ix in range(nx):
+                u = cid(ix, iy, iz)
+                st0 = max(sigma_t_list[u], void_floor)
+                c_xyz = (ix, iy, iz)
+                dims = (nx, ny, nz)
+                for a, (dx_s, dy_s, dz_s) in enumerate(axes):
+                    d0 = axis_e_proj[a] / st0
+                    if c_xyz[a] == 0:
+                        diag_mass[u] += bnd_cond(d0)
+                    if c_xyz[a] + 1 < dims[a]:
+                        v = cid(ix + dx_s, iy + dy_s, iz + dz_s)
+                        st1 = max(sigma_t_list[v], void_floor)
+                        d1 = axis_e_proj[a] / st1
+                        w = (2.0 * d0 * d1 / max(d0 + d1, 1e-18)) * h
+                        edge_pairs.append([u, v])
+                        edge_cond.append(w)
+                        edge_len.append(h)
+                        edge_iso.append(iso_ratio_val)
+                        edge_aniso.append(axis_aniso[a])
+                    else:
+                        diag_mass[u] += bnd_cond(d0)
+
+    scalar_nodes = torch.arange(N, dtype=torch.long, device=device)
+    x0 = torch.zeros((N, 3), dtype=dtype, device=device)
+    R = torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(N, 3, 3).clone()
+    pos_t = torch.tensor(coords, dtype=dtype, device=device)
+    noise = 0.15 * torch.randn(N, generator=g_rng, dtype=dtype).to(device) * cell_vol
+    rhs_t = torch.tensor(rhs_list, dtype=dtype, device=device) + noise.abs()
+
+    scene = UnifiedScene(
+        num_nodes=N,
+        fiber_kind=torch.full((N,), FIBER_SCALAR_FIELD, dtype=torch.long, device=device),
+        free_mask=torch.ones(N, dtype=torch.bool, device=device),
+        mass=torch.zeros(N, dtype=dtype, device=device),
+        inertia_body=torch.zeros((N, 3), dtype=dtype, device=device),
+        x_tilde=x0.clone(),
+        R_tilde=R.clone(),
+        dt=dt,
+        gravity=torch.zeros(3, dtype=dtype, device=device),
+        scalar_nodes=scalar_nodes,
+        scalar_pos=pos_t,
+        scalar_edges=torch.tensor(edge_pairs, dtype=torch.long, device=device),
+        scalar_edge_cond=torch.tensor(edge_cond, dtype=dtype, device=device),
+        scalar_edge_len=torch.tensor(edge_len, dtype=dtype, device=device),
+        scalar_diag_mass=torch.tensor(diag_mass, dtype=dtype, device=device),
+        scalar_rhs=rhs_t,
+        scalar_zero_mean=False,
+        scalar_edge_kind=torch.full((len(edge_pairs),), EDGE_RADIATIVE_ANISO, dtype=torch.long, device=device),
+        scalar_edge_iso=torch.tensor(edge_iso, dtype=dtype, device=device),
+        scalar_edge_aniso=torch.tensor(edge_aniso, dtype=dtype, device=device),
+    )
+    state = UnifiedState(x=x0, x_prev=x0.clone(), R=R, R_prev=R.clone())
+    return scene, state
+
+
+def make_mesh_sss_scene(
+    nu: int = 16,
+    nv: int = 10,
+    mfp_base: float = 0.14,
+    mfp_contrast: float = 10.0,
+    aspect_stretch: float = 3.0,
+    dt: float = 1.0 / 60.0,
+    seed: int = 0,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[UnifiedScene, UnifiedState]:
+    """Track 20 Benchmark: 3D Curved High-Aspect-Ratio Mesh Screened-Poisson Subsurface Scattering.
+
+    Mirrors `kerf-sim/src/accel/transport/sss.rs::build_mesh_screened_poisson`:
+      `(M + L_cot(ell^2)) J = M E_in`
+    with non-negative clamped cotangent weights, spatially heterogeneous mean-free-path contrast,
+    and `EDGE_RADIATIVE_ANISO` edge metadata.
+    """
+    g_rng = torch.Generator().manual_seed(seed)
+    N = nu * nv
+
+    def vid(u: int, v: int) -> int:
+        return (u % nu) * nv + (v % nv)
+
+    v_list: list[list[float]] = []
+    mfp_list: list[float] = []
+    e_in_list: list[float] = []
+    for u in range(nu):
+        phi = u * (2.0 * math.pi / nu)
+        for v in range(nv):
+            th = v * (2.0 * math.pi / nv)
+            rr = 0.8 + 0.24 * math.cos(th)
+            x = rr * math.cos(phi) * aspect_stretch
+            y = 0.24 * math.sin(th)
+            z = rr * math.sin(phi)
+            v_list.append([x, y, z])
+            scale = math.sqrt(max(mfp_contrast, 1.0)) if abs(phi - 1.4) < 0.85 else (1.0 / math.sqrt(max(mfp_contrast, 1.0)))
+            mfp_list.append(mfp_base * scale)
+            ldot = max(0.0, 0.55 * math.cos(th) * math.cos(phi) + 0.75 * math.sin(th) + 0.35 * math.cos(th) * math.sin(phi))
+            e_in_list.append(0.1 + 3.0 * ldot)
+
+    area = [0.0] * N
+    edge_geo: dict[tuple[int, int], float] = {}
+    for u in range(nu):
+        for v in range(nv):
+            a, b, c, d = vid(u, v), vid(u + 1, v), vid(u + 1, v + 1), vid(u, v + 1)
+            for ia, ib, ic in ((a, b, c), (a, c, d)):
+                pa, pb, pc = v_list[ia], v_list[ib], v_list[ic]
+                ab = (pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2])
+                ac = (pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2])
+                cx_ = ab[1] * ac[2] - ab[2] * ac[1]
+                cy_ = ab[2] * ac[0] - ab[0] * ac[2]
+                cz_ = ab[0] * ac[1] - ab[1] * ac[0]
+                t_area = 0.5 * math.sqrt(cx_ * cx_ + cy_ * cy_ + cz_ * cz_)
+                if t_area <= 1e-12:
+                    continue
+                for idx_v in (ia, ib, ic):
+                    area[idx_v] += t_area / 3.0
+                for eu, ev, opp in ((ia, ib, ic), (ib, ic, ia), (ic, ia, ib)):
+                    po = v_list[opp]
+                    e1 = (v_list[eu][0] - po[0], v_list[eu][1] - po[1], v_list[eu][2] - po[2])
+                    e2 = (v_list[ev][0] - po[0], v_list[ev][1] - po[1], v_list[ev][2] - po[2])
+                    dot12 = e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]
+                    crx = e1[1] * e2[2] - e1[2] * e2[1]
+                    cry = e1[2] * e2[0] - e1[0] * e2[2]
+                    crz = e1[0] * e2[1] - e1[1] * e2[0]
+                    sin_t = max(math.sqrt(crx * crx + cry * cry + crz * crz), 1e-12)
+                    cot = max(0.05, dot12 / sin_t)
+                    key = (eu, ev) if eu < ev else (ev, eu)
+                    edge_geo[key] = edge_geo.get(key, 0.0) + 0.5 * cot
+
+    edge_pairs: list[list[int]] = []
+    edge_cond: list[float] = []
+    edge_len: list[float] = []
+    edge_iso: list[float] = []
+    edge_aniso: list[float] = []
+    for (eu, ev), gw in edge_geo.items():
+        d0 = mfp_list[eu] ** 2
+        d1 = mfp_list[ev] ** 2
+        w = (2.0 * d0 * d1 / max(d0 + d1, 1e-18)) * gw
+        dv = (v_list[ev][0] - v_list[eu][0], v_list[ev][1] - v_list[eu][1], v_list[ev][2] - v_list[eu][2])
+        elen = max(math.sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]), 1e-5)
+        edge_pairs.append([eu, ev])
+        edge_cond.append(w)
+        edge_len.append(elen)
+        edge_iso.append(1.0 / max(aspect_stretch, 1.0))
+        edge_aniso.append(min(1.0, abs(d0 - d1) / max(d0 + d1, 1e-12)))
+
+    diag_mass = [max(a, 1e-6) for a in area]
+    rhs_list = [diag_mass[i] * e_in_list[i] for i in range(N)]
+    noise = 0.1 * torch.randn(N, generator=g_rng, dtype=dtype).to(device) * float(sum(diag_mass) / N)
+
+    scalar_nodes = torch.arange(N, dtype=torch.long, device=device)
+    x0 = torch.zeros((N, 3), dtype=dtype, device=device)
+    R = torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(N, 3, 3).clone()
+    pos_t = torch.tensor(v_list, dtype=dtype, device=device)
+
+    scene = UnifiedScene(
+        num_nodes=N,
+        fiber_kind=torch.full((N,), FIBER_SCALAR_FIELD, dtype=torch.long, device=device),
+        free_mask=torch.ones(N, dtype=torch.bool, device=device),
+        mass=torch.zeros(N, dtype=dtype, device=device),
+        inertia_body=torch.zeros((N, 3), dtype=dtype, device=device),
+        x_tilde=x0.clone(),
+        R_tilde=R.clone(),
+        dt=dt,
+        gravity=torch.zeros(3, dtype=dtype, device=device),
+        scalar_nodes=scalar_nodes,
+        scalar_pos=pos_t,
+        scalar_edges=torch.tensor(edge_pairs, dtype=torch.long, device=device),
+        scalar_edge_cond=torch.tensor(edge_cond, dtype=dtype, device=device),
+        scalar_edge_len=torch.tensor(edge_len, dtype=dtype, device=device),
+        scalar_diag_mass=torch.tensor(diag_mass, dtype=dtype, device=device),
+        scalar_rhs=torch.tensor(rhs_list, dtype=dtype, device=device) + noise.abs(),
+        scalar_zero_mean=False,
+        scalar_edge_kind=torch.full((len(edge_pairs),), EDGE_RADIATIVE_ANISO, dtype=torch.long, device=device),
+        scalar_edge_iso=torch.tensor(edge_iso, dtype=dtype, device=device),
+        scalar_edge_aniso=torch.tensor(edge_aniso, dtype=dtype, device=device),
+    )
+    state = UnifiedState(x=x0, x_prev=x0.clone(), R=R, R_prev=R.clone())
+    return scene, state
+
+
+def make_rhd_p1_vef_saddle_scene(
+    nx: int = 4,
+    ny: int = 4,
+    nz: int = 4,
+    optical_contrast: float = 1.0e3,
+    albedo: float = 0.99,
+    dt: float = 1.0 / 60.0,
+    seed: int = 0,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> SaddlePointProblem:
+    """Track 18 Benchmark: 2-Block P1 / Variable Eddington Factor (F, J) Radiation Saddle-Point System.
+
+    Constructs the exact symmetric indefinite mixed radiative transfer system:
+        [ A_F   B^T ] [ F ]   [ 0 ]
+        [ B    -C_J ] [ J ] = [ Q ]
+    where:
+      - Primal `F` (Grade-1 polar R^3, `FIBER_DEFORMABLE`) carries optical resistance `sigma_t^{tr}`
+        plus slight H(div)-consistent flux smoothing,
+      - Dual `J` (Grade-0 scalar R, `FIBER_SCALAR_FIELD`) carries absorption `sigma_a` + Marshak
+        boundary and exact Schur complement `S_hat = C_J + diag(B D_F^{-1} B^T)` with `EDGE_RADIATIVE_ANISO`,
+      - Interface `B` couples Grade-1 flux `F` to Grade-0 fluence `J` across cell faces!
+    """
+    # Dual fluence block (Grade-0)
+    dual_scene, dual_state = make_radiative_vef_cloud_scene(
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        optical_contrast=optical_contrast,
+        albedo=albedo,
+        eddington_chi=0.65,
+        dt=dt,
+        seed=seed,
+        device=device,
+        dtype=dtype,
+    )
+    assert dual_scene.scalar_pos is not None
+    assert dual_scene.scalar_edges is not None
+    assert dual_scene.scalar_edge_cond is not None
+    assert dual_scene.scalar_diag_mass is not None
+    assert dual_scene.scalar_rhs is not None
+    Np = dual_scene.num_nodes
+
+    # Primal radiative flux block (Grade-1 polar vector F in R^3 on a light 3D tet mesh sharing cell centers)
+    primal_scene, primal_state = make_tet_softbody_scene(
+        nx=max(nx - 1, 2),
+        ny=max(ny - 1, 2),
+        nz=max(nz - 1, 2),
+        mu=12.0,
+        lam=24.0,
+        stiffness_contrast=min(optical_contrast, 1.0e3),
+        dt=dt,
+        device=device,
+        dtype=dtype,
+    )
+    # Rescale primal positions to sit inside [-0.45, 0.45]^3 matching dual cloud bounds
+    px = primal_state.x.clone()
+    px = px - px.mean(dim=0, keepdim=True)
+    span = px.abs().max().clamp_min(1e-4)
+    px = px * (0.42 / span)
+    primal_state.x = px
+    primal_state.x_prev = px.clone()
+    primal_scene.x_tilde = px.clone()
+    primal_graph = primal_scene.build_sheaf_graph(primal_state)
+    # Tag primal flux graph edges as EDGE_RADIATIVE_ANISO to exercise Grade-1 polar VEF anisotropy!
+    if primal_graph.edges.num_edges > 0:
+        primal_graph.edges.edge_kind = torch.full_like(primal_graph.edges.edge_kind, EDGE_RADIATIVE_ANISO)
+
+    # Couple each free flux node to nearest fluence cell along unit radial/axis flux direction
+    dists = torch.cdist(px, dual_scene.scalar_pos)
+    nearest_j = torch.argmin(dists, dim=-1)
+    valid = primal_scene.free_mask & dual_scene.free_mask[nearest_j]
+    u_idx = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+    d_a_inv = torch.linalg.inv(
+        primal_graph.D_phys + 1e-6 * torch.eye(3, dtype=dtype, device=device).unsqueeze(0)
+    )
+    c_diag_base = dual_scene.scalar_diag_mass.clone()
+    c_scale = c_diag_base.mean().clamp_min(1e-3)
+    added_mass = torch.zeros(Np, dtype=dtype, device=device)
+
+    if u_idx.numel() > 0:
+        j_idx = nearest_j[u_idx]
+        n_vec, _ = safe_unit(px[u_idx] + 1e-3, eps=1e-6)
+        # Normal compliance n^T D_F^{-1} n
+        n_comp = torch.einsum("ni,nij,nj->n", n_vec, d_a_inv[u_idx], n_vec).clamp_min(1e-12)
+        b_weights = torch.sqrt((12.0 * c_scale) / n_comp)
+        fsi_links = torch.stack([j_idx, u_idx], dim=-1)
+        fsi_normals = n_vec
+        added_mass.index_add_(0, j_idx, b_weights * b_weights * n_comp)
+    else:
+        fsi_links = torch.empty((0, 2), dtype=torch.long, device=device)
+        fsi_normals = torch.empty((0, 3), dtype=dtype, device=device)
+        b_weights = torch.empty(0, dtype=dtype, device=device)
+
+    dual_scene.scalar_diag_mass = c_diag_base + added_mass
+    dual_graph = dual_scene.build_sheaf_graph(dual_state)
+
+    lane_u = primal_scene.lane_mask(dtype)
+    lane_p = dual_scene.lane_mask(dtype)
+    _, g_primal = primal_scene.energy_and_grad(primal_state)
+    f_rhs = (-g_primal.detach()) * lane_u
+    g_rhs = torch.zeros((Np, 3), dtype=dtype, device=device)
+    g_rhs[:, 0] = dual_scene.scalar_rhs
+    g_rhs = g_rhs * lane_p
+
+    return SaddlePointProblem(
+        primal_scene=primal_scene,
+        primal_state=primal_state,
+        primal_graph=primal_graph,
+        dual_scene=dual_scene,
+        dual_state=dual_state,
+        dual_graph=dual_graph,
+        fsi_links=fsi_links,
+        fsi_normals=fsi_normals,
+        fsi_weights=b_weights,
+        c_edges=dual_scene.scalar_edges,
+        c_cond=dual_scene.scalar_edge_cond,
+        c_diag_base=c_diag_base,
+        added_mass_diag=added_mass,
+        f_rhs=f_rhs,
+        g_rhs=g_rhs,
+        density_ratio=float(optical_contrast),
+    )
+
+
+def make_multiroom_acoustic_diffusion_scene(
+    nx: int = 8,
+    ny: int = 5,
+    nz: int = 5,
+    wall_transmission: float = 1.0e-3,
+    air_absorption: float = 0.015,
+    wall_absorption: float = 0.12,
+    dt: float = 1.0 / 60.0,
+    seed: int = 0,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[UnifiedScene, UnifiedState]:
+    """Track 23 Benchmark: 3D Coupled Multi-Room Acoustic Diffusion PDE (`EDGE_ACOUSTIC_FLUX`).
+
+    Solves stationary room-acoustics energy density diffusion:
+        `(-div(D_ac grad) + m_air * c) w(x) = Q_ac(x)`
+    with acoustic diffusivity `D_ac = (1/3) c * ell_mfp` (c = 343 m/s), narrow doorway aperture
+    connecting two reverberant rooms across a high-attenuation partition wall (`wall_transmission`),
+    and Eyring/Sabine boundary impedance absorption `c * alpha_w / (4 - 2 alpha_w)`.
+    """
+    g_rng = torch.Generator().manual_seed(seed)
+    c_sound = 343.0
+    h = 0.8  # 0.8 m room-acoustic grid spacing
+    cell_vol = h * h * h
+    N = nx * ny * nz
+    wall_x = nx // 2
+    door_y = range(0, max(2, ny // 2))
+    door_z = nz // 2
+
+    def cid(ix: int, iy: int, iz: int) -> int:
+        return ix + nx * (iy + ny * iz)
+
+    # Mean free path in each room (smaller in room B for multi-scale contrast)
+    d_room_a = (c_sound * 2.4) / 3.0
+    d_room_b = (c_sound * 1.1) / 3.0
+    alpha_w = max(0.01, min(0.95, float(wall_absorption)))
+    h_imp = c_sound * alpha_w / max(4.0 - 2.0 * alpha_w, 0.5)  # Eyring-modified boundary conductance
+
+    coords: list[list[float]] = []
+    diag_mass = [0.0] * N
+    rhs_list = [0.0] * N
+    edge_pairs: list[list[int]] = []
+    edge_cond: list[float] = []
+    edge_len: list[float] = []
+    edge_iso: list[float] = []
+    edge_aniso: list[float] = []
+
+    for iz in range(nz):
+        for iy in range(ny):
+            for ix in range(nx):
+                u = cid(ix, iy, iz)
+                coords.append([(ix + 0.5) * h, (iy + 0.5) * h, (iz + 0.5) * h])
+                # Air volumetric absorption term c * m_air * V
+                diag_mass[u] = c_sound * max(air_absorption, 1e-5) * cell_vol
+                # Sound source localized in room A
+                if ix == 1 and iy == ny // 2 and iz == nz // 2:
+                    rhs_list[u] = 250.0 * cell_vol
+                else:
+                    rhs_list[u] = 0.05 * cell_vol
+
+    axes = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    dims = (nx, ny, nz)
+    for iz in range(nz):
+        for iy in range(ny):
+            for ix in range(nx):
+                u = cid(ix, iy, iz)
+                d0 = d_room_a if ix < wall_x else d_room_b
+                c_xyz = (ix, iy, iz)
+                for a, (dx_s, dy_s, dz_s) in enumerate(axes):
+                    if c_xyz[a] == 0:
+                        diag_mass[u] += h_imp * h * h
+                    if c_xyz[a] + 1 < dims[a]:
+                        jx, jy, jz = ix + dx_s, iy + dy_s, iz + dz_s
+                        v = cid(jx, jy, jz)
+                        d1 = d_room_a if jx < wall_x else d_room_b
+                        is_partition = (a == 0) and (ix + 1 == wall_x)
+                        is_door = is_partition and (iy in door_y) and (abs(iz - door_z) <= 0)
+                        if is_partition and not is_door:
+                            trans = max(wall_transmission, 1e-6)
+                            aniso_tag = 1.0
+                        else:
+                            trans = 1.0
+                            aniso_tag = 0.5 if is_door else 0.0
+                        w = (2.0 * d0 * d1 / max(d0 + d1, 1e-12)) * trans * h
+                        edge_pairs.append([u, v])
+                        edge_cond.append(w)
+                        edge_len.append(h)
+                        edge_iso.append(trans)
+                        edge_aniso.append(aniso_tag)
+                    else:
+                        diag_mass[u] += h_imp * h * h
+
+    scalar_nodes = torch.arange(N, dtype=torch.long, device=device)
+    x0 = torch.zeros((N, 3), dtype=dtype, device=device)
+    R = torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(N, 3, 3).clone()
+    pos_t = torch.tensor(coords, dtype=dtype, device=device)
+    noise = 0.5 * torch.randn(N, generator=g_rng, dtype=dtype).to(device).abs() * cell_vol
+
+    scene = UnifiedScene(
+        num_nodes=N,
+        fiber_kind=torch.full((N,), FIBER_SCALAR_FIELD, dtype=torch.long, device=device),
+        free_mask=torch.ones(N, dtype=torch.bool, device=device),
+        mass=torch.zeros(N, dtype=dtype, device=device),
+        inertia_body=torch.zeros((N, 3), dtype=dtype, device=device),
+        x_tilde=x0.clone(),
+        R_tilde=R.clone(),
+        dt=dt,
+        gravity=torch.zeros(3, dtype=dtype, device=device),
+        scalar_nodes=scalar_nodes,
+        scalar_pos=pos_t,
+        scalar_edges=torch.tensor(edge_pairs, dtype=torch.long, device=device),
+        scalar_edge_cond=torch.tensor(edge_cond, dtype=dtype, device=device),
+        scalar_edge_len=torch.tensor(edge_len, dtype=dtype, device=device),
+        scalar_diag_mass=torch.tensor(diag_mass, dtype=dtype, device=device),
+        scalar_rhs=torch.tensor(rhs_list, dtype=dtype, device=device) + noise,
+        scalar_zero_mean=False,
+        scalar_edge_kind=torch.full((len(edge_pairs),), EDGE_ACOUSTIC_FLUX, dtype=torch.long, device=device),
+        scalar_edge_iso=torch.tensor(edge_iso, dtype=dtype, device=device),
+        scalar_edge_aniso=torch.tensor(edge_aniso, dtype=dtype, device=device),
+    )
+    state = UnifiedState(x=x0, x_prev=x0.clone(), R=R, R_prev=R.clone())
+    return scene, state
+
 
