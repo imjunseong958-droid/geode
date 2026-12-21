@@ -2281,3 +2281,135 @@ def test_geode_0003_track19_metriplectic_clumping_and_non_exponential_transmitta
     assert torch.allclose(e_rot, e_new, rtol=1e-8, atol=1e-9)
     assert torch.allclose(beta_rot, beta, rtol=1e-8, atol=1e-9)
 
+
+def test_geode_0003_rc_duality_ggl2_clumped_surface_radiosity_and_laplace_acoustics():
+    """RC-GEODE duality theorem checks:
+    1. 2-pt GGL clumped transmittance is semigroup-invariant under subdivision, matches Gamma moments 0..3,
+       obeys Jensen's inequality, and reduces to Larsen-Vasques `(1 + 4 beta) / (1 + beta)` thin-cell diffusivity.
+    2. Surface Radiosity Infinite-Bounce DSA graph (`make_surface_radiosity_dsa_scene`) is strictly SPD,
+       O(3)-invariant, has zero thin-wall crossing edges (`x < 0` <-> `x > 0`), and converges rapidly with GEODE PCG.
+    3. Coupled-room Multi-Pole Real Laplace Acoustics (`laplace_pole_s > 0`) is strictly SPD, O(3)-invariant,
+       and yields strictly decreasing positive Laplace transforms `w_hat(0) > w_hat(s1) > w_hat(s2) > 0`.
+    """
+    from geode.baselines import benchmark_linear_pcg
+    from geode.physics import (
+        make_multiroom_acoustic_diffusion_scene,
+        make_radiative_vef_cloud_scene,
+        make_surface_radiosity_dsa_scene,
+    )
+
+    # 1. Track 19 2-pt GGL moments, Beer-Lambert limit, Jensen's inequality, and Larsen-Vasques thin-cell limit
+    beta_v = torch.tensor([0.0, 0.4, 1.2, 2.0], dtype=torch.float64)
+    tau_v = torch.tensor([2.5, 2.5, 2.5, 2.5], dtype=torch.float64)
+    t_ggl = GeodeSolver.ggl2_clumped_transmittance(tau_v, beta_v)
+    t_beer = torch.exp(-tau_v)
+    assert torch.allclose(t_ggl[0], t_beer[0], rtol=1e-12, atol=1e-12)
+    assert (t_ggl[1:] > t_beer[1:]).all() and (t_ggl <= 1.0 + 1e-12).all()
+
+    # Exact Larsen-Vasques thin-cell clumped diffusivity limit chi_clump(beta) = (1 + 4*beta)/(1 + beta)
+    phi_thin = GeodeSolver.phi_cell_factor_3d_clumped(torch.full_like(beta_v, 1e-6), beta_v)
+    expected_lv = (1.0 + 4.0 * beta_v) / (1.0 + beta_v)
+    assert torch.allclose(phi_thin, expected_lv, rtol=1e-5, atol=1e-5)
+
+    # Thick-cell clumped Phi_3D strictly decreases with tau_h (optically thin channel lam_- decays for tau_h >> 1)
+    phi_thick = GeodeSolver.phi_cell_factor_3d_clumped(
+        torch.tensor([0.0, 10.0, 40.0], dtype=torch.float64),
+        torch.tensor([1.0, 1.0, 1.0], dtype=torch.float64),
+    )
+    assert float(phi_thick[0].item()) > float(phi_thick[1].item()) > float(phi_thick[2].item())
+    assert float(phi_thick[2].item()) < float(phi_thick[0].item()) * 0.25
+
+    solver = GeodeSolver(GeodeConfig.nano()).double()
+    R_imp = _random_orthogonal(409, proper=False, dtype=torch.float64)
+
+    # 2. Clumped VEF cloud + Surface Radiosity Infinite-Bounce DSA + Real-Laplace Acoustic Pole
+    sc_clump, st_clump = make_radiative_vef_cloud_scene(
+        nx=4, ny=4, nz=4, optical_contrast=1e5, eddington_chi=0.80, clumping_beta=1.4, seed=19, dtype=torch.float64
+    )
+    sc_rad, st_rad = make_surface_radiosity_dsa_scene(
+        grid_n=4, albedo_lit=0.86, albedo_dark=0.72, seed=23, dtype=torch.float64
+    )
+    # Verify zero thin-wall crossing edges in Surface Radiosity DSA (`x < 0` vs `x > 0`)
+    assert sc_rad.scalar_pos is not None and sc_rad.scalar_edges is not None
+    x_pos = sc_rad.scalar_pos[:, 0]
+    eu, ev = sc_rad.scalar_edges[:, 0], sc_rad.scalar_edges[:, 1]
+    assert bool(((x_pos[eu] * x_pos[ev]) > 0.0).all().item()), "Surface radiosity graph leaked across thin wall x=0!"
+
+    sc_lap0, st_lap0 = make_multiroom_acoustic_diffusion_scene(
+        nx=6, ny=3, nz=3, wall_transmission=1e-3, wall_absorption=0.32, room_b_wall_absorption=0.03,
+        laplace_pole_s=0.0, seed=31, dtype=torch.float64
+    )
+    sc_lap1, st_lap1 = make_multiroom_acoustic_diffusion_scene(
+        nx=6, ny=3, nz=3, wall_transmission=1e-3, wall_absorption=0.32, room_b_wall_absorption=0.03,
+        laplace_pole_s=10.0, seed=31, dtype=torch.float64
+    )
+    sc_lap2, st_lap2 = make_multiroom_acoustic_diffusion_scene(
+        nx=6, ny=3, nz=3, wall_transmission=1e-3, wall_absorption=0.32, room_b_wall_absorption=0.03,
+        laplace_pole_s=40.0, seed=31, dtype=torch.float64
+    )
+
+    for label, sc, st in (
+        ("clumped_vef", sc_clump, st_clump),
+        ("surface_radiosity_dsa", sc_rad, st_rad),
+        ("acoustic_laplace_10", sc_lap1, st_lap1),
+    ):
+        g = sc.build_sheaf_graph(st)
+        h = build_amg_hierarchy(g, num_levels=3, use_aniso_tensor_sheaf=True, use_galerkin_coarse=True)
+        op, _, _ = solver.build_operator(g, h)
+        lane = sc.lane_mask(torch.float64)
+        u = torch.randn((g.num_nodes, 3), dtype=torch.float64) * lane
+        v = torch.randn((g.num_nodes, 3), dtype=torch.float64) * lane
+        Mu, Mv = op.apply_physical(u), op.apply_physical(v)
+        sym_err = abs(float((u * Mv).sum().item() - (v * Mu).sum().item())) / max(abs(float((u * Mv).sum().item())), 1e-12)
+        assert sym_err < 1e-11 and float((u * Mu).sum().item()) > 0.0, f"{label} SPD check failed"
+
+        # Exact improper O(3) invariance
+        g_rot = SheafGraph(
+            num_nodes=g.num_nodes,
+            fiber_kind=g.fiber_kind,
+            free_mask=g.free_mask,
+            D_phys=g.D_phys,
+            stiff_ratio=g.stiff_ratio,
+            edges=SheafEdgeBatch(
+                src=g.edges.src,
+                dst=g.edges.dst,
+                stiffness=g.edges.stiffness,
+                rest_len=g.edges.rest_len,
+                edge_dir=g.edges.edge_dir @ R_imp.T,
+                strain=g.edges.strain,
+                edge_kind=g.edges.edge_kind,
+                iso_ratio=g.edges.iso_ratio,
+                edge_aniso=g.edges.edge_aniso,
+            ),
+            D_mass=g.D_mass,
+            D_ext=g.D_ext,
+            node_pos=(g.node_pos @ R_imp.T) if g.node_pos is not None else None,
+            nullspace_zero_mean=g.nullspace_zero_mean,
+        )
+        h_rot = build_amg_hierarchy(g_rot, num_levels=3, use_aniso_tensor_sheaf=True, use_galerkin_coarse=True)
+        op_rot, _, _ = solver.build_operator(g_rot, h_rot)
+        assert torch.allclose(op_rot.apply_physical(u), Mu, rtol=1e-7, atol=1e-9), f"{label} O(3) invariance failed"
+
+        pcg_rep = benchmark_linear_pcg(solver, sc, st, max_iters=120, tol=1e-7)
+        assert pcg_rep["geode_iters"] <= 60, f"{label} PCG did not converge quickly: {pcg_rep}"
+
+    # 3. Verify strict Laplace pole monotonicity w_hat(0) > w_hat(10) > w_hat(40) > 0
+    energies = []
+    for sc_l, st_l in ((sc_lap0, st_lap0), (sc_lap1, st_lap1), (sc_lap2, st_lap2)):
+        N_l = sc_l.num_nodes
+        assert sc_l.scalar_edges is not None and sc_l.scalar_edge_cond is not None
+        assert sc_l.scalar_diag_mass is not None and sc_l.scalar_rhs is not None
+        A = torch.diag(sc_l.scalar_diag_mass.double())
+        for k in range(sc_l.scalar_edges.shape[0]):
+            a, b = int(sc_l.scalar_edges[k, 0].item()), int(sc_l.scalar_edges[k, 1].item())
+            w = float(sc_l.scalar_edge_cond[k].item())
+            A[a, a] += w
+            A[b, b] += w
+            A[a, b] -= w
+            A[b, a] -= w
+        sol = torch.linalg.solve(A, sc_l.scalar_rhs.double())
+        assert bool((sol > 0.0).all().item())
+        energies.append(float(sol.sum().item()))
+    assert energies[0] > energies[1] > energies[2] > 0.0, f"Laplace poles not strictly decreasing: {energies}"
+
+

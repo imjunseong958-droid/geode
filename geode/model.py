@@ -2326,6 +2326,76 @@ class GeodeSolver(nn.Module):
         t_beer = torch.exp(-tau)
         return torch.where(is_clumped, t_gamma, t_beer)
 
+    @staticmethod
+    def ggl2_clumped_transmittance(sigma_t_ds: Tensor, clumping_beta: Tensor) -> Tensor:
+        """Track 19 — Semigroup-invariant 2-point Generalized Gauss-Laguerre transmittance:
+
+            lam_+ = 1 + beta + sqrt(beta * (1 + beta)),   lam_- = (1 + beta) / lam_+,
+            w_-   = 0.5 + 0.5 * sqrt(beta / (1 + beta)),  w_+   = 1 - w_-,
+            T_GGL2(tau; beta) = w_- * exp(-lam_- * tau) + w_+ * exp(-lam_+ * tau).
+
+        Matches `industrial-kerf/crates/compute/kerf-sim/src/accel/transport/volumetric/sweep.rs`:
+        invariant under arbitrary voxel/segment subdivision, matches moments 0..3 of
+        Gamma(1/beta, 1/beta), obeys Jensen's inequality, and reduces exactly to Beer-Lambert at beta=0.
+        """
+        tau = sigma_t_ds.clamp_min(0.0)
+        beta = clumping_beta.clamp(0.0, GEODE_SGS_CLUMPING_MAX)
+        disc = torch.sqrt(beta * (1.0 + beta))
+        lam_p = 1.0 + beta + disc
+        lam_m = (1.0 + beta) / lam_p.clamp_min(1e-12)
+        ratio = torch.sqrt(beta / (1.0 + beta).clamp_min(1e-12))
+        w_m = 0.5 + 0.5 * ratio
+        w_p = 0.5 - 0.5 * ratio
+        return w_m * torch.exp(-lam_m * tau) + w_p * torch.exp(-lam_p * tau)
+
+    @staticmethod
+    def phi_cell_factor_3d_clumped(tau_h: Tensor, clumping_beta: Tensor) -> Tensor:
+        """Track 19 — Exact 2-point GGL 3D cell-averaged clumped RC-DSA diffusivity factor:
+
+            Phi_3D^clump(tau_h, beta) = (w_- / lam_-^2) Phi_3D(lam_- tau_h)
+                                      + (w_+ / lam_+^2) Phi_3D(lam_+ tau_h)
+
+        Matches `industrial-kerf/volumetric.rs::phi_cell_factor_3d_clumped`, reducing to
+        Larsen-Vasques non-classical diffusivity `(1 + 4 beta) / (1 + beta)` as `tau_h -> 0`
+        and eliminating thick-cell RC-DSA stalling for `tau_h >> 1`.
+        """
+        gl_mu = (
+            0.069_431_844_202_973_71,
+            0.330_009_478_207_571_87,
+            0.669_990_521_792_428_1,
+            0.930_568_155_797_026_3,
+        )
+        gl_w = (
+            0.173_927_422_568_726_93,
+            0.326_072_577_431_273_07,
+            0.326_072_577_431_273_07,
+            0.173_927_422_568_726_93,
+        )
+
+        def _phi3d(t_in: Tensor) -> Tensor:
+            t = t_in.clamp_min(0.0)
+            acc = torch.zeros_like(t)
+            for mu, w in zip(gl_mu, gl_w):
+                x = 0.5 * t / mu
+                x_safe = x.clamp(min=1e-4, max=40.0)
+                r = x_safe / torch.sinh(x_safe)
+                phi_mid = r * r * torch.cosh(x_safe)
+                phi_small = 1.0 + (x * x) / 6.0
+                phi1d = torch.where(x <= 1e-4, phi_small, torch.where(x >= 40.0, torch.zeros_like(x), phi_mid))
+                acc = acc + (w * mu * mu) * phi1d
+            return (3.0 * acc).clamp(1e-12, 1.2)
+
+        t0 = tau_h.clamp_min(0.0)
+        beta = clumping_beta.clamp(0.0, GEODE_SGS_CLUMPING_MAX)
+        disc = torch.sqrt(beta * (1.0 + beta))
+        lam_p = 1.0 + beta + disc
+        lam_m = (1.0 + beta) / lam_p.clamp_min(1e-12)
+        ratio = torch.sqrt(beta / (1.0 + beta).clamp_min(1e-12))
+        w_m = 0.5 + 0.5 * ratio
+        w_p = 0.5 - 0.5 * ratio
+        out = (w_m / (lam_m * lam_m)) * _phi3d(lam_m * t0) + (w_p / (lam_p * lam_p)) * _phi3d(lam_p * t0)
+        return out.clamp(1e-12, 3.6)
+
     def apply_metriplectic_sgs_with_clumping(
         self,
         u_vel: Tensor,

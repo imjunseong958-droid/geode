@@ -70,6 +70,7 @@ from geode.physics import (
     make_rhd_p1_vef_saddle_scene,
     make_rigid_stack_and_fracture_scene,
     make_static_fracture_cantilever_scene,
+    make_surface_radiosity_dsa_scene,
     make_tet_softbody_scene,
     make_vibro_acoustic_scene,
 )
@@ -179,9 +180,10 @@ def _sample_procedural_scene(
                 "multiphase_1000x",
                 "radiative_vef",
                 "mesh_sss",
+                "surface_radiosity_dsa",
                 "acoustic_multiroom",
             ],
-            weights=[0.17, 0.14, 0.11, 0.11, 0.08, 0.09, 0.09, 0.08, 0.07, 0.06],
+            weights=[0.16, 0.13, 0.10, 0.10, 0.08, 0.09, 0.08, 0.08, 0.06, 0.06, 0.06],
         )[0]
     elif stage == 1:
         domain = rng.choices(
@@ -200,9 +202,10 @@ def _sample_procedural_scene(
                 "vibro_acoustic",
                 "radiative_vef",
                 "mesh_sss",
+                "surface_radiosity_dsa",
                 "acoustic_multiroom",
             ],
-            weights=[0.10, 0.06, 0.06, 0.07, 0.07, 0.05, 0.07, 0.06, 0.07, 0.07, 0.07, 0.05, 0.08, 0.06, 0.06],
+            weights=[0.09, 0.06, 0.06, 0.07, 0.06, 0.05, 0.07, 0.06, 0.06, 0.07, 0.06, 0.05, 0.08, 0.05, 0.05, 0.06],
         )[0]
     else:
         domain = rng.choices(
@@ -223,9 +226,10 @@ def _sample_procedural_scene(
                 "vibro_acoustic",
                 "radiative_vef",
                 "mesh_sss",
+                "surface_radiosity_dsa",
                 "acoustic_multiroom",
             ],
-            weights=[0.07, 0.05, 0.05, 0.06, 0.06, 0.05, 0.06, 0.06, 0.07, 0.04, 0.06, 0.06, 0.06, 0.05, 0.08, 0.06, 0.06],
+            weights=[0.07, 0.05, 0.05, 0.06, 0.05, 0.05, 0.06, 0.06, 0.06, 0.04, 0.06, 0.06, 0.05, 0.05, 0.07, 0.05, 0.05, 0.06],
         )[0]
 
     stiff_exp = rng.uniform(0.0, 5.0)
@@ -419,6 +423,8 @@ def _sample_procedural_scene(
             albedo=1.0 - 10.0 ** rng.uniform(-4.0, -0.5),
             eddington_chi=rng.uniform(0.34, 0.92),
             absorption_regime=10.0 ** rng.uniform(-2.0, 2.0),
+            clumping_beta=rng.uniform(0.0, 1.8) if rng.random() < 0.65 else 0.0,
+            use_phi_cell=True,
             dt=dt,
             seed=rng.randint(0, 100_000),
             device=device,
@@ -436,16 +442,31 @@ def _sample_procedural_scene(
             seed=rng.randint(0, 100_000),
             device=device,
         )
+    elif domain == "surface_radiosity_dsa":
+        gn = rng.choice([4, 5, 6] if is_cuda else [4, 5])
+        scene, state = make_surface_radiosity_dsa_scene(
+            grid_n=gn,
+            albedo_lit=rng.uniform(0.55, 0.91),
+            albedo_dark=rng.uniform(0.45, 0.88),
+            dt=dt,
+            seed=rng.randint(0, 100_000),
+            device=device,
+        )
     elif domain == "acoustic_multiroom":
         nx_a = rng.choice([6, 8] if is_cuda else [6])
         nyz_a = rng.choice([4, 5] if is_cuda else [4])
+        alpha_a = rng.uniform(0.03, 0.45)
+        alpha_b = rng.uniform(0.015, 0.12) if rng.random() < 0.6 else alpha_a
+        pole_s = rng.choice([0.0, 0.0, 2.0, 10.0, 40.0])
         scene, state = make_multiroom_acoustic_diffusion_scene(
             nx=nx_a,
             ny=nyz_a,
             nz=nyz_a,
             wall_transmission=10.0 ** rng.uniform(-4.0, -1.5),
             air_absorption=10.0 ** rng.uniform(-3.0, -1.0),
-            wall_absorption=rng.uniform(0.03, 0.45),
+            wall_absorption=alpha_a,
+            room_b_wall_absorption=alpha_b,
+            laplace_pole_s=pole_s,
             dt=dt,
             seed=rng.randint(0, 100_000),
             device=device,
@@ -467,6 +488,7 @@ def _sample_procedural_scene(
         "vibro_acoustic",
         "radiative_vef",
         "mesh_sss",
+        "surface_radiosity_dsa",
         "acoustic_multiroom",
     ):
         free = scene.free_mask & (
@@ -1523,7 +1545,7 @@ def _build_validation_suite(
         (
             "radiative_vef_1e5",
             *make_radiative_vef_cloud_scene(
-                nx=5, ny=5, nz=5, optical_contrast=1.0e5, eddington_chi=0.80, seed=77, device=device
+                nx=5, ny=5, nz=5, optical_contrast=1.0e5, eddington_chi=0.80, clumping_beta=1.2, seed=77, device=device
             ),
         ),
         (
@@ -1531,9 +1553,27 @@ def _build_validation_suite(
             *make_mesh_sss_scene(nu=14, nv=8, mfp_base=0.14, mfp_contrast=10.0, seed=77, device=device),
         ),
         (
+            "surface_radiosity_dsa",
+            *make_surface_radiosity_dsa_scene(grid_n=4, albedo_lit=0.86, albedo_dark=0.72, seed=77, device=device),
+        ),
+        (
             "acoustic_multiroom",
             *make_multiroom_acoustic_diffusion_scene(
                 nx=6, ny=4, nz=4, wall_transmission=1.0e-3, seed=77, device=device
+            ),
+        ),
+        (
+            "acoustic_laplace_pole",
+            *make_multiroom_acoustic_diffusion_scene(
+                nx=6,
+                ny=4,
+                nz=4,
+                wall_transmission=1.0e-3,
+                wall_absorption=0.32,
+                room_b_wall_absorption=0.03,
+                laplace_pole_s=10.0,
+                seed=77,
+                device=device,
             ),
         ),
     ]
