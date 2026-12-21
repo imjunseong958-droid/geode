@@ -336,8 +336,8 @@ def _apply_W_kernel(
 _USE_COMPILED_KERNELS: bool = False
 _COMPILED_BACKEND: Optional[str] = None
 _COMPILED_ALLOW_CPU: bool = False
-_COMPILED_SHEAF_KERNELS: dict[tuple[int, int, bool, bool, torch.dtype], object] = {}
-_COMPILED_W_KERNELS: dict[tuple[int, bool, torch.dtype], object] = {}
+_COMPILED_SHEAF_KERNELS: dict[tuple[int, int, bool, bool, torch.dtype, torch.device], object] = {}
+_COMPILED_W_KERNELS: dict[tuple[int, bool, torch.dtype, torch.device], object] = {}
 _SCALAR_FLAG_CACHE: dict[tuple[torch.device, torch.dtype], tuple[Tensor, Tensor]] = {}
 
 
@@ -516,12 +516,15 @@ def _make_compiled_W_phi_kernel(d: int, is_3d: bool, dtype_tag: str):
     return _clone_fn_with_unique_code(_w6, f"_w_d{d}_{dim_tag}_{dtype_tag}")
 
 
-def _get_compiled_sheaf_kernel(d: int, d_e: int, has_j: bool, is_3d: bool, dtype: torch.dtype):
-    key = (d, d_e, has_j, is_3d, dtype)
+def _get_compiled_sheaf_kernel(
+    d: int, d_e: int, has_j: bool, is_3d: bool, dtype: torch.dtype, device: torch.device
+):
+    key = (d, d_e, has_j, is_3d, dtype, device)
     fn = _COMPILED_SHEAF_KERNELS.get(key)
     if fn is None:
         dtype_tag = str(dtype).split(".")[-1]
-        raw = _make_compiled_sheaf_true_kernel(d, d_e, has_j, is_3d, dtype_tag)
+        dev_tag = str(device).replace(":", "_")
+        raw = _make_compiled_sheaf_true_kernel(d, d_e, has_j, is_3d, f"{dtype_tag}_{dev_tag}")
         try:
             kwargs = {"dynamic": True}
             if _COMPILED_BACKEND is not None:
@@ -533,12 +536,13 @@ def _get_compiled_sheaf_kernel(d: int, d_e: int, has_j: bool, is_3d: bool, dtype
     return fn
 
 
-def _get_compiled_W_kernel(d: int, is_3d: bool, dtype: torch.dtype):
-    key = (d, is_3d, dtype)
+def _get_compiled_W_kernel(d: int, is_3d: bool, dtype: torch.dtype, device: torch.device):
+    key = (d, is_3d, dtype, device)
     fn = _COMPILED_W_KERNELS.get(key)
     if fn is None:
         dtype_tag = str(dtype).split(".")[-1]
-        raw = _make_compiled_W_phi_kernel(d, is_3d, dtype_tag)
+        dev_tag = str(device).replace(":", "_")
+        raw = _make_compiled_W_phi_kernel(d, is_3d, f"{dtype_tag}_{dev_tag}")
         try:
             kwargs = {"dynamic": True}
             if _COMPILED_BACKEND is not None:
@@ -665,7 +669,7 @@ def _apply_surrogate_sheaf_op(
         dst_c = edges.dst.contiguous()
         e_hat_c = e_hat.contiguous()
         sp_c = sp_arg.contiguous()
-        fn = _get_compiled_sheaf_kernel(level.dof_dim, d_e, has_j, is_3d, v.dtype)
+        fn = _get_compiled_sheaf_kernel(level.dof_dim, d_e, has_j, is_3d, v.dtype, v.device)
         if has_j:
             assert edges.J_src is not None and edges.J_dst is not None
             J_src_c = edges.J_src.contiguous()
@@ -845,7 +849,12 @@ def _assemble_coarsest_chol(
     L_chol, info = torch.linalg.cholesky_ex(A_mat)
     if int(info.item()) != 0:
         eye_m = torch.eye(M_f, dtype=dtype, device=device)
-        L_chol = torch.linalg.cholesky(A_mat + 1e-6 * eye_m)
+        for jitter in (1e-6, 1e-4, 1e-2):
+            L_chol, info = torch.linalg.cholesky_ex(A_mat + jitter * eye_m)
+            if int(info.item()) == 0:
+                break
+        else:
+            L_chol = torch.linalg.cholesky(A_mat + 1e-1 * eye_m)
     return L_chol
 
 
@@ -1020,7 +1029,12 @@ def _assemble_coarsest_chol_batched(
     L_chol, info = torch.linalg.cholesky_ex(A_batch)
     if bool((info != 0).any().item()):
         eye_m = torch.eye(M_max, dtype=dtype, device=device).unsqueeze(0)
-        L_chol = torch.linalg.cholesky(A_batch + 1e-6 * eye_m)
+        for jitter in (1e-6, 1e-4, 1e-2):
+            L_chol, info = torch.linalg.cholesky_ex(A_batch + jitter * eye_m)
+            if not bool((info != 0).any().item()):
+                break
+        else:
+            L_chol = torch.linalg.cholesky(A_batch + 1e-1 * eye_m)
     return L_chol, flat_free_idx, flat_slot_idx, N_f_max
 
 
@@ -1101,7 +1115,7 @@ class GeodeLinearOperator:
             and lvl.M_tilde is not None
             and lvl.Phi_blocks is not None
         ):
-            fn = _get_compiled_W_kernel(lvl.dof_dim, x.ndim == 3, x.dtype)
+            fn = _get_compiled_W_kernel(lvl.dof_dim, x.ndim == 3, x.dtype, x.device)
             x_c = x.contiguous()
             if lvl.dof_dim == 3:
                 return fn(

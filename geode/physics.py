@@ -203,7 +203,15 @@ class UnifiedScene:
 
     def _get_node_index_cache(self) -> tuple:
         cache = self._node_idx_cache
-        if cache is not None and cache[0] is self.free_mask and cache[1] is self.fiber_kind:
+        fm_ver = self.free_mask._version
+        fk_ver = self.fiber_kind._version
+        if (
+            cache is not None
+            and cache[0] is self.free_mask
+            and cache[1] is self.fiber_kind
+            and cache[10] == fm_ver
+            and cache[11] == fk_ver
+        ):
             return cache
         is_ang = (self.fiber_kind == FIBER_RIGID_ANG) | (self.fiber_kind == FIBER_ROD_FRAME)
         is_scalar = self.fiber_kind == FIBER_SCALAR_FIELD
@@ -224,6 +232,8 @@ class UnifiedScene:
             lin_ids,
             ang_ids,
             {},
+            fm_ver,
+            fk_ver,
         )
         self._node_idx_cache = cache
         return cache
@@ -1887,8 +1897,9 @@ def make_tet_softbody_scene(
     if flattened_init:
         x0[:, 1] = 0.55
     elif randomized_init:
-        g = torch.Generator(device=device).manual_seed(seed)
-        x0 = x0 + 0.18 * torch.randn(x0.shape, generator=g, dtype=dtype, device=device) * free_mask.unsqueeze(-1).to(dtype)
+        g = torch.Generator().manual_seed(seed)
+        noise = torch.randn(x0.shape, generator=g, dtype=dtype).to(device)
+        x0 = x0 + 0.18 * noise * free_mask.unsqueeze(-1).to(dtype)
 
     gravity = torch.tensor([0.0, -9.81, 0.0], dtype=dtype, device=device)
     x_tilde = x0 + (dt * dt) * gravity * free_mask.unsqueeze(-1).to(dtype)

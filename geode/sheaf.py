@@ -3134,6 +3134,18 @@ def merge_amg_hierarchies(
         if has_g_lfm
         else None
     )
+    rp_parts = [
+        g.rigid_pairs + g_offsets[b]
+        for b, g in enumerate(graphs)
+        if g.rigid_pairs is not None and g.D_rigid6 is not None and g.rigid_pairs.numel() > 0
+    ]
+    r6_parts = [
+        g.D_rigid6
+        for g in graphs
+        if g.rigid_pairs is not None and g.D_rigid6 is not None and g.rigid_pairs.numel() > 0
+    ]
+    super_rigid_pairs = torch.cat(rp_parts, dim=0) if rp_parts else None
+    super_D_rigid6 = torch.cat(r6_parts, dim=0) if r6_parts else None
     super_graph = SheafGraph(
         num_nodes=g_offsets[-1],
         fiber_kind=torch.cat([g.fiber_kind for g in graphs], dim=0),
@@ -3141,6 +3153,8 @@ def merge_amg_hierarchies(
         D_phys=torch.cat([g.D_phys for g in graphs], dim=0),
         stiff_ratio=torch.cat([g.stiff_ratio for g in graphs], dim=0),
         edges=super_edges0,
+        rigid_pairs=super_rigid_pairs,
+        D_rigid6=super_D_rigid6,
         D_mass=_cat_opt_node_tensor([g.D_mass for g in graphs], g_counts, (g_dof, g_dof), dtype, device),
         D_ext=_cat_opt_node_tensor([g.D_ext for g in graphs], g_counts, (g_dof, g_dof), dtype, device),
         node_pos=_cat_opt_node_tensor([g.node_pos for g in graphs], g_counts, (3,), dtype, device),
@@ -3339,14 +3353,18 @@ def merge_amg_hierarchies(
             )
         )
 
-    # Pre-populate Level-0 whiten cache on super_graph when gauge_map is None (zero redundant eigh!)
+    # Pre-populate Level-0 whiten cache on super_graph when gauge_map is None (zero redundant 3x3 eigh!)
     if merged_gm is None and merged_levels[0].D_sqrt is not None and merged_levels[0].D_inv_sqrt is not None:
+        r6_sqrt: Optional[Tensor] = None
+        r6_inv_sqrt: Optional[Tensor] = None
+        if super_rigid_pairs is not None and super_D_rigid6 is not None and super_rigid_pairs.numel() > 0:
+            r6_sqrt, r6_inv_sqrt = sym_sqrt_and_inv_sqrt(super_D_rigid6, eps=1e-8)
         super_graph._whiten_cache = (
             1e-8,
             merged_levels[0].D_sqrt,
             merged_levels[0].D_inv_sqrt,
-            None,
-            None,
+            r6_sqrt,
+            r6_inv_sqrt,
         )
 
     super_hier = AmgHierarchy(

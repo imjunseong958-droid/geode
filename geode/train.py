@@ -1994,10 +1994,7 @@ def train_geode(
                     (loss / float(accum_steps)).backward()
                     accum_count += 1
                     if accum_count >= accum_steps or step == cfg.total_steps:
-                        torch.nn.utils.clip_grad_norm_(solver.parameters(), cfg.grad_clip)
-                        optimizer.step()
-                        scheduler.step()
-                        optimizer.zero_grad(set_to_none=True)
+                        _safe_optimizer_step(solver.parameters(), optimizer, scheduler, cfg.grad_clip)
                         accum_count = 0
 
                 for (idx, ent, st_f, *_), rsq_i in zip(valid_entries, per_entry_res_sq):
@@ -2046,9 +2043,7 @@ def train_geode(
                     )
 
         if accum_count > 0:
-            torch.nn.utils.clip_grad_norm_(solver.parameters(), cfg.grad_clip)
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
+            _safe_optimizer_step(solver.parameters(), optimizer, None, cfg.grad_clip)
 
         if val_suite is not None:
             val_score, val_map = _evaluate_validation_suite(solver, val_suite)
@@ -2080,6 +2075,32 @@ def train_geode(
 
     solver.eval()
     return history
+
+
+def _safe_optimizer_step(
+    parameters,
+    optimizer: torch.optim.Optimizer,
+    scheduler: Optional[object],
+    grad_clip: float,
+) -> bool:
+    """Clip gradients and step optimizer only if the total gradient norm is finite.
+
+    Prevents a single transient NaN/Inf gradient (e.g., from an ill-conditioned FP32 step on CUDA)
+    from permanently corrupting model weights via `optimizer.step()`.
+    """
+    params = [p for p in parameters if p.grad is not None]
+    if not params:
+        optimizer.zero_grad(set_to_none=True)
+        return False
+    grad_norm = torch.nn.utils.clip_grad_norm_(params, grad_clip)
+    if not bool(torch.isfinite(grad_norm).item()):
+        optimizer.zero_grad(set_to_none=True)
+        return False
+    optimizer.step()
+    if scheduler is not None:
+        scheduler.step()
+    optimizer.zero_grad(set_to_none=True)
+    return True
 
 
 def _ensure_safe_cuda_linalg_backend(device: Optional[torch.device] = None) -> str:
@@ -2512,10 +2533,7 @@ def train_geode_multi_tier(
                         (loss / float(accum_steps)).backward()
                         accum_counts[t] += 1
                         if accum_counts[t] >= accum_steps or step == cfg.total_steps:
-                            torch.nn.utils.clip_grad_norm_(s.parameters(), cfg.grad_clip)
-                            optimizers[t].step()
-                            schedulers[t].step()
-                            optimizers[t].zero_grad(set_to_none=True)
+                            _safe_optimizer_step(s.parameters(), optimizers[t], schedulers[t], cfg.grad_clip)
                             accum_counts[t] = 0
 
                     rel_res_val = math.sqrt(max(rel_res_sq_val, 0.0))
@@ -2571,9 +2589,7 @@ def train_geode_multi_tier(
 
         for t in tier_names:
             if accum_counts[t] > 0:
-                torch.nn.utils.clip_grad_norm_(solvers[t].parameters(), cfg.grad_clip)
-                optimizers[t].step()
-                optimizers[t].zero_grad(set_to_none=True)
+                _safe_optimizer_step(solvers[t].parameters(), optimizers[t], None, cfg.grad_clip)
 
         if val_suite is not None:
             for t in tier_names:
@@ -2677,13 +2693,11 @@ def train_vanilla_nedo(
         loss = loss_e + cfg.lambda_res * torch.log1p(rel_res_sq)
         if torch.isfinite(loss):
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-            optimizer.step()
-            scheduler.step()
-            pool[idx] = _advance_scene_tick(entry, st, 1, **flat_kw)
-            history["step"].append(float(step))
-            history["loss"].append(float(loss.detach().item()))
-            history["rel_res"].append(math.sqrt(max(float(rel_res_sq.detach().item()), 0.0)))
+            if _safe_optimizer_step(model.parameters(), optimizer, scheduler, cfg.grad_clip):
+                pool[idx] = _advance_scene_tick(entry, st, 1, **flat_kw)
+                history["step"].append(float(step))
+                history["loss"].append(float(loss.detach().item()))
+                history["rel_res"].append(math.sqrt(max(float(rel_res_sq.detach().item()), 0.0)))
 
     model.eval()
     return history
