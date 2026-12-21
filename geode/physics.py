@@ -5389,7 +5389,7 @@ class MergedSceneBatch:
 
         max_ebe_d = 1350 if state.x.is_cuda else 360
         ebe_elems = self.num_graphs * (3 * self.max_nodes) * (3 * self.max_nodes)
-        max_ebe_elems = 64_000_000 if state.x.is_cuda else 4_000_000
+        max_ebe_elems = 160_000_000 if state.x.is_cuda else 4_000_000
         if (
             (not self.extra_contact_slices)
             and (not self.fluid_slices)

@@ -103,9 +103,9 @@ class TrainConfig:
     total_steps: int = 600
     unroll_iters: int = 5
     pcg_unroll_iters: int = 6  # Track 14/15 differentiable Exact A-Norm unrolled PCG + Lanczos-Kaporin steps
-    pcg_num_probes: int = 2  # Multi-RHS probes per Super-Graph (use 8 on CUDA for 4x cuBLAS density + 4x lower variance)
+    pcg_num_probes: int = 2  # Multi-RHS probes per Super-Graph (use 12 on CUDA for 6x cuBLAS density + 6x lower variance)
     accum_steps: int = 4  # Track 14 multi-domain mini-batch gradient accumulation
-    batch_size: int = 1  # Disjoint-Union Super-Graph scenes per step (use 24 on Kaggle T4 with Nano)
+    batch_size: int = 1  # Disjoint-Union Super-Graph scenes per step (use 48 on Kaggle T4 with Nano)
     lr: float = 2.0e-3
     min_lr: float = 1.0e-4
     weight_decay: float = 1e-5
@@ -117,10 +117,10 @@ class TrainConfig:
     lambda_sgs: float = 0.30  # Track 10 Metriplectic (L, M, e_sgs) conservative flux loss
     pool_size: int = 32
     saddle_pool_size: int = 8  # Persistent Track 9 Saddle-Point pool (avoids rebuilding 2 scenes + 2 AMGs every 4 steps)
-    saddle_batch_size: int = 1  # Batched Track 9/20 Saddle-Point problems per Super-Graph step (use 6 on CUDA)
-    sgs_batch_size: int = 1  # Batched Track 10/19 Metriplectic SGS 3D cubes per step (use 16 on CUDA)
+    saddle_batch_size: int = 1  # Batched Track 9/20 Saddle-Point problems per Super-Graph step (use 12 on CUDA)
+    sgs_batch_size: int = 1  # Batched Track 10/19 Metriplectic SGS 3D cubes per step (use 32 on CUDA)
     reset_prob: float = 0.14
-    max_scene_age: int = 10  # Max ticks before recycling a persistent pool scene (use 24 with pool=256 on CUDA)
+    max_scene_age: int = 10  # Max ticks before recycling a persistent pool scene (use 28 with pool=512 on CUDA)
     defer_pool_refresh: bool = False  # Defer non-gauge pool AMG metric refreshes and fuse them on the next Super-Graph batch
     rollout_refresh_every: int = 0  # 0 = freeze Head-1 operator across short K-step Stage-1 rollout (matches P-LBFGS)
     val_precompute_hessians: bool = True  # Precompute exact FP64 validation Hessians once (20x faster val, zero AD)
@@ -149,19 +149,19 @@ class TrainConfig:
             total_steps=total_steps,
             unroll_iters=5,
             pcg_unroll_iters=6,
-            pcg_num_probes=8 if is_cuda else 4,
+            pcg_num_probes=12 if is_cuda else 4,
             accum_steps=2,
-            batch_size=24 if is_cuda else 4,
-            lr=2.5e-3 if world_size >= 2 else 2.2e-3,
+            batch_size=48 if is_cuda else 4,
+            lr=3.2e-3 if world_size >= 2 else 2.8e-3,
             min_lr=1.0e-4,
             weight_decay=1e-5,
             grad_clip=1.0,
-            pool_size=256 if is_cuda else 32,
-            saddle_pool_size=24 if is_cuda else 8,
-            saddle_batch_size=6 if is_cuda else 2,
-            sgs_batch_size=16 if is_cuda else 4,
-            reset_prob=0.04 if is_cuda else 0.10,
-            max_scene_age=24 if is_cuda else 10,
+            pool_size=512 if is_cuda else 32,
+            saddle_pool_size=40 if is_cuda else 8,
+            saddle_batch_size=12 if is_cuda else 2,
+            sgs_batch_size=32 if is_cuda else 4,
+            reset_prob=0.025 if is_cuda else 0.10,
+            max_scene_age=28 if is_cuda else 10,
             defer_pool_refresh=is_cuda,
             rollout_refresh_every=0,
             val_precompute_hessians=True,
