@@ -1270,8 +1270,9 @@ def _run_stage1_rollout(
     st_precond: Optional[UnifiedState] = None
     graph_precond: Optional[SheafGraph] = None
     hier_precond: Optional[AmgHierarchy] = None
-    best_precond_E = float(E0_val.item())
     cached_rollout_op: Optional[GeodeLinearOperator] = None
+    all_finite = torch.isfinite(E0_val) & torch.isfinite(cur_g).all()
+    step_snaps: list[tuple[Tensor, UnifiedState, SheafGraph, AmgHierarchy]] = []
 
     for k in range(K):
         if k > 0 and cfg.rollout_refresh_every > 0 and (k % cfg.rollout_refresh_every == 0):
@@ -1291,10 +1292,6 @@ def _run_stage1_rollout(
         )
         if cached_rollout_op is None:
             cached_rollout_op = op_k
-        if k == 0:
-            st_precond = st_before_k
-            graph_precond = graph
-            hier_precond = hier
 
         dq_w = graph.whiten_disp(dq_prop, D_sqrt0, R6_sqrt0)
         dq_w_norm = torch.linalg.norm(dq_w).clamp_min(1e-12)
@@ -1303,21 +1300,19 @@ def _run_stage1_rollout(
         dq_norm = torch.linalg.norm(dq_tr, dim=-1, keepdim=True)
         dq_safe = dq_tr * (0.5 / dq_norm.clamp_min(0.5))
         if stage >= 1:
-            dq_applied, _ = scene.planar_dat_filter(st, dq_safe)
+            dq_applied, _ = scene.planar_dat_filter(st, dq_safe, compute_count=False)
         else:
             dq_applied = dq_safe
+        # Branchlessly freeze state if a prior iteration went non-finite so subsequent refreshes stay finite
+        dq_applied_ok = torch.isfinite(dq_applied).all()
+        all_finite = all_finite & dq_applied_ok
+        dq_applied = torch.where(all_finite, dq_applied, torch.zeros_like(dq_applied))
 
         st = scene.retract(st, dq_applied)
         E_k, g_k = scene.energy_and_grad(st, create_graph=(train_stage1 and k == K - 1))
-        e_k_float = float(E_k.detach().item())
-        if (not math.isfinite(e_k_float)) or (not bool(torch.isfinite(g_k).all().item())):
-            zero = torch.zeros((), dtype=st.x.dtype, device=device)
-            return False, st, None, None, None, zero, zero, zero
-        if k > 0 and e_k_float <= best_precond_E:
-            best_precond_E = e_k_float
-            st_precond = st_before_k
-            graph_precond = graph
-            hier_precond = hier
+        step_fin = torch.isfinite(E_k.detach()) & torch.isfinite(g_k.detach()).all()
+        all_finite = all_finite & step_fin
+        step_snaps.append((E_k.detach(), st_before_k, graph, hier))
 
         if train_stage1:
             de_raw = ((E_k - E0_val) / g0_w_sq).clamp(-100.0, 100.0)
@@ -1336,7 +1331,24 @@ def _run_stage1_rollout(
                 dq_applied.detach(),
                 hierarchy=hier,
             )
-        cur_g = g_k if (train_stage1 and k == K - 1) else g_k.detach()
+        cur_g_raw = g_k if (train_stage1 and k == K - 1) else g_k.detach()
+        cur_g = torch.where(all_finite, cur_g_raw, torch.zeros_like(cur_g_raw))
+
+    # Single packed host transfer replaces 2*K+1 per-iteration CUDA syncs
+    packed_scalars = torch.stack(
+        [all_finite.to(E0_val.dtype), E0_val, *(snap[0] for snap in step_snaps)]
+    ).tolist()
+    if packed_scalars[0] < 0.5:
+        zero = torch.zeros((), dtype=st.x.dtype, device=device)
+        return False, st, None, None, None, zero, zero, zero
+
+    best_precond_E = float(packed_scalars[1])
+    _, st_precond, graph_precond, hier_precond = step_snaps[0]
+    for k in range(1, len(step_snaps)):
+        e_k_float = float(packed_scalars[2 + k])
+        if e_k_float <= best_precond_E:
+            best_precond_E = e_k_float
+            _, st_precond, graph_precond, hier_precond = step_snaps[k]
 
     gK_tilde = graph.whiten_grad(cur_g, D_inv_sqrt0, R6_inv_sqrt0)
     rel_res_sq = (gK_tilde * gK_tilde).sum() / g0_w_sq
@@ -1469,7 +1481,7 @@ def _sgs_flux_loss(
             nx=bn, ny=bn, nz=bn, voxel_size=0.20, dt=1.0 / 60.0, seed=rng.randint(0, 100_000), device=device
         )
         u_pred, e_pred, beta_pred, _ = solver.apply_metriplectic_sgs_with_clumping(
-            u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0
+            u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0, compute_stats=False
         )
         du_ref = u_target - u0
         du_pred = u_pred - u0
@@ -1767,6 +1779,50 @@ def _evaluate_validation_suite(
     return gmean, iters_map
 
 
+def _sample_signature_batch(
+    pool: list[_PoolEntry],
+    batch_size: int,
+    rng: random.Random,
+) -> list[int]:
+    """Sample `batch_size` pool indices grouped by `hierarchy_batch_signature` for maximal Super-Graph fusion.
+
+    Picks the primary signature bucket with probability proportional to its pool share, preserving
+    uniform marginal coverage across every scene in `pool` while packing compatible hierarchies into
+    1 fused Disjoint-Union Super-Graph instead of fragmenting into size-1/2 buckets.
+    """
+    n_pool = len(pool)
+    if batch_size <= 1 or n_pool <= 1:
+        return [rng.randrange(n_pool)]
+    if batch_size >= n_pool:
+        return list(range(n_pool))
+
+    sig_buckets: dict[tuple, list[int]] = {}
+    for idx, entry in enumerate(pool):
+        sig_buckets.setdefault(hierarchy_batch_signature(entry.hierarchy), []).append(idx)
+
+    # Pick anchor index uniformly at random -> selects its signature proportionally to len(bucket)!
+    anchor_idx = rng.randrange(n_pool)
+    anchor_sig = hierarchy_batch_signature(pool[anchor_idx].hierarchy)
+    primary = sig_buckets[anchor_sig]
+    if len(primary) >= batch_size:
+        return rng.sample(primary, batch_size)
+
+    chosen = list(primary)
+    # Top up from remaining buckets preferring larger compatible buckets
+    rem_buckets = [b for s, b in sig_buckets.items() if s != anchor_sig]
+    rng.shuffle(rem_buckets)
+    rem_buckets.sort(key=len, reverse=True)
+    for b in rem_buckets:
+        need = batch_size - len(chosen)
+        if need <= 0:
+            break
+        if len(b) <= need:
+            chosen.extend(b)
+        else:
+            chosen.extend(rng.sample(b, need))
+    return chosen
+
+
 def train_geode(
     solver: GeodeSolver,
     cfg: Optional[TrainConfig] = None,
@@ -1782,29 +1838,9 @@ def train_geode(
     rng = random.Random(cfg.seed)
     torch.manual_seed(cfg.seed)
 
-    # Track 15: Separate gentle LR groups for RG gain (weight decay toward fixed point raw=0 -> gamma=1)
-    # and coarsest regularization / fallback polynomial (no weight decay toward 0).
-    rg_params = []
-    reg_params = []
-    base_params = []
-    for pname, p in solver.named_parameters():
-        if "rg_gain_mlp" in pname or "coarse_gain" in pname:
-            rg_params.append(p)
-        elif "coarsest_reg" in pname or "coarse_poly" in pname:
-            reg_params.append(p)
-        else:
-            base_params.append(p)
-    param_groups = [{"params": base_params, "lr": cfg.lr, "weight_decay": cfg.weight_decay}]
-    if rg_params:
-        param_groups.append({"params": rg_params, "lr": cfg.lr * 0.5, "weight_decay": 1e-4})
-    if reg_params:
-        param_groups.append({"params": reg_params, "lr": cfg.lr * 0.25, "weight_decay": 0.0})
-    optimizer = torch.optim.AdamW(param_groups)
     accum_steps = max(1, min(int(cfg.accum_steps), max(int(cfg.total_steps), 1)))
     num_opt_steps = max(1, math.ceil(cfg.total_steps / float(accum_steps)))
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=num_opt_steps, eta_min=cfg.min_lr
-    )
+    optimizer, scheduler = _make_geode_optimizer(solver, cfg, num_opt_steps)
 
     scfg = solver.cfg
     hier_kwargs = dict(
@@ -1859,7 +1895,10 @@ def train_geode(
         history["val_gmean_iters"].append(best_val_score)
         if cfg.log_every > 0:
             summary0 = " ".join(f"{k}={v}" for k, v in val_map0.items())
-            print(f"[GEODE {GEODE_MODEL_VERSION} val  step    0] gmean={best_val_score:.2f} | {summary0}")
+            print(
+                f"[GEODE {GEODE_MODEL_VERSION} val  step    0] gmean={best_val_score:.2f} | {summary0}",
+                flush=True,
+            )
 
     optimizer.zero_grad(set_to_none=True)
     accum_count = 0
@@ -1874,7 +1913,7 @@ def train_geode(
             frac = step / max(cfg.total_steps, 1)
             stage = 0 if frac < 0.25 else (1 if frac < 0.55 else 2)
 
-            idxs = [rng.randrange(len(pool))] if batch_size == 1 else rng.sample(range(len(pool)), batch_size)
+            idxs = _sample_signature_batch(pool, batch_size, rng)
             valid_entries: list[
                 tuple[int, _PoolEntry, UnifiedState, UnifiedState, SheafGraph, AmgHierarchy, Tensor, Tensor, Tensor]
             ] = []
@@ -2020,7 +2059,8 @@ def train_geode(
                         f"[GEODE {GEODE_MODEL_VERSION} step {step:4d}/{cfg.total_steps} | stg {stage} | {dom_lbl:17s}] "
                         f"loss={loss_val:+.4f} | rel_res={rel_res_val:.4f} | "
                         f"spec={precond_err_val:.3f} | pcgA={pcg_val:+.3f} | "
-                        f"sad={sad_val:+.3f} | lr={scheduler.get_last_lr()[0]:.2e} | {elapsed:.1f}s"
+                        f"sad={sad_val:+.3f} | lr={scheduler.get_last_lr()[0]:.2e} | {elapsed:.1f}s",
+                        flush=True,
                     )
             else:
                 for idx, *_ in valid_entries:
@@ -2039,7 +2079,8 @@ def train_geode(
                     summary = " ".join(f"{k}={v}" for k, v in val_map.items())
                     print(
                         f"[GEODE {GEODE_MODEL_VERSION} val  step {step:4d}] "
-                        f"gmean={val_score:.2f} (best={best_val_score:.2f}){tag} | {summary}"
+                        f"gmean={val_score:.2f} (best={best_val_score:.2f}){tag} | {summary}",
+                        flush=True,
                     )
 
         if accum_count > 0:
@@ -2058,7 +2099,8 @@ def train_geode(
                 summary = " ".join(f"{k}={v}" for k, v in val_map.items())
                 print(
                     f"[GEODE {GEODE_MODEL_VERSION} val  step {cfg.total_steps:4d}] "
-                    f"gmean={val_score:.2f} (best={best_val_score:.2f}){tag} | {summary}"
+                    f"gmean={val_score:.2f} (best={best_val_score:.2f}){tag} | {summary}",
+                    flush=True,
                 )
     finally:
         if compiled_active:
@@ -2158,7 +2200,7 @@ def configure_kaggle_runtime(num_workers: int = 1) -> dict[str, int | str]:
 def _make_geode_optimizer(
     solver: GeodeSolver, cfg: TrainConfig, num_opt_steps: int
 ) -> tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler]:
-    """Construct Track 15 parameter-grouped AdamW + CosineAnnealingLR for one GEODE 0002 tier."""
+    """Construct Track 15 parameter-grouped AdamW (fused on CUDA, foreach on CPU) + CosineAnnealingLR."""
     rg_params = []
     reg_params = []
     base_params = []
@@ -2174,7 +2216,18 @@ def _make_geode_optimizer(
         param_groups.append({"params": rg_params, "lr": cfg.lr * 0.5, "weight_decay": 1e-4})
     if reg_params:
         param_groups.append({"params": reg_params, "lr": cfg.lr * 0.25, "weight_decay": 0.0})
-    opt = torch.optim.AdamW(param_groups)
+    is_cuda = any(p.is_cuda for p in solver.parameters())
+    opt: Optional[torch.optim.Optimizer] = None
+    if is_cuda:
+        try:
+            opt = torch.optim.AdamW(param_groups, fused=True)
+        except (RuntimeError, TypeError):
+            opt = None
+    if opt is None:
+        try:
+            opt = torch.optim.AdamW(param_groups, foreach=True)
+        except (RuntimeError, TypeError):
+            opt = torch.optim.AdamW(param_groups)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=num_opt_steps, eta_min=cfg.min_lr)
     return opt, sched
 
@@ -2191,7 +2244,7 @@ def _eval_sgs_on_sample(
         if len(sgs_sample) == 6:
             u0, edges, e_sgs0, u_target, e_target, beta_target = sgs_sample
             u_pred, e_pred, beta_pred, _ = solver.apply_metriplectic_sgs_with_clumping(
-                u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0
+                u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0, compute_stats=False
             )
             du_ref = u_target - u0
             du_pred = u_pred - u0
@@ -2204,7 +2257,7 @@ def _eval_sgs_on_sample(
             return u_loss + 0.25 * e_loss + 0.25 * b_loss
         u0, edges, e_sgs0, u_target, e_target = sgs_sample
         u_pred, e_pred, _ = solver.apply_metriplectic_sgs(
-            u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0
+            u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_sgs0, compute_stats=False
         )
         du_ref = u_target - u0
         du_pred = u_pred - u0
@@ -2328,7 +2381,8 @@ def train_geode_multi_tier(
             if cfg.log_every > 0:
                 summary0 = " ".join(f"{k}={v}" for k, v in val_map0.items())
                 print(
-                    f"[GEODE {GEODE_MODEL_VERSION} {t:4s} val  step    0] gmean={sc_val:.2f} | {summary0}"
+                    f"[GEODE {GEODE_MODEL_VERSION} {t:4s} val  step    0] gmean={sc_val:.2f} | {summary0}",
+                    flush=True,
                 )
 
     batch_size = max(1, min(int(cfg.batch_size), len(pool)))
@@ -2341,7 +2395,7 @@ def train_geode_multi_tier(
             frac = step / max(cfg.total_steps, 1)
             stage = 0 if frac < 0.25 else (1 if frac < 0.55 else 2)
 
-            idxs = [rng.randrange(len(pool))] if batch_size == 1 else rng.sample(range(len(pool)), batch_size)
+            idxs = _sample_signature_batch(pool, batch_size, rng)
             sampled_entries: list[tuple[int, _PoolEntry]] = []
             for idx in idxs:
                 entry = pool[idx]
@@ -2554,7 +2608,8 @@ def train_geode_multi_tier(
                             f"[GEODE {GEODE_MODEL_VERSION} {t:4s} step {step:4d}/{cfg.total_steps} | stg {stage} | {dom_lbl:12s}] "
                             f"loss={loss_val:+.4f} | rel_res={rel_res_val:.4f} | "
                             f"spec={precond_err_val:.3f} | pcgA={pcg_val:+.3f} | "
-                            f"lr={schedulers[t].get_last_lr()[0]:.2e} | {elapsed:.1f}s"
+                            f"lr={schedulers[t].get_last_lr()[0]:.2e} | {elapsed:.1f}s",
+                            flush=True,
                         )
 
             # 6. Advance shared pool ONCE using lead-tier final rollout states
@@ -2584,7 +2639,8 @@ def train_geode_multi_tier(
                         summary = " ".join(f"{k}={v}" for k, v in val_map.items())
                         print(
                             f"[GEODE {GEODE_MODEL_VERSION} {t:4s} val  step {step:4d}] "
-                            f"gmean={val_score:.2f} (best={best_val_scores[t]:.2f}){tag} | {summary}"
+                            f"gmean={val_score:.2f} (best={best_val_scores[t]:.2f}){tag} | {summary}",
+                            flush=True,
                         )
 
         for t in tier_names:
@@ -2607,7 +2663,8 @@ def train_geode_multi_tier(
                     summary = " ".join(f"{k}={v}" for k, v in val_map.items())
                     print(
                         f"[GEODE {GEODE_MODEL_VERSION} {t:4s} val  step {cfg.total_steps:4d}] "
-                        f"gmean={val_score:.2f} (best={best_val_scores[t]:.2f}){tag} | {summary}"
+                        f"gmean={val_score:.2f} (best={best_val_scores[t]:.2f}){tag} | {summary}",
+                        flush=True,
                     )
     finally:
         if compiled_active:

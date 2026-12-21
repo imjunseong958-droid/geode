@@ -419,7 +419,7 @@ class UnifiedScene:
             total = total + 0.5 * (self.pin_k * (dp * dp).sum(dim=-1)).sum()
 
         # 7. Smooth Contact Barriers + Mollified Coulomb Friction
-        total = total + self._contact_and_friction_energy(st, free_lin)
+        total = total + self._contact_and_friction_energy(st, free_lin_idx)
 
         # 8. Variational Implicit Fluid (Near-Incompressible Bulk Density + Shear Viscosity + Buoyancy)
         if self.fluid_nodes is not None and self.fluid_nodes.numel() > 0:
@@ -463,18 +463,33 @@ class UnifiedScene:
         dtype = st.x.dtype
         device = st.x.device
         e_c = torch.zeros((), dtype=dtype, device=device)
-        if not free_lin.any():
+        has_planes_or_spheres = bool(self.contacts.planes) or bool(self.contacts.spheres)
+        has_rigid_pairs = (
+            self.rigid_pairs is not None
+            and self.rigid_radius is not None
+            and self.rigid_pairs.shape[0] > 1
+        )
+        has_vt = self.contacts.vt_pairs is not None and self.contacts.vt_pairs.numel() > 0
+        if not (has_planes_or_spheres or has_rigid_pairs or has_vt):
+            return e_c
+
+        if free_lin.dtype == torch.bool:
+            free_idx = torch.nonzero(free_lin, as_tuple=False).squeeze(-1)
+        else:
+            free_idx = free_lin
+        if free_idx.numel() == 0:
             return e_c
 
         # Per-node contact radius (0 for cloth/tet points, rigid_radius for rigid bodies).
-        radii = torch.zeros(self.num_nodes, dtype=dtype, device=device)
-        if self.rigid_pairs is not None and self.rigid_radius is not None and self.rigid_pairs.numel() > 0:
-            radii[self.rigid_pairs[:, 0]] = self.rigid_radius
+        if has_planes_or_spheres:
+            radii = torch.zeros(self.num_nodes, dtype=dtype, device=device)
+            if self.rigid_pairs is not None and self.rigid_radius is not None and self.rigid_pairs.numel() > 0:
+                radii[self.rigid_pairs[:, 0]] = self.rigid_radius
 
-        x_free = st.x[free_lin]
-        x_prev_free = st.x_prev[free_lin]
-        r_free = radii[free_lin]
-        dx_free = x_free - x_prev_free
+            x_free = st.x[free_idx]
+            x_prev_free = st.x_prev[free_idx]
+            r_free = radii[free_idx]
+            dx_free = x_free - x_prev_free
 
         # Static planes
         for pl in self.contacts.planes:
@@ -1471,16 +1486,20 @@ class UnifiedScene:
         )
 
     def planar_dat_filter(
-        self, state: UnifiedState, dq: Tensor, gap_retention: float = 0.15
+        self,
+        state: UnifiedState,
+        dq: Tensor,
+        gap_retention: float = 0.15,
+        *,
+        compute_count: bool = True,
     ) -> tuple[Tensor, int]:
         """Differentiable Planar-DAT half-space projection enforcing zero penetration.
 
         Returns (dq_filtered, active_projections). Preserves tangential motion while truncating
         normal penetration, allowing GEODE to observe r_trunc = dq - dq_filtered!
         """
-        is_ang = (self.fiber_kind == FIBER_RIGID_ANG) | (self.fiber_kind == FIBER_ROD_FRAME)
-        is_scalar = self.fiber_kind == FIBER_SCALAR_FIELD
-        lin_mask = (self.free_mask & (~is_ang) & (~is_scalar)).to(dq.dtype)
+        cache = self._get_node_index_cache()
+        lin_mask = cache[4].to(dq.dtype)
         radii = torch.zeros(self.num_nodes, dtype=dq.dtype, device=dq.device)
         if self.rigid_pairs is not None and self.rigid_radius is not None and self.rigid_pairs.numel() > 0:
             radii[self.rigid_pairs[:, 0]] = self.rigid_radius
@@ -1494,7 +1513,8 @@ class UnifiedScene:
             min_d = gap_retention * F.relu(d0)
             d1 = d0 + (dq_out * pl.normal).sum(dim=-1)
             viol = F.relu(min_d - d1) * lin_mask
-            proj_count += int((viol > 1e-9).sum().item())
+            if compute_count:
+                proj_count += int((viol > 1e-9).sum().item())
             dq_out = dq_out + viol.unsqueeze(-1) * pl.normal
 
         # 2. Sphere tangent-plane projection
@@ -1505,7 +1525,8 @@ class UnifiedScene:
             min_d = gap_retention * F.relu(d0)
             d1 = d0 + (dq_out * n_hat).sum(dim=-1)
             viol = F.relu(min_d - d1) * lin_mask
-            proj_count += int((viol > 1e-9).sum().item())
+            if compute_count:
+                proj_count += int((viol > 1e-9).sum().item())
             dq_out = dq_out + viol.unsqueeze(-1) * n_hat
 
         # 3. Rigid-Rigid pairwise mass-weighted separating half-space projection (2 Gauss-Seidel passes)
@@ -1513,25 +1534,37 @@ class UnifiedScene:
             lin_ids = self.rigid_pairs[:, 0]
             M = lin_ids.shape[0]
             ii, jj = torch.triu_indices(M, M, offset=1, device=dq.device)
+            la = lin_ids[ii]
+            lb = lin_ids[jj]
+            wa_all = (1.0 / self.mass[la].clamp_min(1e-6)) * self.free_mask[la].to(dq.dtype)
+            wb_all = (1.0 / self.mass[lb].clamp_min(1e-6)) * self.free_mask[lb].to(dq.dtype)
+            wsum_all = (wa_all + wb_all).clamp_min(1e-12)
             for _ in range(2):
-                pa = state.x[lin_ids[ii]]
-                pb = state.x[lin_ids[jj]]
+                pa = state.x[la]
+                pb = state.x[lb]
                 n_hat, dist = safe_unit(pa - pb, eps=1e-8)
                 d0 = dist.squeeze(-1) - (self.rigid_radius[ii] + self.rigid_radius[jj])
-                rel_dq = (dq_out[lin_ids[ii]] - dq_out[lin_ids[jj]])
+                rel_dq = dq_out[la] - dq_out[lb]
                 d1 = d0 + (rel_dq * n_hat).sum(dim=-1)
                 min_d = gap_retention * F.relu(d0)
                 viol = F.relu(min_d - d1)
                 active = viol > 1e-9
-                if active.any():
-                    proj_count += int(active.sum().item())
-                    wa = (1.0 / self.mass[lin_ids[ii[active]]].clamp_min(1e-6)) * self.free_mask[lin_ids[ii[active]]].to(dq.dtype)
-                    wb = (1.0 / self.mass[lin_ids[jj[active]]].clamp_min(1e-6)) * self.free_mask[lin_ids[jj[active]]].to(dq.dtype)
-                    wsum = (wa + wb).clamp_min(1e-12)
-                    corr = (viol[active] / wsum).unsqueeze(-1) * n_hat[active]
+                if compute_count:
+                    if active.any():
+                        proj_count += int(active.sum().item())
+                        wa = wa_all[active]
+                        wb = wb_all[active]
+                        corr = (viol[active] / wsum_all[active]).unsqueeze(-1) * n_hat[active]
+                        delta_buf = torch.zeros_like(dq_out)
+                        delta_buf.index_add_(0, la[active], wa.unsqueeze(-1) * corr)
+                        delta_buf.index_add_(0, lb[active], -wb.unsqueeze(-1) * corr)
+                        dq_out = dq_out + delta_buf
+                else:
+                    v_act = torch.where(active, viol, torch.zeros_like(viol))
+                    corr = (v_act / wsum_all).unsqueeze(-1) * n_hat
                     delta_buf = torch.zeros_like(dq_out)
-                    delta_buf.index_add_(0, lin_ids[ii[active]], wa.unsqueeze(-1) * corr)
-                    delta_buf.index_add_(0, lin_ids[jj[active]], -wb.unsqueeze(-1) * corr)
+                    delta_buf.index_add_(0, la, wa_all.unsqueeze(-1) * corr)
+                    delta_buf.index_add_(0, lb, -wb_all.unsqueeze(-1) * corr)
                     dq_out = dq_out + delta_buf
 
         # 4. Fluid <-> Dynamic Rigid Sphere separation (mass-weighted two-way buoyancy DAT!)
@@ -1554,19 +1587,30 @@ class UnifiedScene:
             min_d = gap_retention * F.relu(d0)
             viol = F.relu(min_d - d1)
             act = viol > 1e-9
-            if act.any():
-                fi, ri = act.nonzero(as_tuple=True)
-                proj_count += int(fi.numel())
-                wf = (1.0 / self.mass[fnodes[fi]].clamp_min(1e-6)) * self.free_mask[fnodes[fi]].to(dq.dtype)
-                wr = (1.0 / self.mass[rlin[ri]].clamp_min(1e-6)) * self.free_mask[rlin[ri]].to(dq.dtype)
+            if compute_count:
+                if act.any():
+                    fi, ri = act.nonzero(as_tuple=True)
+                    proj_count += int(fi.numel())
+                    wf = (1.0 / self.mass[fnodes[fi]].clamp_min(1e-6)) * self.free_mask[fnodes[fi]].to(dq.dtype)
+                    wr = (1.0 / self.mass[rlin[ri]].clamp_min(1e-6)) * self.free_mask[rlin[ri]].to(dq.dtype)
+                    wsum = (wf + wr).clamp_min(1e-12)
+                    corr = (viol[fi, ri] / wsum).unsqueeze(-1) * n_fr[fi, ri]
+                    delta_buf = torch.zeros_like(dq_out)
+                    delta_buf.index_add_(0, fnodes[fi], wf.unsqueeze(-1) * corr)
+                    delta_buf.index_add_(0, rlin[ri], -wr.unsqueeze(-1) * corr)
+                    dq_out = dq_out + delta_buf
+            else:
+                v_act = torch.where(act, viol, torch.zeros_like(viol))
+                wf = ((1.0 / self.mass[fnodes].clamp_min(1e-6)) * self.free_mask[fnodes].to(dq.dtype)).unsqueeze(1)
+                wr = ((1.0 / self.mass[rlin].clamp_min(1e-6)) * self.free_mask[rlin].to(dq.dtype)).unsqueeze(0)
                 wsum = (wf + wr).clamp_min(1e-12)
-                corr = (viol[fi, ri] / wsum).unsqueeze(-1) * n_fr[fi, ri]
+                corr = (v_act / wsum).unsqueeze(-1) * n_fr  # (Nf, M, 3)
                 delta_buf = torch.zeros_like(dq_out)
-                delta_buf.index_add_(0, fnodes[fi], wf.unsqueeze(-1) * corr)
-                delta_buf.index_add_(0, rlin[ri], -wr.unsqueeze(-1) * corr)
+                delta_buf.index_add_(0, fnodes, (wf.unsqueeze(-1) * corr).sum(dim=1))
+                delta_buf.index_add_(0, rlin, -(wr.unsqueeze(-1) * corr).sum(dim=0))
                 dq_out = dq_out + delta_buf
 
-        return dq_out * stalk_lane_mask(self.fiber_kind, self.free_mask, dq.dtype), proj_count
+        return dq_out * self.lane_mask(dq.dtype), proj_count
 
     @torch.no_grad()
     def count_penetrations(self, state: UnifiedState, tol: float = 1e-4) -> int:
@@ -3979,6 +4023,8 @@ def make_surface_radiosity_dsa_scene(
     grid_lookup: dict[tuple[int, int, int, int], int] = {}
 
     def _add_face(room_id: int, face_id: int, x_off: float, nrm: tuple[float, float, float], r_base: float, e_base: float):
+        jitters = torch.rand(gn * gn, generator=g_rng).tolist()
+        j_idx = 0
         for iu in range(gn):
             for iv in range(gn):
                 u_c = (iu + 0.5) * h
@@ -3993,7 +4039,8 @@ def make_surface_radiosity_dsa_scene(
                 else:  # outer side wall
                     px = -1.9 if room_id == 0 else 1.9
                     pos = (px, u_c, v_c - 1.0)
-                jitter = float(torch.rand(1, generator=g_rng).item())
+                jitter = jitters[j_idx]
+                j_idx += 1
                 r_loc = max(0.15, min(0.92, r_base * (0.88 + 0.18 * jitter)))
                 e_loc = e_base * (0.4 + 0.6 * (iu / max(gn - 1, 1))) if e_base > 0.0 else 0.0
                 idx = len(probes)

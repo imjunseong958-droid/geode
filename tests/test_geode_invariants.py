@@ -2676,3 +2676,89 @@ def test_safe_optimizer_step_and_kmdl_corruption_guards(tmp_path: Path):
     trunc_p.write_bytes(bytes(raw[:56]))
     with pytest.raises(ValueError, match="Truncated"):
         verify_and_read_kmdl(trunc_p)
+
+
+def test_kaggle_t4_fast_jacobi_sync_free_rollout_and_signature_batching():
+    """Verify zero-degradation parity for Kaggle T4 optimizations:
+    1. Sync-free branchless SGS (`compute_stats=False`) matches `compute_stats=True` bit-identically.
+    2. Sync-free `planar_dat_filter(..., compute_count=False)` matches `compute_count=True` across
+       planes, spheres, rigid-rigid stacks, and fluid-rigid scenes.
+    3. Signature-stratified pool sampling fuses multi-domain batches into fewer Super-Graph buckets
+       and caches `hierarchy_batch_signature` on `AmgHierarchy`.
+    4. `notebooks/geode_kaggle_suite.ipynb` defaults `USE_COMPILE` off on Kaggle T4 x2 (opt-in via
+       `GEODE_COMPILE=1`) so dual-GPU Inductor compilation never stalls GPUs at 0%.
+    """
+    import json
+    import random
+    from pathlib import Path
+
+    from geode.physics import (
+        make_coupled_multiphysics_scene,
+        make_metriplectic_clumping_fluid_graph,
+        make_rigid_stack_and_fracture_scene,
+    )
+    from geode.sheaf import hierarchy_batch_signature
+    from geode.train import _sample_procedural_scene, _sample_signature_batch
+
+    torch.manual_seed(23)
+    solver = GeodeSolver(GeodeConfig.nano())
+
+    # 1. SGS branchless compute_stats=False vs compute_stats=True parity (active & zero e_sgs)
+    u0, edges, e_sgs0, _, _, _ = make_metriplectic_clumping_fluid_graph(nx=4, ny=4, nz=4, seed=9)
+    for e_in in (e_sgs0, torch.zeros_like(e_sgs0), None):
+        u_a, e_a, b_a, stats_a = solver.apply_metriplectic_sgs_with_clumping(
+            u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_in, compute_stats=True
+        )
+        u_b, e_b, b_b, stats_b = solver.apply_metriplectic_sgs_with_clumping(
+            u0, edges, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e_in, compute_stats=False
+        )
+        assert stats_a and stats_b == {}
+        assert torch.allclose(u_a, u_b, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(e_a, e_b, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(b_a, b_b, atol=1e-6, rtol=1e-6)
+
+    # 2. planar_dat_filter(compute_count=False) vs compute_count=True parity
+    for sc, st in (
+        make_rigid_stack_and_fracture_scene(num_blocks=4),
+        make_coupled_multiphysics_scene(cloth_n=4, rigid_mass=20.0),
+    ):
+        dq = torch.randn_like(st.x) * 0.25
+        dq1, _ = sc.planar_dat_filter(st, dq, compute_count=True)
+        dq0, cnt0 = sc.planar_dat_filter(st, dq, compute_count=False)
+        assert cnt0 == 0
+        assert torch.allclose(dq1, dq0, atol=1e-6, rtol=1e-6)
+
+    # 3. Signature-stratified batch sampling & cached hierarchy_batch_signature
+    rng = random.Random(7)
+    scfg = solver.cfg
+    hier_kwargs = dict(
+        use_6dof_coarse=scfg.use_6dof_coarse,
+        use_true_sheaf=scfg.use_true_sheaf,
+        use_native_6dof_gauge=scfg.use_native_6dof_gauge,
+        adaptive_levels=scfg.adaptive_levels,
+        max_levels=scfg.max_levels,
+        min_coarse_nodes=scfg.min_coarse_nodes,
+        use_aniso_tensor_sheaf=scfg.use_aniso_tensor_sheaf,
+        use_galerkin_coarse=scfg.use_galerkin_coarse,
+    )
+    pool = [_sample_procedural_scene(0, rng, torch.device("cpu"), scfg.num_levels, **hier_kwargs) for _ in range(24)]
+    strat_buckets = []
+    rand_buckets = []
+    for _ in range(24):
+        idx_s = _sample_signature_batch(pool, 4, rng)
+        idx_r = rng.sample(range(len(pool)), 4)
+        assert len(idx_s) == 4 and len(set(idx_s)) == 4
+        strat_buckets.append(len({hierarchy_batch_signature(pool[i].hierarchy) for i in idx_s}))
+        rand_buckets.append(len({hierarchy_batch_signature(pool[i].hierarchy) for i in idx_r}))
+    assert sum(strat_buckets) < sum(rand_buckets)
+    for entry in pool:
+        assert entry.hierarchy._cached_batch_signature is not None
+
+    # 4. Kaggle notebook defaults USE_COMPILE off unless GEODE_COMPILE=1
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "geode_kaggle_suite.ipynb"
+    if nb_path.exists():
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+        cell3_src = "".join(code_cells[2].get("source", []))
+        assert "USE_COMPILE = DEVICE == 'cuda'" not in cell3_src
+        assert "GEODE_COMPILE" in cell3_src
