@@ -338,6 +338,8 @@ class AmgLevel:
     _coarse_edge_cache: Optional[tuple] = field(default=None, repr=False)
     _cached_free_idx: Optional[Tensor] = field(default=None, repr=False)
     _cached_batched_free: Optional[tuple[Tensor, Tensor, int, list[Tensor], bool]] = field(default=None, repr=False)
+    _cached_op_static: Optional[dict] = field(default=None, repr=False)
+    is_all_scalar: bool = False
     # Disjoint-Union Super-Graph batch metadata (None for single-graph hierarchies)
     batch_node_counts: Optional[tuple[int, ...]] = None
     batch_node_offsets: Optional[tuple[int, ...]] = None
@@ -405,7 +407,7 @@ class SheafGraph:
         return mask
 
     def whiten_blocks(
-        self, eps: float = 1e-8
+        self, eps: float = 1e-8, *, diagonal_only: bool = False
     ) -> tuple[Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
         """Compute exact O(3)-equivariant (D^{1/2}, D^{-1/2}) for all stalks (3x3 or 6x6)."""
         can_cache = (not self.D_phys.requires_grad) and (
@@ -423,6 +425,18 @@ class SheafGraph:
             dof_dim=d,
             lane_free_mask=self.lane_free_mask,
         )
+        if diagonal_only and d == 3 and (self.rigid_pairs is None or self.rigid_pairs.numel() == 0):
+            orig_dtype = self.D_phys.dtype
+            diag = torch.diagonal(self.D_phys.to(torch.float64), dim1=-2, dim2=-1).clamp_min(eps)
+            p_diag = torch.diagonal(P0.to(torch.float64), dim1=-2, dim2=-1)
+            s = torch.sqrt(diag) * p_diag
+            inv_s = (1.0 / torch.sqrt(diag)) * p_diag
+            D_sqrt = torch.diag_embed(s).to(orig_dtype)
+            D_inv_sqrt = torch.diag_embed(inv_s).to(orig_dtype)
+            if can_cache:
+                self._whiten_cache = (eps, D_sqrt, D_inv_sqrt, None, None)
+            return D_sqrt, D_inv_sqrt, None, None
+
         if d == 6:
             D_masked = torch.bmm(P0, torch.bmm(self.D_phys, P0))
             D_sqrt, D_inv_sqrt, _ = sym_pinv_sqrt(D_masked, rel_tol=1e-6, abs_eps=eps)
@@ -1438,6 +1452,8 @@ def _compute_mass_and_phi_blocks(
     D_inv_sqrt: Tensor,
     D_mass: Optional[Tensor],
     P_active: Optional[Tensor] = None,
+    *,
+    diagonal_only: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Compute exact O(d)-equivariant commuting `(M_tilde, Phi, Phi_sqrt, Phi_inv_safe, Q_inv_sqrt, Phi_inv_sqrt_capped)`.
 
@@ -1461,6 +1477,34 @@ def _compute_mass_and_phi_blocks(
         z = torch.zeros_like(D_inv_sqrt)
         p = P_active.clone()
         return z, p, p.clone(), p.clone(), p.clone(), p.clone()
+
+    if diagonal_only:
+        d_inv = torch.diagonal(D_inv_sqrt.to(torch.float64), dim1=-2, dim2=-1)
+        d_m = torch.diagonal(D_mass.to(torch.float64), dim1=-2, dim2=-1)
+        p_d = torch.diagonal(P_active.to(torch.float64), dim1=-2, dim2=-1)
+        is_act = p_d > 0.5
+        mu = torch.where(is_act, (d_inv * d_m * d_inv).clamp(0.0, 1.0), torch.zeros_like(d_inv))
+        phi_ev = torch.where(is_act, (1.0 - mu).clamp_min(0.0), torch.zeros_like(mu))
+        phi_sqrt_ev = torch.sqrt(phi_ev)
+        phi_inv_ev = torch.where(
+            is_act & (phi_ev > 1e-8), 1.0 / phi_ev.clamp_min(1e-8), torch.zeros_like(mu)
+        )
+        q_inv_sqrt_ev = torch.where(
+            is_act, 1.0 / torch.sqrt((1.0 - 0.5 * mu).clamp_min(0.25)), torch.zeros_like(mu)
+        )
+        phi_is_cap_ev = torch.where(
+            is_act & (phi_ev > 1e-3),
+            1.0 / torch.sqrt(phi_ev.clamp_min(1e-3)),
+            torch.zeros_like(mu),
+        )
+        return (
+            torch.diag_embed(mu).to(orig_dtype),
+            torch.diag_embed(phi_ev).to(orig_dtype),
+            torch.diag_embed(phi_sqrt_ev).to(orig_dtype),
+            torch.diag_embed(phi_inv_ev).to(orig_dtype),
+            torch.diag_embed(q_inv_sqrt_ev).to(orig_dtype),
+            torch.diag_embed(phi_is_cap_ev).to(orig_dtype),
+        )
 
     M_raw = torch.bmm(D_inv_sqrt, torch.bmm(D_mass, D_inv_sqrt))
     M_raw = torch.bmm(P_active, torch.bmm(M_raw, P_active))
@@ -1613,6 +1657,8 @@ def compute_anisotropic_sheaf_edge_tensors(
             rel_tol=1e-12,
             is_A_scalar_eye=is_iso_eye,
             A_scalar=k_e,
+            all_A_scalar_eye=True if level.is_all_scalar else None,
+            diagonal_only=level.is_all_scalar,
         )
     else:
         # Track 11 ablation: legacy isotropic scalar edge stiffness (exhibits 10^5x cloth collapse)
@@ -1635,7 +1681,11 @@ def compute_anisotropic_sheaf_edge_tensors(
     DKD = torch.bmm(level.D_inv_sqrt, torch.bmm(K_deg, level.D_inv_sqrt))
     G_q = torch.bmm(Q_inv_sqrt, torch.bmm(DKD, Q_inv_sqrt))
     G_q = 0.5 * (G_q + G_q.transpose(-1, -2))
-    rho_v = sym_psd_spectral_radius_bound(G_q, squarings=5)
+    if level.is_all_scalar:
+        pad = 1.0 + (1e-12 if dtype == torch.float64 else 1e-5)
+        rho_v = G_q[:, 0, 0].clamp_min(0.0) * pad
+    else:
+        rho_v = sym_psd_spectral_radius_bound(G_q, squarings=5)
 
     if is_galerkin_precomputed:
         # Exact Galerkin coarse edge tensors already carry the exact physical scale from the
@@ -1651,20 +1701,24 @@ def compute_anisotropic_sheaf_edge_tensors(
             if level.Phi_inv_sqrt_capped is not None:
                 Phi_is_mat = level.Phi_inv_sqrt_capped
             else:
-                phi_eig, phi_Q = _safe_sym_eigh(level.Phi_blocks.to(torch.float64))
+                phi_eig, phi_Q = _safe_sym_eigh(level.Phi_blocks.to(torch.float64), diagonal_only=level.is_all_scalar)
                 act_p = phi_eig > 1e-3
                 phi_is = torch.where(act_p, 1.0 / torch.sqrt(phi_eig.clamp_min(1e-3)), torch.zeros_like(phi_eig))
                 Phi_is_mat = ((phi_Q * phi_is.unsqueeze(-2)) @ phi_Q.transpose(-1, -2)).to(dtype)
             G_phi = torch.bmm(Phi_is_mat, torch.bmm(DKD, Phi_is_mat))
             G_phi = 0.5 * (G_phi + G_phi.transpose(-1, -2))
-            rho_phi = sym_psd_spectral_radius_bound(G_phi, squarings=5)
+            if level.is_all_scalar:
+                pad = 1.0 + (1e-12 if dtype == torch.float64 else 1e-5)
+                rho_phi = G_phi[:, 0, 0].clamp_min(0.0) * pad
+            else:
+                rho_phi = sym_psd_spectral_radius_bound(G_phi, squarings=5)
             rho_v = torch.maximum(rho_v, rho_phi)
         rho_e = torch.maximum(rho_v[edges.src], rho_v[edges.dst])
         active_e = rho_e > 0.0
         inv_rho = torch.where(active_e, 1.0 / rho_e.clamp_min(1e-30), torch.zeros_like(rho_e))
 
     W_hat = W_tilde * inv_rho[:, None, None]
-    W_sqrt_hat = sym_psd_sqrt(W_hat, rel_tol=1e-12)
+    W_sqrt_hat = sym_psd_sqrt(W_hat, rel_tol=1e-12, diagonal_only=level.is_all_scalar)
 
     tr_raw = torch.diagonal(W_raw, dim1=-2, dim2=-1).sum(dim=-1).clamp_min(1e-30)
     tr_tilde = torch.diagonal(W_tilde, dim1=-2, dim2=-1).sum(dim=-1).clamp_min(0.0)
@@ -2541,6 +2595,7 @@ def _coarsen_level_with_f2c(
         )
 
     # Assemble coarse physical metric D_coarse (True Galerkin D_c^gal vs legacy D_sum ablation)
+    diag_scalar = prev.is_all_scalar and (c_dof == 3)
     if use_galerkin_coarse:
         D_gal64 = K_deg_c_inter64 + 1e-8 * D_sum64
         if D_mass_c is not None:
@@ -2550,11 +2605,21 @@ def _coarsen_level_with_f2c(
         D_gal64 = torch.bmm(Pc64_m, torch.bmm(D_gal64, Pc64_m))
         D_gal64 = 0.5 * (D_gal64 + D_gal64.transpose(-1, -2))
         D_coarse = D_gal64.to(dtype)
-        Dc_sqrt64, Dc_inv_sqrt64, _ = sym_pinv_sqrt(
-            D_gal64, rel_tol=1e-12, abs_eps=min(abs_pinv_eps, 1e-30)
-        )
-        Dc_sqrt = torch.bmm(Pc64_m, torch.bmm(Dc_sqrt64, Pc64_m)).to(dtype)
-        Dc_inv_sqrt = torch.bmm(Pc64_m, torch.bmm(Dc_inv_sqrt64, Pc64_m)).to(dtype)
+        if diag_scalar:
+            diag = torch.diagonal(D_gal64, dim1=-2, dim2=-1)
+            abs_thr = min(abs_pinv_eps, 1e-30)
+            lam_max = diag.amax(dim=-1, keepdim=True).clamp_min(abs_thr)
+            act = diag > (1e-12 * lam_max).clamp_min(abs_thr)
+            safe = torch.where(act, diag.clamp_min(abs_thr), torch.ones_like(diag))
+            p_d = torch.diagonal(Pc64_m, dim1=-2, dim2=-1)
+            Dc_sqrt = torch.diag_embed(torch.where(act, torch.sqrt(safe), torch.zeros_like(diag)) * p_d).to(dtype)
+            Dc_inv_sqrt = torch.diag_embed(torch.where(act, 1.0 / torch.sqrt(safe), torch.zeros_like(diag)) * p_d).to(dtype)
+        else:
+            Dc_sqrt64, Dc_inv_sqrt64, _ = sym_pinv_sqrt(
+                D_gal64, rel_tol=1e-12, abs_eps=min(abs_pinv_eps, 1e-30)
+            )
+            Dc_sqrt = torch.bmm(Pc64_m, torch.bmm(Dc_sqrt64, Pc64_m)).to(dtype)
+            Dc_inv_sqrt = torch.bmm(Pc64_m, torch.bmm(Dc_inv_sqrt64, Pc64_m)).to(dtype)
     else:
         assert D_sum_sqrt is not None and D_sum_inv_sqrt is not None
         D_coarse = D_sum
@@ -2562,7 +2627,7 @@ def _coarsen_level_with_f2c(
         Dc_inv_sqrt = D_sum_inv_sqrt
 
     Mc_tilde, Phic, Phic_sqrt, Phic_inv_safe, Qc_inv_sqrt, Phic_is_cap = _compute_mass_and_phi_blocks(
-        Dc_inv_sqrt, _combine_nodal_metric(D_mass_c, D_ext_c), Pc_act
+        Dc_inv_sqrt, _combine_nodal_metric(D_mass_c, D_ext_c), Pc_act, diagonal_only=diag_scalar
     )
     if use_galerkin_coarse:
         tr_m = torch.diagonal(Mc_tilde, dim1=-2, dim2=-1).sum(dim=-1).clamp_min(0.0)
@@ -2607,6 +2672,7 @@ def _coarsen_level_with_f2c(
         nullspace_zero_mean=zm_c,
         Phi_inv_sqrt_capped=Phic_is_cap,
         _coarse_edge_cache=edge_cache,
+        is_all_scalar=diag_scalar,
     )
     compute_anisotropic_sheaf_edge_tensors(
         lvl,
@@ -2651,59 +2717,11 @@ def build_amg_hierarchy(
         work_graph, gauge_map = graph, None
 
     d0 = work_graph.dof_dim
-    D_sqrt0, D_inv_sqrt0, _, _ = work_graph.whiten_blocks(eps=eps)
-    P_act0 = stalk_active_proj(
-        work_graph.fiber_kind,
-        work_graph.free_mask,
-        work_graph.D_phys.dtype,
-        dof_dim=d0,
-        lane_free_mask=work_graph.lane_free_mask,
-    )
-    M_tilde0, Phi0, Phi_sqrt0, Phi_inv0, Q_inv_sqrt0, Phi_is_cap0 = _compute_mass_and_phi_blocks(
-        D_inv_sqrt0, _combine_nodal_metric(work_graph.D_mass, work_graph.D_ext), P_act0
-    )
-    lvl0 = AmgLevel(
-        num_nodes=work_graph.num_nodes,
-        edges=work_graph.edges,
-        dof_dim=d0,
-        fine_to_coarse=None,
-        D_phys=work_graph.D_phys,
-        D_mass=work_graph.D_mass,
-        D_ext=work_graph.D_ext,
-        D_sum=work_graph.D_phys,
-        D_sqrt=D_sqrt0,
-        D_inv_sqrt=D_inv_sqrt0,
-        P_active=P_act0,
-        M_tilde=M_tilde0,
-        Phi_blocks=Phi0,
-        Phi_sqrt=Phi_sqrt0,
-        Phi_inv_safe=Phi_inv0,
-        Q_inv_sqrt=Q_inv_sqrt0,
-        R_blocks=None,
-        B_transfer=None,
-        node_pos=work_graph.node_pos,
-        coarse_radius=work_graph.node_radius,
-        fiber_kind=work_graph.fiber_kind,
-        stiff_ratio=work_graph.stiff_ratio,
-        free_mask=work_graph.free_mask,
-        lane_free_mask=work_graph.lane_free_mask,
-        nullspace_zero_mean=work_graph.nullspace_zero_mean,
-        Phi_inv_sqrt_capped=Phi_is_cap0,
-    )
-    compute_anisotropic_sheaf_edge_tensors(
-        lvl0,
-        use_true_sheaf=use_true_sheaf,
-        use_aniso_tensor_sheaf=use_aniso_tensor_sheaf,
-    )
-    levels: list[AmgLevel] = [lvl0]
-
-    # Near-Nullspace Fiber Selection: pure isotropic 3-DOF Laplacians (iso_ratio >= 0.95, e.g.
-    # scalar Poisson fluid and linearized DEC cotangent cloth) have 3-DOF R^3 constant translation
-    # near-nullspace (NOT 6-DOF SE(3) rigid rotations). Only lift 3-DOF -> 6-DOF coarse stalks when
-    # anisotropic elastic edges (iso_ratio < 0.95) or rotational/rigid stalks exist.
+    # Evaluate graph-level scalar/anisotropy flags ONCE via a single packed sync so pure scalar
+    # domains bypass 3x3 eigensolvers & Schatten loops right from Level 0!
     dev0 = work_graph.D_phys.device
     zero_i = torch.zeros((), dtype=torch.long, device=dev0)
-    e0 = lvl0.edges
+    e0 = work_graph.edges
     if e0.num_edges > 0:
         is_sc0 = (work_graph.fiber_kind[e0.src] == FIBER_SCALAR_FIELD) | (
             work_graph.fiber_kind[e0.dst] == FIBER_SCALAR_FIELD
@@ -2737,7 +2755,6 @@ def build_amg_hierarchy(
         D_all = work_graph.D_phys
         tr3 = (D_all[:, 0, 0] + D_all[:, 1, 1] + D_all[:, 2, 2]) / 3.0
         frob2 = (D_all * D_all).sum(dim=(-2, -1))
-        # Exact identity: ||D - (tr(D)/3) I||_F^2 == ||D||_F^2 - (tr(D)^2 / 3) == ||D||_F^2 - 3 * tr3^2
         dev2 = (frob2 - 3.0 * tr3 * tr3).clamp_min(0.0)
         has_aniso_diag_t = (free_ns & (frob2 > 1e-24) & (dev2 > 0.01 * frob2)).any().to(torch.long)
     else:
@@ -2760,7 +2777,62 @@ def build_amg_hierarchy(
             has_aniso_diag_t,
         ]
     ).tolist()
-    all_scalar = bool(all_scalar_i)
+    all_scalar = bool(all_scalar_i) and (d0 == 3)
+
+    D_sqrt0, D_inv_sqrt0, _, _ = work_graph.whiten_blocks(eps=eps, diagonal_only=all_scalar)
+    P_act0 = stalk_active_proj(
+        work_graph.fiber_kind,
+        work_graph.free_mask,
+        work_graph.D_phys.dtype,
+        dof_dim=d0,
+        lane_free_mask=work_graph.lane_free_mask,
+    )
+    M_tilde0, Phi0, Phi_sqrt0, Phi_inv0, Q_inv_sqrt0, Phi_is_cap0 = _compute_mass_and_phi_blocks(
+        D_inv_sqrt0,
+        _combine_nodal_metric(work_graph.D_mass, work_graph.D_ext),
+        P_act0,
+        diagonal_only=all_scalar,
+    )
+    lvl0 = AmgLevel(
+        num_nodes=work_graph.num_nodes,
+        edges=work_graph.edges,
+        dof_dim=d0,
+        fine_to_coarse=None,
+        D_phys=work_graph.D_phys,
+        D_mass=work_graph.D_mass,
+        D_ext=work_graph.D_ext,
+        D_sum=work_graph.D_phys,
+        D_sqrt=D_sqrt0,
+        D_inv_sqrt=D_inv_sqrt0,
+        P_active=P_act0,
+        M_tilde=M_tilde0,
+        Phi_blocks=Phi0,
+        Phi_sqrt=Phi_sqrt0,
+        Phi_inv_safe=Phi_inv0,
+        Q_inv_sqrt=Q_inv_sqrt0,
+        R_blocks=None,
+        B_transfer=None,
+        node_pos=work_graph.node_pos,
+        coarse_radius=work_graph.node_radius,
+        fiber_kind=work_graph.fiber_kind,
+        stiff_ratio=work_graph.stiff_ratio,
+        free_mask=work_graph.free_mask,
+        lane_free_mask=work_graph.lane_free_mask,
+        nullspace_zero_mean=work_graph.nullspace_zero_mean,
+        Phi_inv_sqrt_capped=Phi_is_cap0,
+        is_all_scalar=all_scalar,
+    )
+    compute_anisotropic_sheaf_edge_tensors(
+        lvl0,
+        use_true_sheaf=use_true_sheaf,
+        use_aniso_tensor_sheaf=use_aniso_tensor_sheaf,
+    )
+    levels: list[AmgLevel] = [lvl0]
+
+    # Near-Nullspace Fiber Selection: pure isotropic 3-DOF Laplacians (iso_ratio >= 0.95, e.g.
+    # scalar Poisson fluid and linearized DEC cotangent cloth) have 3-DOF R^3 constant translation
+    # near-nullspace (NOT 6-DOF SE(3) rigid rotations). Only lift 3-DOF -> 6-DOF coarse stalks when
+    # anisotropic elastic edges (iso_ratio < 0.95) or rotational/rigid stalks exist.
     needs_6dof_coarse = (not all_scalar) and (
         bool(has_aniso_edges_i)
         or bool(has_aniso_diag_i)
@@ -2884,7 +2956,8 @@ def refresh_amg_metrics(
         )
 
     d0 = work_graph.dof_dim
-    D_sqrt0, D_inv_sqrt0, _, _ = work_graph.whiten_blocks(eps=eps)
+    all_scalar0 = hierarchy.levels[0].is_all_scalar and (d0 == 3)
+    D_sqrt0, D_inv_sqrt0, _, _ = work_graph.whiten_blocks(eps=eps, diagonal_only=all_scalar0)
     P_act0 = stalk_active_proj(
         work_graph.fiber_kind,
         work_graph.free_mask,
@@ -2893,8 +2966,12 @@ def refresh_amg_metrics(
         lane_free_mask=work_graph.lane_free_mask,
     )
     M_tilde0, Phi0, Phi_sqrt0, Phi_inv0, Q_inv_sqrt0, Phi_is_cap0 = _compute_mass_and_phi_blocks(
-        D_inv_sqrt0, _combine_nodal_metric(work_graph.D_mass, work_graph.D_ext), P_act0
+        D_inv_sqrt0,
+        _combine_nodal_metric(work_graph.D_mass, work_graph.D_ext),
+        P_act0,
+        diagonal_only=all_scalar0,
     )
+    old_lvl0 = hierarchy.levels[0]
     lvl0 = AmgLevel(
         num_nodes=work_graph.num_nodes,
         edges=work_graph.edges,
@@ -2922,6 +2999,11 @@ def refresh_amg_metrics(
         lane_free_mask=work_graph.lane_free_mask,
         nullspace_zero_mean=work_graph.nullspace_zero_mean,
         Phi_inv_sqrt_capped=Phi_is_cap0,
+        is_all_scalar=all_scalar0,
+        batch_node_counts=old_lvl0.batch_node_counts,
+        batch_node_offsets=old_lvl0.batch_node_offsets,
+        batch_graph_id=old_lvl0.batch_graph_id,
+        batch_level0_counts=old_lvl0.batch_level0_counts,
     )
     compute_anisotropic_sheaf_edge_tensors(
         lvl0,
@@ -2944,8 +3026,13 @@ def refresh_amg_metrics(
             use_true_sheaf=use_true_sheaf,
             use_aniso_tensor_sheaf=use_aniso,
             use_galerkin_coarse=use_galerkin,
-            reuse_edge_cache=old_lvl._coarse_edge_cache,
+            reuse_edge_cache=None if old_lvl.batch_node_counts is not None else old_lvl._coarse_edge_cache,
         )
+        if old_lvl.batch_node_counts is not None:
+            lvl_next.batch_node_counts = old_lvl.batch_node_counts
+            lvl_next.batch_node_offsets = old_lvl.batch_node_offsets
+            lvl_next.batch_graph_id = old_lvl.batch_graph_id
+            lvl_next.batch_level0_counts = old_lvl.batch_level0_counts
         new_levels.append(lvl_next)
 
     return AmgHierarchy(
@@ -3133,26 +3220,14 @@ def _cat_opt_node_tensor(
 
 
 @torch.no_grad()
-def merge_amg_hierarchies(
-    graphs: list[SheafGraph],
-    hierarchies: list[AmgHierarchy],
-) -> tuple[SheafGraph, AmgHierarchy]:
-    """Merge B structurally compatible `(SheafGraph, AmgHierarchy)` pairs into a single
-    block-diagonal Disjoint-Union Super-Graph so `build_operator()` and `apply_whitened()` execute
-    all B graphs simultaneously with zero cross-graph coupling and exact mathematical equivalence.
-    """
-    B = len(hierarchies)
-    if B == 0:
-        raise ValueError("merge_amg_hierarchies requires at least one hierarchy")
-    if B == 1:
-        return graphs[0], hierarchies[0]
-
-    h0 = hierarchies[0]
-    n_lvls = h0.num_levels
+def merge_sheaf_graphs(graphs: list[SheafGraph]) -> SheafGraph:
+    """Merge B `SheafGraph` objects into one block-diagonal Disjoint-Union `SheafGraph`."""
+    if len(graphs) == 0:
+        raise ValueError("merge_sheaf_graphs requires at least one graph")
+    if len(graphs) == 1:
+        return graphs[0]
     dtype = graphs[0].D_phys.dtype
     device = graphs[0].D_phys.device
-
-    # Merge Level-0 external SheafGraph
     g_counts = [g.num_nodes for g in graphs]
     g_offsets = [0]
     for n in g_counts:
@@ -3185,7 +3260,7 @@ def merge_amg_hierarchies(
     ]
     super_rigid_pairs = torch.cat(rp_parts, dim=0) if rp_parts else None
     super_D_rigid6 = torch.cat(r6_parts, dim=0) if r6_parts else None
-    super_graph = SheafGraph(
+    return SheafGraph(
         num_nodes=g_offsets[-1],
         fiber_kind=torch.cat([g.fiber_kind for g in graphs], dim=0),
         free_mask=torch.cat([g.free_mask for g in graphs], dim=0),
@@ -3203,6 +3278,31 @@ def merge_amg_hierarchies(
         node_radius=_cat_opt_node_tensor([g.node_radius for g in graphs], g_counts, (), dtype, device),
         lane_free_mask=super_g_lfm,
     )
+
+
+@torch.no_grad()
+def merge_amg_hierarchies(
+    graphs: list[SheafGraph],
+    hierarchies: list[AmgHierarchy],
+) -> tuple[SheafGraph, AmgHierarchy]:
+    """Merge B structurally compatible `(SheafGraph, AmgHierarchy)` pairs into a single
+    block-diagonal Disjoint-Union Super-Graph so `build_operator()` and `apply_whitened()` execute
+    all B graphs simultaneously with zero cross-graph coupling and exact mathematical equivalence.
+    """
+    B = len(hierarchies)
+    if B == 0:
+        raise ValueError("merge_amg_hierarchies requires at least one hierarchy")
+    if B == 1:
+        return graphs[0], hierarchies[0]
+
+    h0 = hierarchies[0]
+    n_lvls = h0.num_levels
+    dtype = graphs[0].D_phys.dtype
+    device = graphs[0].D_phys.device
+
+    super_graph = merge_sheaf_graphs(graphs)
+    super_rigid_pairs = super_graph.rigid_pairs
+    super_D_rigid6 = super_graph.D_rigid6
 
     # Merge SheafGaugeMap if present
     merged_gm: Optional[SheafGaugeMap] = None
@@ -3385,6 +3485,7 @@ def merge_amg_hierarchies(
                 Phi_inv_sqrt_capped=_cat_opt_node_tensor(
                     [lv.Phi_inv_sqrt_capped for lv in lvls], counts, (d_l, d_l), dtype, device
                 ),
+                is_all_scalar=all(lv.is_all_scalar for lv in lvls),
                 batch_node_counts=tuple(counts),
                 batch_node_offsets=tuple(offsets),
                 batch_graph_id=graph_id,
