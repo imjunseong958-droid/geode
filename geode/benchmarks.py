@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import math
+import os
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import torch
+import torch.multiprocessing as mp
 
 from geode.baselines import (
     SolveReport,
@@ -49,7 +53,7 @@ from geode.physics import (
     make_tet_softbody_scene,
     make_vibro_acoustic_scene,
 )
-from geode.train import TrainConfig, _ensure_safe_cuda_linalg_backend, train_geode
+from geode.train import TrainConfig, _ensure_safe_cuda_linalg_backend, configure_kaggle_runtime, train_geode
 
 
 @dataclass
@@ -652,23 +656,115 @@ def _build_pcg_cases(
     ]
 
 
+def _compute_multi_model_summary(
+    tier_names: list[str],
+    model_info: dict[str, dict],
+    rows: list[dict],
+    pcg_table: dict[str, dict],
+    saddle_table: dict[str, dict],
+    ift_report: dict,
+    sgs_report: dict,
+) -> tuple[dict[str, dict], dict[str, Any], dict[str, Any]]:
+    """Compute per-model aggregate metrics, Init-vs-Trained learned deltas, and automated quality gates."""
+    summary: dict[str, dict] = {}
+    for t in tier_names:
+        pcg_its = [max(int(v["models"][t]["geode_iters"]), 1) for v in pcg_table.values()]
+        pcg_sp = [max(float(v["models"][t]["speedup_vs_jacobi"]), 1e-6) for v in pcg_table.values()]
+        sad_its = [max(int(v["models"][t]["geode_iters"]), 1) for v in saddle_table.values()]
+        pl_rows = [r for r in rows if r["method"] == f"{t}(P-LBFGS)"]
+        total_pens = sum(int(r["penetrations"]) for r in pl_rows)
+        summary[t] = {
+            **model_info[t],
+            "pcg_gmean_iters": (
+                round(math.exp(sum(math.log(x) for x in pcg_its) / len(pcg_its)), 2) if pcg_its else 0.0
+            ),
+            "pcg_gmean_vs_jacobi": (
+                round(math.exp(sum(math.log(x) for x in pcg_sp) / len(pcg_sp)), 2) if pcg_sp else 0.0
+            ),
+            "saddle_gmean_iters": (
+                round(math.exp(sum(math.log(x) for x in sad_its) / len(sad_its)), 2) if sad_its else 0.0
+            ),
+            "ift_speedup_vs_jacobi": ift_report["models"][t]["cg_iter_speedup"] if ift_report else 0.0,
+            "sgs_rel_flux_err": sgs_report["models"][t]["rel_flux_err"] if sgs_report else 0.0,
+            "sgs_clumping_rel_err": sgs_report["models"][t].get("clumping_rel_err", 0.0) if sgs_report else 0.0,
+            "plbfgs_total_penetrations": total_pens,
+        }
+
+    learned_deltas: dict[str, Any] = {}
+    if len(tier_names) >= 2:
+        t_ref, t_new = tier_names[0], tier_names[-1]
+        s_ref, s_new = summary[t_ref], summary[t_new]
+        if s_ref["pcg_gmean_iters"] > 0.0:
+            learned_deltas["ref_tier"] = t_ref
+            learned_deltas["target_tier"] = t_new
+            learned_deltas["pcg_gmean_reduction_pct"] = round(
+                100.0 * (s_ref["pcg_gmean_iters"] - s_new["pcg_gmean_iters"]) / s_ref["pcg_gmean_iters"], 2
+            )
+        if s_ref["saddle_gmean_iters"] > 0.0:
+            learned_deltas["saddle_gmean_reduction_pct"] = round(
+                100.0 * (s_ref["saddle_gmean_iters"] - s_new["saddle_gmean_iters"]) / s_ref["saddle_gmean_iters"], 2
+            )
+        if s_ref["sgs_rel_flux_err"] > 0.0:
+            learned_deltas["sgs_flux_err_reduction_pct"] = round(
+                100.0 * (s_ref["sgs_rel_flux_err"] - s_new["sgs_rel_flux_err"]) / s_ref["sgs_rel_flux_err"], 2
+            )
+        if s_ref["sgs_clumping_rel_err"] > 0.0:
+            learned_deltas["sgs_clumping_err_reduction_pct"] = round(
+                100.0
+                * (s_ref["sgs_clumping_rel_err"] - s_new["sgs_clumping_rel_err"])
+                / s_ref["sgs_clumping_rel_err"],
+                2,
+            )
+
+    target_t = tier_names[-1]
+    max_pcg_rel = max(
+        (float(v["models"][target_t].get("geode_rel_res", 0.0)) for v in pcg_table.values()),
+        default=0.0,
+    )
+    max_sad_rel = max(
+        (float(v["models"][target_t].get("geode_rel_res", 0.0)) for v in saddle_table.values()),
+        default=0.0,
+    )
+    quality_gates = {
+        "target_tier": target_t,
+        "zero_penetrations": summary[target_t]["plbfgs_total_penetrations"] == 0,
+        "max_pcg_rel_res": float(f"{max_pcg_rel:.3e}"),
+        "max_saddle_rel_res": float(f"{max_sad_rel:.3e}"),
+        "all_saddle_rel_res_le_1e4": max_sad_rel <= 1e-4,
+        "ift_cosine_ge_099": (
+            float(ift_report["models"][target_t]["adjoint_cosine_similarity"]) >= 0.99 if ift_report else True
+        ),
+        "sgs_energy_passive": (
+            bool(sgs_report["models"][target_t]["e_tot_passive"]) if sgs_report else True
+        ),
+        "sgs_e_nonneg": (
+            bool(sgs_report["models"][target_t]["e_sgs_nonneg"]) if sgs_report else True
+        ),
+    }
+    return summary, learned_deltas, quality_gates
+
+
 def run_multi_model_benchmark_suite(
     models: dict[str, GeodeSolver],
     device: str | torch.device = "cpu",
     scale: str = "fast",
     iters: int = 10,
     out_json: Optional[str | Path] = None,
+    shard_idx: int = 0,
+    num_shards: int = 1,
 ) -> dict:
-    """Run the complete GEODE 0002 benchmark suite across multiple tiers (e.g. Nano / Core / Pro)
-    computing every classical baseline (VBD, L-BFGS, Newton-PCG, CG, Block-Jacobi, MINRES, IFT-Jacobi)
-    and cached HVP/matvec ONCE for ~3x faster apples-to-apples multi-tier evaluation.
+    """Run the complete GEODE 0003 benchmark suite across one or more models (e.g. `Nano(Init)` vs `Nano(Trained)`,
+    or `Nano / Core / Pro`), computing every classical baseline and cached HVP/matvec ONCE.
+
+    Supports multi-GPU sharding via `(shard_idx, num_shards)` combined with `merge_sharded_benchmark_payloads`.
     """
-    import math as _math
     from geode.baselines import _build_solver_hierarchy
 
     if not models:
         raise ValueError("run_multi_model_benchmark_suite requires at least one model")
 
+    shard_idx = int(shard_idx)
+    num_shards = max(1, int(num_shards))
     dev = torch.device(device)
     if dev.type == "cuda":
         _ensure_safe_cuda_linalg_backend(dev)
@@ -684,10 +780,13 @@ def run_multi_model_benchmark_suite(
         for t, m in models.items()
     }
 
-    # 1. Forward 14-Scene Nonlinear Suite (classical baselines computed ONCE)
+    # 1. Forward 20-Scene Nonlinear Suite (sharded evenly across GPUs when num_shards > 1)
     suite = build_commercial_suite(device=device, scale=scale)
+    suite_order = [name for name, _ in suite]
     rows: list[BenchRow] = []
-    for name, (scene, state0) in suite:
+    for s_idx, (name, (scene, state0)) in enumerate(suite):
+        if num_shards > 1 and (s_idx % num_shards != shard_idx):
+            continue
         rows.append(_row(name, "VBD/BlockJacobi", 0, solve_block_jacobi_vbd(scene, state0, iters=iters)))
         rows.append(_row(name, "L-BFGS", 0, solve_lbfgs(scene, state0, iters=iters)))
         rows.append(_row(name, "Newton-PCG", 0, solve_newton_pcg(scene, state0, iters=max(4, iters // 2))))
@@ -714,8 +813,11 @@ def run_multi_model_benchmark_suite(
     pcg_tol = 1e-6 if scale == "fast" else 1e-8
     pcg_max = 120 if scale == "fast" else 250
     pcg_cases = _build_pcg_cases(device=device, scale=scale)
+    pcg_order = [pname for pname, _ in pcg_cases]
     pcg_table: dict[str, dict] = {}
-    for pname, (psc, pst) in pcg_cases:
+    for p_idx, (pname, (psc, pst)) in enumerate(pcg_cases):
+        if num_shards > 1 and (p_idx % num_shards != shard_idx):
+            continue
         cached_hvp = psc.build_cached_hvp(pst)
         base_res: Optional[dict] = None
         per_tier: dict[str, dict] = {}
@@ -737,213 +839,217 @@ def run_multi_model_benchmark_suite(
                 "geode_build_ms": res["geode_build_ms"],
                 "geode_solve_ms": res["geode_solve_ms"],
                 "geode_res": res["geode_res"],
+                "geode_rel_res": res["geode_rel_res"],
                 "speedup_vs_jacobi": res["speedup_vs_jacobi"],
                 "speedup_vs_cg": res["speedup_vs_cg"],
             }
         assert base_res is not None
         pcg_table[pname] = {
+            "rhs_norm": base_res["rhs_norm"],
             "cg_iters": base_res["cg_iters"],
             "cg_ms": base_res["cg_ms"],
+            "cg_rel_res": base_res["cg_rel_res"],
             "jacobi_iters": base_res["jacobi_iters"],
             "jacobi_ms": base_res["jacobi_ms"],
+            "jacobi_rel_res": base_res["jacobi_rel_res"],
             "models": per_tier,
         }
 
-    # 3. Track 9/20 Saddle-Point MINRES Table (Unpreconditioned, Block-Jacobi, & cached_matvec computed ONCE)
-    sad_n = 6 if scale == "paper" else 4
-    sad_max = 220 if scale == "paper" else 140
-    sad_tol = 1e-5
+    # 3. Track 9/20 Saddle-Point MINRES Table (assigned to shard 0)
     saddle_table: dict[str, dict] = {}
-    saddle_specs = [
-        (
-            "Saddle_FSI_AddedMass_10x",
-            make_monolithic_fsi_saddle_scene(
-                nx=sad_n, ny=sad_n, nz=sad_n, plate_n=3, rho_fluid=10.0, rho_solid=1.0, device=device
+    if shard_idx == 0:
+        sad_n = 6 if scale == "paper" else 4
+        sad_max = 220 if scale == "paper" else 140
+        sad_tol = 1e-5
+        saddle_specs = [
+            (
+                "Saddle_FSI_AddedMass_10x",
+                make_monolithic_fsi_saddle_scene(
+                    nx=sad_n, ny=sad_n, nz=sad_n, plate_n=3, rho_fluid=10.0, rho_solid=1.0, device=device
+                ),
             ),
-        ),
-        (
-            "Saddle_FSI_AddedMass_100x",
-            make_monolithic_fsi_saddle_scene(
-                nx=sad_n, ny=sad_n, nz=sad_n, plate_n=3, rho_fluid=100.0, rho_solid=1.0, device=device
+            (
+                "Saddle_FSI_AddedMass_100x",
+                make_monolithic_fsi_saddle_scene(
+                    nx=sad_n, ny=sad_n, nz=sad_n, plate_n=3, rho_fluid=100.0, rho_solid=1.0, device=device
+                ),
             ),
-        ),
-        (
-            "Saddle_RHD_P1_VEF_1e4",
-            make_rhd_p1_vef_saddle_scene(
-                nx=sad_n, ny=sad_n, nz=sad_n, optical_contrast=1.0e4, albedo=0.99, device=device
+            (
+                "Saddle_RHD_P1_VEF_1e4",
+                make_rhd_p1_vef_saddle_scene(
+                    nx=sad_n, ny=sad_n, nz=sad_n, optical_contrast=1.0e4, albedo=0.99, device=device
+                ),
             ),
-        ),
-    ]
-    for label, prob in saddle_specs:
-        cached_mv = prob.make_cached_matvec()
-        base_s: Optional[dict] = None
-        per_tier_s: dict[str, dict] = {}
+        ]
+        for label, prob in saddle_specs:
+            cached_mv = prob.make_cached_matvec()
+            base_s: Optional[dict] = None
+            per_tier_s: dict[str, dict] = {}
+            for t in tier_names:
+                res = benchmark_saddle_minres(
+                    models[t],
+                    prob,
+                    max_iters=sad_max,
+                    tol=sad_tol,
+                    precomputed_baselines=base_s,
+                    cached_matvec=cached_mv,
+                )
+                if base_s is None:
+                    base_s = res
+                per_tier_s[t] = {
+                    "geode_iters": res["geode_iters"],
+                    "geode_build_ms": res["geode_build_ms"],
+                    "geode_solve_ms": res["geode_solve_ms"],
+                    "geode_res": res["geode_res"],
+                    "geode_rel_res": res["geode_rel_res"],
+                    "speedup_vs_jacobi": res["speedup_vs_jacobi"],
+                    "speedup_vs_minres": res["speedup_vs_minres"],
+                }
+            assert base_s is not None
+            saddle_table[label] = {
+                "density_ratio": base_s["density_ratio"],
+                "rhs_norm": base_s["rhs_norm"],
+                "minres_iters": base_s["minres_iters"],
+                "minres_ms": base_s["minres_ms"],
+                "minres_rel_res": base_s["minres_rel_res"],
+                "jacobi_iters": base_s["jacobi_iters"],
+                "jacobi_ms": base_s["jacobi_ms"],
+                "jacobi_rel_res": base_s["jacobi_rel_res"],
+                "models": per_tier_s,
+            }
+
+    # 4. Track 8/12 Adaptive-RG Scaling (assigned to shard 0)
+    rg_scaling: list[dict] = []
+    if shard_idx == 0:
+        rg_grids = (8, 16, 24) if scale == "paper" else (6, 10, 14)
+        rg_base_map: Optional[dict[int, dict]] = None
+        rg_by_grid: dict[int, dict] = {}
         for t in tier_names:
-            res = benchmark_saddle_minres(
+            rg_rows = benchmark_adaptive_rg_scaling(
                 models[t],
-                prob,
-                max_iters=sad_max,
-                tol=sad_tol,
-                precomputed_baselines=base_s,
-                cached_matvec=cached_mv,
+                grid_sizes=rg_grids,
+                device=device,
+                max_iters=pcg_max,
+                tol=pcg_tol,
+                precomputed_baselines=rg_base_map,
             )
-            if base_s is None:
-                base_s = res
-            per_tier_s[t] = {
-                "geode_iters": res["geode_iters"],
-                "geode_build_ms": res["geode_build_ms"],
-                "geode_solve_ms": res["geode_solve_ms"],
-                "geode_res": res["geode_res"],
-                "speedup_vs_jacobi": res["speedup_vs_jacobi"],
-                "speedup_vs_minres": res["speedup_vs_minres"],
+            if rg_base_map is None:
+                rg_base_map = {int(r["grid_n"]): r for r in rg_rows}
+            for r in rg_rows:
+                gn = int(r["grid_n"])
+                entry = rg_by_grid.setdefault(
+                    gn,
+                    {
+                        "grid_n": gn,
+                        "num_nodes": r["num_nodes"],
+                        "rg_levels": r["rg_levels"],
+                        "jacobi_iters": r["jacobi_iters"],
+                        "models": {},
+                    },
+                )
+                entry["models"][t] = {
+                    "geode_iters": r["geode_iters"],
+                    "speedup_vs_jacobi": r["speedup_vs_jacobi"],
+                    "geode_solve_ms": r["geode_solve_ms"],
+                }
+        rg_scaling = [rg_by_grid[gn] for gn in rg_grids]
+
+    # 5 & 6. B7 IFT Adjoint + Track 10/19 Metriplectic SGS (assigned to last shard so GPU 1 balances GPU 0!)
+    ift_sgs_shard = num_shards - 1
+    ift_report: dict = {}
+    sgs_report: dict = {}
+    if shard_idx == ift_sgs_shard:
+        scene_ift, st0_ift = make_coupled_multiphysics_scene(
+            cloth_n=12 if scale == "paper" else 8, rigid_mass=20.0, device=device
+        )
+        rep_star = solve_geode(models[tier_names[-1]], scene_ift, st0_ift, iters=8, polish_newton_pcg_steps=2)
+        dloss_dq = torch.zeros_like(rep_star.state.x)
+        dloss_dq[scene_ift.free_mask, 1] = 1.0
+        ift_hvp = scene_ift.build_cached_hvp(rep_star.state)
+
+        t_j = time.perf_counter()
+        w_jac, it_jac, res_jac = solve_ift_adjoint(
+            scene_ift, rep_star.state, dloss_dq, precond_op=None, max_cg_iters=200, cached_hvp=ift_hvp
+        )
+        ms_jac = (time.perf_counter() - t_j) * 1e3
+
+        ift_graph = scene_ift.build_sheaf_graph(rep_star.state)
+        ift_models: dict[str, dict] = {}
+        for t in tier_names:
+            m = models[t]
+            hier_ift = _build_solver_hierarchy(m, ift_graph)
+            with torch.no_grad():
+                op_t, _, _ = m.build_operator(ift_graph, hier_ift)
+            t_g = time.perf_counter()
+            w_geo, it_geo, res_geo = solve_ift_adjoint(
+                scene_ift, rep_star.state, dloss_dq, precond_op=op_t, max_cg_iters=200, cached_hvp=ift_hvp
+            )
+            ms_geo = (time.perf_counter() - t_g) * 1e3
+            cos_sim = float(
+                (
+                    (w_jac * w_geo).sum()
+                    / (torch.linalg.norm(w_jac).clamp_min(1e-12) * torch.linalg.norm(w_geo).clamp_min(1e-12))
+                ).item()
+            )
+            ift_models[t] = {
+                "geode_spd_cg_iters": it_geo,
+                "geode_spd_ms": round(ms_geo, 2),
+                "geode_spd_res": float(f"{res_geo:.3e}"),
+                "cg_iter_speedup": round(it_jac / max(it_geo, 1), 2),
+                "adjoint_cosine_similarity": round(cos_sim, 6),
             }
-        assert base_s is not None
-        saddle_table[label] = {
-            "density_ratio": base_s["density_ratio"],
-            "minres_iters": base_s["minres_iters"],
-            "minres_ms": base_s["minres_ms"],
-            "jacobi_iters": base_s["jacobi_iters"],
-            "jacobi_ms": base_s["jacobi_ms"],
-            "models": per_tier_s,
+        ift_report = {
+            "jacobi_cg_iters": it_jac,
+            "jacobi_ms": round(ms_jac, 2),
+            "jacobi_res": float(f"{res_jac:.3e}"),
+            "models": ift_models,
         }
 
-    # 4. Track 8/12 Adaptive-RG Scaling (Jacobi baseline computed ONCE per grid size)
-    rg_grids = (8, 16, 24) if scale == "paper" else (6, 10, 14)
-    rg_base_map: Optional[dict[int, dict]] = None
-    rg_by_grid: dict[int, dict] = {}
-    for t in tier_names:
-        rg_rows = benchmark_adaptive_rg_scaling(
-            models[t],
-            grid_sizes=rg_grids,
-            device=device,
-            max_iters=pcg_max,
-            tol=pcg_tol,
-            precomputed_baselines=rg_base_map,
+        sgs_n = 8 if scale == "paper" else 6
+        u0_sgs, edges_sgs, e0_sgs, u_ref_sgs, _, beta_ref_sgs = make_metriplectic_clumping_fluid_graph(
+            nx=sgs_n, ny=sgs_n, nz=sgs_n, voxel_size=0.20, dt=1.0 / 60.0, seed=123, device=device
         )
-        if rg_base_map is None:
-            rg_base_map = {int(r["grid_n"]): r for r in rg_rows}
-        for r in rg_rows:
-            gn = int(r["grid_n"])
-            entry = rg_by_grid.setdefault(
-                gn,
-                {
-                    "grid_n": gn,
-                    "num_nodes": r["num_nodes"],
-                    "rg_levels": r["rg_levels"],
-                    "jacobi_iters": r["jacobi_iters"],
-                    "models": {},
-                },
+        sgs_models: dict[str, dict] = {}
+        for t in tier_names:
+            m = models[t]
+            t_sgs = time.perf_counter()
+            with torch.no_grad():
+                u_pred_sgs, e_pred_sgs, beta_pred_sgs, sgs_stats = m.apply_metriplectic_sgs_with_clumping(
+                    u0_sgs, edges_sgs, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e0_sgs
+                )
+            sgs_ms = (time.perf_counter() - t_sgs) * 1e3
+            sgs_rel_err = float(
+                (
+                    torch.linalg.norm(u_pred_sgs - u_ref_sgs)
+                    / torch.linalg.norm(u_ref_sgs - u0_sgs).clamp_min(1e-8)
+                ).item()
             )
-            entry["models"][t] = {
-                "geode_iters": r["geode_iters"],
-                "speedup_vs_jacobi": r["speedup_vs_jacobi"],
-                "geode_solve_ms": r["geode_solve_ms"],
+            clumping_rel_err = float(
+                (
+                    torch.linalg.norm(beta_pred_sgs - beta_ref_sgs)
+                    / torch.linalg.norm(beta_ref_sgs).clamp_min(1e-6)
+                ).item()
+            )
+            sgs_models[t] = {
+                "wall_ms": round(sgs_ms, 3),
+                "momentum_drift": float(f"{sgs_stats['momentum_drift']:.3e}"),
+                "e_tot_passive": sgs_stats["e_tot_after"] <= sgs_stats["e_tot_before"] + 1e-9,
+                "e_sgs_nonneg": bool((e_pred_sgs >= -1e-12).all().item()),
+                "rev_flux_norm": float(f"{sgs_stats['rev_flux_norm']:.3e}"),
+                "backscatter_ke": float(f"{sgs_stats['backscatter_ke']:.3e}"),
+                "rel_flux_err": round(sgs_rel_err, 4),
+                "clumping_rel_err": round(clumping_rel_err, 4),
             }
-    rg_scaling = [rg_by_grid[gn] for gn in rg_grids]
-
-    # 5. B7 IFT Adjoint (shared converged state + single Jacobi baseline)
-    scene_ift, st0_ift = make_coupled_multiphysics_scene(
-        cloth_n=12 if scale == "paper" else 8, rigid_mass=20.0, device=device
-    )
-    rep_star = solve_geode(models[tier_names[0]], scene_ift, st0_ift, iters=8, polish_newton_pcg_steps=2)
-    dloss_dq = torch.zeros_like(rep_star.state.x)
-    dloss_dq[scene_ift.free_mask, 1] = 1.0
-    ift_hvp = scene_ift.build_cached_hvp(rep_star.state)
-
-    t_j = time.perf_counter()
-    w_jac, it_jac, res_jac = solve_ift_adjoint(
-        scene_ift, rep_star.state, dloss_dq, precond_op=None, max_cg_iters=200, cached_hvp=ift_hvp
-    )
-    ms_jac = (time.perf_counter() - t_j) * 1e3
-
-    ift_graph = scene_ift.build_sheaf_graph(rep_star.state)
-    ift_models: dict[str, dict] = {}
-    for t in tier_names:
-        m = models[t]
-        hier_ift = _build_solver_hierarchy(m, ift_graph)
-        with torch.no_grad():
-            op_t, _, _ = m.build_operator(ift_graph, hier_ift)
-        t_g = time.perf_counter()
-        w_geo, it_geo, res_geo = solve_ift_adjoint(
-            scene_ift, rep_star.state, dloss_dq, precond_op=op_t, max_cg_iters=200, cached_hvp=ift_hvp
-        )
-        ms_geo = (time.perf_counter() - t_g) * 1e3
-        cos_sim = float(
-            (
-                (w_jac * w_geo).sum()
-                / (torch.linalg.norm(w_jac).clamp_min(1e-12) * torch.linalg.norm(w_geo).clamp_min(1e-12))
-            ).item()
-        )
-        ift_models[t] = {
-            "geode_spd_cg_iters": it_geo,
-            "geode_spd_ms": round(ms_geo, 2),
-            "geode_spd_res": float(f"{res_geo:.3e}"),
-            "cg_iter_speedup": round(it_jac / max(it_geo, 1), 2),
-            "adjoint_cosine_similarity": round(cos_sim, 6),
+        sgs_report = {
+            "coarse_bricks": sgs_n**3,
+            "equiv_fine_voxels": (sgs_n * 8) ** 3,
+            "models": sgs_models,
         }
-    ift_report = {
-        "jacobi_cg_iters": it_jac,
-        "jacobi_ms": round(ms_jac, 2),
-        "jacobi_res": float(f"{res_jac:.3e}"),
-        "models": ift_models,
-    }
 
-    # 6. Track 10/19 Metriplectic SGS + Optical Clumping (shared fluid graph across all tiers)
-    sgs_n = 8 if scale == "paper" else 6
-    u0_sgs, edges_sgs, e0_sgs, u_ref_sgs, _, beta_ref_sgs = make_metriplectic_clumping_fluid_graph(
-        nx=sgs_n, ny=sgs_n, nz=sgs_n, voxel_size=0.20, dt=1.0 / 60.0, seed=123, device=device
+    row_dicts = [asdict(r) for r in rows]
+    summary, learned_deltas, quality_gates = _compute_multi_model_summary(
+        tier_names, model_info, row_dicts, pcg_table, saddle_table, ift_report, sgs_report
     )
-    sgs_models: dict[str, dict] = {}
-    for t in tier_names:
-        m = models[t]
-        t_sgs = time.perf_counter()
-        with torch.no_grad():
-            u_pred_sgs, e_pred_sgs, beta_pred_sgs, sgs_stats = m.apply_metriplectic_sgs_with_clumping(
-                u0_sgs, edges_sgs, dt=1.0 / 60.0, voxel_size=0.20, e_sgs=e0_sgs
-            )
-        sgs_ms = (time.perf_counter() - t_sgs) * 1e3
-        sgs_rel_err = float(
-            (
-                torch.linalg.norm(u_pred_sgs - u_ref_sgs)
-                / torch.linalg.norm(u_ref_sgs - u0_sgs).clamp_min(1e-8)
-            ).item()
-        )
-        clumping_rel_err = float(
-            (
-                torch.linalg.norm(beta_pred_sgs - beta_ref_sgs)
-                / torch.linalg.norm(beta_ref_sgs).clamp_min(1e-6)
-            ).item()
-        )
-        sgs_models[t] = {
-            "wall_ms": round(sgs_ms, 3),
-            "momentum_drift": float(f"{sgs_stats['momentum_drift']:.3e}"),
-            "e_tot_passive": sgs_stats["e_tot_after"] <= sgs_stats["e_tot_before"] + 1e-9,
-            "e_sgs_nonneg": bool((e_pred_sgs >= -1e-12).all().item()),
-            "rev_flux_norm": float(f"{sgs_stats['rev_flux_norm']:.3e}"),
-            "backscatter_ke": float(f"{sgs_stats['backscatter_ke']:.3e}"),
-            "rel_flux_err": round(sgs_rel_err, 4),
-            "clumping_rel_err": round(clumping_rel_err, 4),
-        }
-    sgs_report = {
-        "coarse_bricks": sgs_n**3,
-        "equiv_fine_voxels": (sgs_n * 8) ** 3,
-        "models": sgs_models,
-    }
-
-    # 7. Per-tier aggregate summary
-    summary: dict[str, dict] = {}
-    for t in tier_names:
-        pcg_its = [max(int(v["models"][t]["geode_iters"]), 1) for v in pcg_table.values()]
-        pcg_sp = [max(float(v["models"][t]["speedup_vs_jacobi"]), 1e-6) for v in pcg_table.values()]
-        sad_its = [max(int(v["models"][t]["geode_iters"]), 1) for v in saddle_table.values()]
-        summary[t] = {
-            **model_info[t],
-            "pcg_gmean_iters": round(_math.exp(sum(_math.log(x) for x in pcg_its) / len(pcg_its)), 2),
-            "pcg_gmean_vs_jacobi": round(_math.exp(sum(_math.log(x) for x in pcg_sp) / len(pcg_sp)), 2),
-            "saddle_gmean_iters": round(_math.exp(sum(_math.log(x) for x in sad_its) / len(sad_its)), 2),
-            "ift_speedup_vs_jacobi": ift_models[t]["cg_iter_speedup"],
-            "sgs_rel_flux_err": sgs_models[t]["rel_flux_err"],
-        }
 
     payload = {
         "scale": scale,
@@ -951,7 +1057,96 @@ def run_multi_model_benchmark_suite(
         "tiers": tier_names,
         "models": model_info,
         "summary": summary,
-        "rows": [asdict(r) for r in rows],
+        "learned_deltas": learned_deltas,
+        "quality_gates": quality_gates,
+        "rows": row_dicts,
+        "Linear_PCG_Table": pcg_table,
+        "Saddle_MINRES_Table": saddle_table,
+        "Adaptive_RG_Scaling": rg_scaling,
+        "B7_IFT_Adjoint": ift_report,
+        "Track10_Metriplectic_SGS": sgs_report,
+        "_suite_order": suite_order,
+        "_pcg_order": pcg_order,
+    }
+    if out_json is not None:
+        Path(out_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
+
+
+def merge_sharded_benchmark_payloads(
+    shards: list[dict],
+    out_json: Optional[str | Path] = None,
+) -> dict:
+    """Merge multi-GPU sharded `run_multi_model_benchmark_suite` payloads in exact deterministic order."""
+    if not shards:
+        raise ValueError("merge_sharded_benchmark_payloads requires at least one shard")
+    if len(shards) == 1:
+        merged = dict(shards[0])
+        merged.pop("_suite_order", None)
+        merged.pop("_pcg_order", None)
+        if out_json is not None:
+            Path(out_json).parent.mkdir(parents=True, exist_ok=True)
+            Path(out_json).write_text(json.dumps(merged, indent=2), encoding="utf-8")
+        return merged
+
+    ref = shards[0]
+    tier_names = list(ref["tiers"])
+    model_info = dict(ref["models"])
+    suite_order: list[str] = list(ref.get("_suite_order", []))
+    pcg_order: list[str] = list(ref.get("_pcg_order", []))
+
+    rows_by_bench: dict[str, list[dict]] = {}
+    for sh in shards:
+        for r in sh.get("rows", []):
+            rows_by_bench.setdefault(r["benchmark"], []).append(r)
+    ordered_rows: list[dict] = []
+    seen_b: set[str] = set()
+    for bname in suite_order:
+        if bname in rows_by_bench:
+            ordered_rows.extend(rows_by_bench[bname])
+            seen_b.add(bname)
+    for bname, rlist in rows_by_bench.items():
+        if bname not in seen_b:
+            ordered_rows.extend(rlist)
+
+    pcg_raw: dict[str, dict] = {}
+    for sh in shards:
+        pcg_raw.update(sh.get("Linear_PCG_Table", {}))
+    pcg_table: dict[str, dict] = {}
+    for pname in pcg_order:
+        if pname in pcg_raw:
+            pcg_table[pname] = pcg_raw[pname]
+    for pname, val in pcg_raw.items():
+        if pname not in pcg_table:
+            pcg_table[pname] = val
+
+    saddle_table: dict[str, dict] = {}
+    rg_scaling: list[dict] = []
+    ift_report: dict = {}
+    sgs_report: dict = {}
+    for sh in shards:
+        if sh.get("Saddle_MINRES_Table"):
+            saddle_table.update(sh["Saddle_MINRES_Table"])
+        if sh.get("Adaptive_RG_Scaling") and not rg_scaling:
+            rg_scaling = list(sh["Adaptive_RG_Scaling"])
+        if sh.get("B7_IFT_Adjoint") and not ift_report:
+            ift_report = dict(sh["B7_IFT_Adjoint"])
+        if sh.get("Track10_Metriplectic_SGS") and not sgs_report:
+            sgs_report = dict(sh["Track10_Metriplectic_SGS"])
+
+    summary, learned_deltas, quality_gates = _compute_multi_model_summary(
+        tier_names, model_info, ordered_rows, pcg_table, saddle_table, ift_report, sgs_report
+    )
+    merged = {
+        "scale": ref["scale"],
+        "iters": ref["iters"],
+        "tiers": tier_names,
+        "models": model_info,
+        "summary": summary,
+        "learned_deltas": learned_deltas,
+        "quality_gates": quality_gates,
+        "rows": ordered_rows,
         "Linear_PCG_Table": pcg_table,
         "Saddle_MINRES_Table": saddle_table,
         "Adaptive_RG_Scaling": rg_scaling,
@@ -960,25 +1155,125 @@ def run_multi_model_benchmark_suite(
     }
     if out_json is not None:
         Path(out_json).parent.mkdir(parents=True, exist_ok=True)
-        Path(out_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    return payload
+        Path(out_json).write_text(json.dumps(merged, indent=2), encoding="utf-8")
+    return merged
+
+
+def _benchmark_shard_worker(
+    rank: int,
+    num_shards: int,
+    model_specs: list[tuple[str, GeodeConfig, str]],
+    gpu_ids: tuple[int, ...],
+    scale: str,
+    iters: int,
+    out_paths: list[str],
+) -> None:
+    """Top-level picklable worker for 2-GPU sharded `launch_sharded_benchmark_suite`."""
+    configure_kaggle_runtime(num_workers=num_shards)
+    if gpu_ids:
+        gpu_id = int(gpu_ids[rank])
+        torch.cuda.set_device(gpu_id)
+        dev_str = f"cuda:{gpu_id}"
+    else:
+        dev_str = "cpu"
+
+    models: dict[str, GeodeSolver] = {}
+    for name, cfg, ckpt_path in model_specs:
+        m = GeodeSolver(cfg)
+        m.load_state_dict(torch.load(ckpt_path, map_location="cpu", weights_only=True))
+        models[name] = m
+    run_multi_model_benchmark_suite(
+        models,
+        device=dev_str,
+        scale=scale,
+        iters=iters,
+        out_json=out_paths[rank],
+        shard_idx=rank,
+        num_shards=num_shards,
+    )
+
+
+def launch_sharded_benchmark_suite(
+    models: dict[str, GeodeSolver],
+    *,
+    scale: str = "paper",
+    iters: int = 12,
+    gpu_ids: Optional[tuple[int, ...]] = None,
+    out_json: Optional[str | Path] = None,
+) -> dict:
+    """Run `run_multi_model_benchmark_suite` sharded across all available GPUs (e.g. Kaggle T4 x2).
+
+    Automatically falls back to single-device execution on CPU or 1-GPU machines.
+    """
+    use_cuda = torch.cuda.is_available()
+    if gpu_ids is None:
+        gpu_ids = tuple(range(torch.cuda.device_count())) if use_cuda else ()
+    num_shards = len(gpu_ids) if (use_cuda and len(gpu_ids) >= 2) else 1
+
+    if num_shards <= 1:
+        dev = f"cuda:{gpu_ids[0]}" if (use_cuda and gpu_ids) else "cpu"
+        payload = run_multi_model_benchmark_suite(models, device=dev, scale=scale, iters=iters)
+        payload.pop("_suite_order", None)
+        payload.pop("_pcg_order", None)
+        if out_json is not None:
+            Path(out_json).parent.mkdir(parents=True, exist_ok=True)
+            Path(out_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return payload
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="geode_bench_shards_"))
+    try:
+        model_specs: list[tuple[str, GeodeConfig, str]] = []
+        for idx, (name, m) in enumerate(models.items()):
+            ckpt_p = str(tmp_dir / f"model_{idx}.pt")
+            torch.save({k: v.detach().cpu() for k, v in m.state_dict().items()}, ckpt_p)
+            model_specs.append((name, m.cfg, ckpt_p))
+        out_paths = [str(tmp_dir / f"shard_{r}.json") for r in range(num_shards)]
+        mp.spawn(
+            _benchmark_shard_worker,
+            args=(num_shards, model_specs, gpu_ids[:num_shards], scale, iters, out_paths),
+            nprocs=num_shards,
+            join=True,
+        )
+        shards = [json.loads(Path(p).read_text(encoding="utf-8")) for p in out_paths]
+        return merge_sharded_benchmark_payloads(shards, out_json=out_json)
+    finally:
+        for p in tmp_dir.glob("*"):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        try:
+            tmp_dir.rmdir()
+        except OSError:
+            pass
 
 
 def format_multi_model_markdown(payload: dict) -> str:
-    """Format multi-tier GEODE 0003 benchmark payload (Nano / Core / Pro) as GitHub Markdown."""
+    """Format multi-model GEODE 0003 benchmark payload (Nano Init vs Trained or Nano/Core/Pro) as Markdown."""
     tiers: list[str] = payload["tiers"]
     lines = [
         "",
         "### GEODE 0003 Lineup Summary (Shared Classical Baselines)",
-        "| Tier | Params | FP16 KB | PCG GMean Iters | PCG GMean vs Jacobi | Saddle GMean Iters | IFT vs Jacobi | SGS Rel Err |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Model | Params | FP16 KB | PCG GMean Iters | PCG GMean vs Jacobi | Saddle GMean Iters | IFT vs Jacobi | SGS Rel Err | Pens |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for t in tiers:
         s = payload["summary"][t]
         lines.append(
             f"| **{t}** | {s['params']:,} | {s['fp16_kb']:.2f} | **{s['pcg_gmean_iters']:.2f}** | "
             f"**{s['pcg_gmean_vs_jacobi']:.2f}x** | {s['saddle_gmean_iters']:.2f} | "
-            f"{s['ift_speedup_vs_jacobi']:.2f}x | {s['sgs_rel_flux_err']:.4f} |"
+            f"{s['ift_speedup_vs_jacobi']:.2f}x | {s['sgs_rel_flux_err']:.4f} | {s.get('plbfgs_total_penetrations', 0)} |"
+        )
+
+    deltas = payload.get("learned_deltas") or {}
+    if deltas.get("ref_tier") and deltas.get("target_tier"):
+        lines.append("")
+        lines.append(
+            f"**Learned Delta (`{deltas['ref_tier']}` -> `{deltas['target_tier']}`)**: "
+            f"PCG GMean `{deltas.get('pcg_gmean_reduction_pct', 0.0):+.2f}%` | "
+            f"Saddle GMean `{deltas.get('saddle_gmean_reduction_pct', 0.0):+.2f}%` | "
+            f"SGS Flux Err `{deltas.get('sgs_flux_err_reduction_pct', 0.0):+.2f}%` | "
+            f"SGS Clumping Err `{deltas.get('sgs_clumping_err_reduction_pct', 0.0):+.2f}%`"
         )
 
     tier_hdr = " | ".join(f"{t} (vsJac)" for t in tiers)
@@ -986,7 +1281,7 @@ def format_multi_model_markdown(payload: dict) -> str:
     lines.extend(
         [
             "",
-            "### Linear SPD-PCG Comparison (CG vs Block-Jacobi vs GEODE 0003 Tiers)",
+            "### Linear SPD-PCG Comparison (CG vs Block-Jacobi vs GEODE 0003)",
             f"| Problem | CG | Jacobi | {tier_hdr} |",
             f"|---|---:|---:| {tier_sep} |",
         ]
@@ -1000,17 +1295,18 @@ def format_multi_model_markdown(payload: dict) -> str:
     lines.extend(
         [
             "",
-            "### Track 9: Monolithic Added-Mass FSI Saddle-Point MINRES",
-            f"| Problem | rho_f/rho_s | Unp | Jacobi | {tier_hdr} |",
-            f"|---|---:|---:|---:| {tier_sep} |",
+            "### Track 9/20: Monolithic Added-Mass FSI & RHD Saddle-Point MINRES",
+            f"| Problem | Contrast | Unp | Jacobi | {tier_hdr} | Rel Res |",
+            f"|---|---:|---:|---:| {tier_sep} |---:|",
         ]
     )
     for sname, m in payload["Saddle_MINRES_Table"].items():
         cols = " | ".join(
             f"**{m['models'][t]['geode_iters']}** ({m['models'][t]['speedup_vs_jacobi']:.2f}x)" for t in tiers
         )
+        rel_r = m["models"][tiers[-1]].get("geode_rel_res", m["models"][tiers[-1]]["geode_res"])
         lines.append(
-            f"| {sname} | {m['density_ratio']:.0f}x | {m['minres_iters']} | {m['jacobi_iters']} | {cols} |"
+            f"| {sname} | {m['density_ratio']:.0f}x | {m['minres_iters']} | {m['jacobi_iters']} | {cols} | `{rel_r:.2e}` |"
         )
 
     lines.extend(
@@ -1029,24 +1325,23 @@ def format_multi_model_markdown(payload: dict) -> str:
             f"| {rg['grid_n']}x{rg['grid_n']} | {rg['num_nodes']} | {rg['rg_levels']} | {rg['jacobi_iters']} | {cols} |"
         )
 
-    # 14-Scene Forward P-LBFGS comparison
     by_bench: dict[str, dict[str, dict]] = {}
     for r in payload["rows"]:
         by_bench.setdefault(r["benchmark"], {})[r["method"]] = r
-    pl_hdr = " | ".join(f"{t} P-LBFGS ||g~||" for t in tiers)
+    pl_hdr = " | ".join(f"{t} P-LBFGS E / ||g~||" for t in tiers)
     lines.extend(
         [
             "",
-            "### 14-Scene Forward Nonlinear Benchmark (L-BFGS vs GEODE 0003 P-LBFGS)",
-            f"| Benchmark | L-BFGS ||g~|| | {pl_hdr} |",
+            "### 20-Scene Forward Nonlinear Benchmark (L-BFGS vs GEODE 0003 P-LBFGS)",
+            f"| Benchmark | L-BFGS E / ||g~|| | {pl_hdr} |",
             f"|---|---:| {tier_sep} |",
         ]
     )
     for bname, mmap in by_bench.items():
         lb = mmap.get("L-BFGS")
-        lb_s = f"{lb['whitened_grad_norm']:.2e}" if lb else "-"
+        lb_s = f"{lb['final_energy']:.4f} / {lb['whitened_grad_norm']:.2e}" if lb else "-"
         cols = " | ".join(
-            f"{mmap[f'{t}(P-LBFGS)']['whitened_grad_norm']:.2e} (pen={mmap[f'{t}(P-LBFGS)']['penetrations']})"
+            f"{mmap[f'{t}(P-LBFGS)']['final_energy']:.4f} / {mmap[f'{t}(P-LBFGS)']['whitened_grad_norm']:.2e} (pen={mmap[f'{t}(P-LBFGS)']['penetrations']})"
             if f"{t}(P-LBFGS)" in mmap
             else "-"
             for t in tiers
@@ -1065,48 +1360,59 @@ def format_multi_model_markdown(payload: dict) -> str:
 
     sgs = payload["Track10_Metriplectic_SGS"]
     sgs_parts = ", ".join(
-        f"**{t}**={sgs['models'][t]['wall_ms']:.2f}ms (err={sgs['models'][t]['rel_flux_err']:.4f}, passive={sgs['models'][t]['e_tot_passive']})"
+        f"**{t}**={sgs['models'][t]['wall_ms']:.2f}ms (flux_err={sgs['models'][t]['rel_flux_err']:.4f}, clump_err={sgs['models'][t].get('clumping_rel_err', 0.0):.4f}, passive={sgs['models'][t]['e_tot_passive']})"
         for t in tiers
     )
     lines.append(
-        f"**Track 10 Metriplectic SGS** (`{sgs['coarse_bricks']}` bricks): {sgs_parts}"
+        f"**Track 10/19 Metriplectic SGS** (`{sgs['coarse_bricks']}` bricks): {sgs_parts}"
     )
+    gates = payload.get("quality_gates") or {}
+    if gates:
+        lines.append(
+            f"**Quality Gates (`{gates.get('target_tier', tiers[-1])}`)**: "
+            f"0-pen=`{gates.get('zero_penetrations')}` | "
+            f"max_pcg_rel=`{gates.get('max_pcg_rel_res')}` | "
+            f"max_sad_rel=`{gates.get('max_saddle_rel_res')}` | "
+            f"ift_cos>=0.99=`{gates.get('ift_cosine_ge_099')}` | "
+            f"sgs_passive=`{gates.get('sgs_energy_passive')}`"
+        )
     lines.append("")
     return "\n".join(lines)
 
 
 def format_multi_model_ascii(payload: dict) -> str:
-    """Format multi-tier GEODE 0003 benchmark payload as fixed-width ASCII for stdout."""
+    """Format multi-model GEODE 0003 benchmark payload as fixed-width ASCII for stdout."""
     tiers: list[str] = payload["tiers"]
     lines = ["=== GEODE 0003 Multi-Tier Benchmark Summary ==="]
     lines.append(
-        f"{'Tier':12s} | {'Params':>7s} | {'KB':>6s} | {'PCG GMean':>9s} | {'vsJac':>6s} | {'Sad GMean':>9s} | {'IFT':>6s} | {'SGS Err':>7s}"
+        f"{'Model':14s} | {'Params':>7s} | {'KB':>6s} | {'PCG GMean':>9s} | {'vsJac':>6s} | {'Sad GMean':>9s} | {'IFT':>6s} | {'SGS Err':>7s} | {'Pens':>4s}"
     )
-    lines.append("-" * 78)
+    lines.append("-" * 88)
     for t in tiers:
         s = payload["summary"][t]
         lines.append(
-            f"{t:12s} | {s['params']:7,d} | {s['fp16_kb']:6.2f} | {s['pcg_gmean_iters']:9.2f} | "
+            f"{t:14s} | {s['params']:7,d} | {s['fp16_kb']:6.2f} | {s['pcg_gmean_iters']:9.2f} | "
             f"{s['pcg_gmean_vs_jacobi']:5.2f}x | {s['saddle_gmean_iters']:9.2f} | "
-            f"{s['ift_speedup_vs_jacobi']:5.2f}x | {s['sgs_rel_flux_err']:7.4f}"
+            f"{s['ift_speedup_vs_jacobi']:5.2f}x | {s['sgs_rel_flux_err']:7.4f} | {s.get('plbfgs_total_penetrations', 0):4d}"
         )
     lines.append("")
-    hdr_t = " | ".join(f"{t:>12s}" for t in tiers)
+    hdr_t = " | ".join(f"{t:>14s}" for t in tiers)
     lines.append(f"{'Linear PCG Problem':32s} | {'CG':>4s} | {'Jac':>4s} | {hdr_t}")
-    lines.append("-" * (46 + 15 * len(tiers)))
+    lines.append("-" * (46 + 17 * len(tiers)))
     for pname, m in payload["Linear_PCG_Table"].items():
         cols = " | ".join(
-            f"{m['models'][t]['geode_iters']:4d} ({m['models'][t]['speedup_vs_jacobi']:4.1f}x)" for t in tiers
+            f"{m['models'][t]['geode_iters']:4d} ({m['models'][t]['speedup_vs_jacobi']:5.1f}x)" for t in tiers
         )
         lines.append(f"{pname:32s} | {m['cg_iters']:4d} | {m['jacobi_iters']:4d} | {cols}")
     lines.append("")
-    lines.append(f"{'Track 9 Saddle MINRES':32s} | {'Unp':>4s} | {'Jac':>4s} | {hdr_t}")
-    lines.append("-" * (46 + 15 * len(tiers)))
+    lines.append(f"{'Track 9/20 Saddle MINRES':32s} | {'Unp':>4s} | {'Jac':>4s} | {hdr_t} | {'RelRes':>9s}")
+    lines.append("-" * (58 + 17 * len(tiers)))
     for sname, m in payload["Saddle_MINRES_Table"].items():
         cols = " | ".join(
-            f"{m['models'][t]['geode_iters']:4d} ({m['models'][t]['speedup_vs_jacobi']:4.1f}x)" for t in tiers
+            f"{m['models'][t]['geode_iters']:4d} ({m['models'][t]['speedup_vs_jacobi']:5.1f}x)" for t in tiers
         )
-        lines.append(f"{sname:32s} | {m['minres_iters']:4d} | {m['jacobi_iters']:4d} | {cols}")
+        rel_r = m["models"][tiers[-1]].get("geode_rel_res", m["models"][tiers[-1]]["geode_res"])
+        lines.append(f"{sname:32s} | {m['minres_iters']:4d} | {m['jacobi_iters']:4d} | {cols} | {rel_r:9.2e}")
     return "\n".join(lines)
 
 
@@ -1128,6 +1434,31 @@ ABLATION_VARIANTS: list[tuple[str, GeodeConfig]] = [
 ]
 
 
+def _nano_cfg(**overrides: Any) -> GeodeConfig:
+    base = GeodeConfig.nano()
+    kw = {k: getattr(base, k) for k in base.__dataclass_fields__}
+    kw.update(overrides)
+    return GeodeConfig(**kw)
+
+
+NANO_ABLATION_VARIANTS: list[tuple[str, GeodeConfig]] = [
+    ("GEODE 0003 Nano (Full)", GeodeConfig.nano()),
+    ("Nano SPD-Only (w/o Stage1)", _nano_cfg(use_momentum_head=False, use_scalar_memory=False)),
+    ("Nano w/o Aniso Tensor Sheaf (T11)", _nano_cfg(use_aniso_tensor_sheaf=False)),
+    ("Nano w/o Galerkin Coarse (T12)", _nano_cfg(use_galerkin_coarse=False)),
+    ("Nano w/o Mult V-Cycle (T12)", _nano_cfg(use_multiplicative_vcycle=False)),
+    ("Nano w/o Coarsest Cholesky (T12)", _nano_cfg(use_coarsest_direct_solve=False)),
+    ("Nano w/o Native 6-DOF Gauge (T7A)", _nano_cfg(use_native_6dof_gauge=False)),
+    ("Nano w/o Aniso w_rot (T7B)", _nano_cfg(use_anisotropic_rot_weight=False)),
+    ("Nano w/o Adaptive RG Depth/MLP (T8)", _nano_cfg(adaptive_levels=False, use_continuous_rg_gain=False)),
+    ("Nano w/o Metriplectic SGS (T10)", _nano_cfg(use_metriplectic_sgs=False)),
+    ("Nano w/o 6-DOF Coarse (T1)", _nano_cfg(use_6dof_coarse=False, use_native_6dof_gauge=False)),
+    ("Nano w/o True Sheaf (T2)", _nano_cfg(use_true_sheaf=False)),
+    ("Nano w/o Gamblet Prol (T3)", _nano_cfg(use_smoothed_prolongation=False)),
+    ("Nano w/o Multigrid AMG", _nano_cfg(use_multigrid=False)),
+]
+
+
 def run_ablation_study(
     train_steps: int = 200,
     device: str = "cpu",
@@ -1136,12 +1467,17 @@ def run_ablation_study(
     batch_size: int = 1,
     accum_steps: int = 4,
     compile_operator: bool = False,
+    variants: Optional[list[tuple[str, GeodeConfig]]] = None,
+    pcg_num_probes: int = 2,
+    pool_size: int = 32,
+    defer_pool_refresh: bool = False,
 ) -> list[dict]:
-    """Run the controlled GEODE 0003 ablation study isolating Tracks 1–15 (supports GPU sharding via `variant_indices`)."""
+    """Run controlled GEODE 0003 ablations isolating Tracks 1–15 (supports GPU sharding & Nano variants)."""
+    var_list = variants if variants is not None else ABLATION_VARIANTS
     selected = (
-        [ABLATION_VARIANTS[i] for i in variant_indices]
+        [var_list[i] for i in variant_indices]
         if variant_indices is not None
-        else ABLATION_VARIANTS
+        else var_list
     )
     eval_scenes = build_commercial_suite(device=device, scale="fast")
     bar_sc, bar_st = make_3d_bending_bar_scene(nx=8, ny=2, nz=2, device=device)
@@ -1156,6 +1492,9 @@ def run_ablation_study(
                 total_steps=train_steps,
                 batch_size=batch_size,
                 accum_steps=accum_steps,
+                pcg_num_probes=pcg_num_probes,
+                pool_size=max(pool_size, batch_size * 4),
+                defer_pool_refresh=defer_pool_refresh,
                 compile_operator=compile_operator,
                 device=device,
                 log_every=0,

@@ -3067,3 +3067,149 @@ def test_training_stability_fixes_head1_ema_impm_and_batched_stage1():
     val_suite = _build_validation_suite(solver, device, precompute_hessians=True)
     _, val_map = _evaluate_validation_suite(solver, val_suite)
     assert val_map["saddle_fsi_100x"] <= 50, f"saddle_fsi_100x hit MINRES cliff: {val_map}"
+
+
+def test_nano_research_t4_saturation_plbfgs_and_ddp_invariants():
+    """Regression tests for Nano T4 x2 research upgrades and solver/training fixes:
+    - Trace-harmony O(3)/scale-invariant edge affinity separates 10^5x contrast interfaces.
+    - Sync-free `_parallel_heavy_edge_aggregate` obeys max_cluster_size <= 6.
+    - Adaptive-refresh `solve_geode_plbfgs` improves dynamic SPH buoyancy with 0 penetrations.
+    - `benchmark_linear_pcg` and `benchmark_saddle_minres` report explicit `*_rel_res` and `rhs_norm`.
+    - Multi-RHS `K=4` spectral context, batched Saddle/SGS, `defer_pool_refresh`, and 2-rank Gloo DDP work end-to-end.
+    - Sharded benchmark merge preserves exact tables, `learned_deltas`, `quality_gates`, and 14 `NANO_ABLATION_VARIANTS`.
+    """
+    import random
+    from geode.baselines import benchmark_linear_pcg, benchmark_saddle_minres, solve_geode, solve_geode_plbfgs
+    from geode.benchmarks import (
+        NANO_ABLATION_VARIANTS,
+        merge_sharded_benchmark_payloads,
+        run_multi_model_benchmark_suite,
+    )
+    from geode.physics import (
+        make_cloth_scene,
+        make_fluid_buoyancy_scene,
+        make_rhd_p1_vef_saddle_scene,
+    )
+    from geode.sheaf import _compute_edge_affinity, _parallel_heavy_edge_aggregate
+    from geode.train import (
+        TrainConfig,
+        _eval_supergraph_spectral_loss,
+        _prepare_supergraph_spectral_context,
+        _saddle_schur_loss_batched,
+        _sample_saddle_entry,
+        _sgs_flux_loss_batched,
+        launch_ddp_training,
+    )
+
+    torch.manual_seed(77)
+    device = torch.device("cpu")
+    nano = GeodeSolver(GeodeConfig.nano()).eval()
+
+    # 1. Trace-harmony affinity separates 10^5x contrast cleanly and is scale-invariant
+    sc_het, st_het = make_cloth_scene(grid_n=8, stiffness_contrast=1.0e5, with_sphere=False)
+    g_het = sc_het.build_sheaf_graph(st_het)
+    h_het = build_amg_hierarchy(g_het, num_levels=3, adaptive_levels=True, use_native_6dof_gauge=False)
+    lvl0 = h_het.levels[0]
+    assert lvl0.D_inv_sqrt is not None and lvl0.edge_W_tilde is not None
+    tr_d = g_het.D_phys.diagonal(dim1=-2, dim2=-1).sum(dim=-1).clamp_min(1e-12)
+    aff = _compute_edge_affinity(
+        g_het.edges,
+        tr_d,
+        D_inv_sqrt=lvl0.D_inv_sqrt,
+        edge_W_tilde=lvl0.edge_W_tilde,
+        fiber_kind=g_het.fiber_kind,
+        free_mask=g_het.free_mask,
+    )
+    tr_ratio = torch.maximum(tr_d[g_het.edges.src], tr_d[g_het.edges.dst]) / torch.minimum(
+        tr_d[g_het.edges.src], tr_d[g_het.edges.dst]
+    )
+    cross_mask = tr_ratio > 1e3
+    same_mask = tr_ratio < 2.0
+    assert bool(cross_mask.any().item()) and bool(same_mask.any().item())
+    assert float(aff[cross_mask].mean().item()) < 0.05 * float(aff[same_mask].mean().item())
+    # Exact scale invariance: scaling stiffness/D_phys by 1000x leaves affinity invariant
+    aff_scaled = _compute_edge_affinity(
+        g_het.edges,
+        tr_d * 1000.0,
+        D_inv_sqrt=lvl0.D_inv_sqrt / math.sqrt(1000.0),
+        edge_W_tilde=lvl0.edge_W_tilde * 1000.0,
+        fiber_kind=g_het.fiber_kind,
+        free_mask=g_het.free_mask,
+    )
+    assert torch.allclose(aff, aff_scaled, rtol=1e-5, atol=1e-6)
+
+    # Sync-free parallel aggregation respects cluster cap and maps every node cleanly
+    agg = _parallel_heavy_edge_aggregate(
+        g_het.num_nodes,
+        g_het.edges,
+        tr_d,
+        g_het.fiber_kind,
+        g_het.free_mask,
+        max_cluster_size=6,
+        D_inv_sqrt=lvl0.D_inv_sqrt,
+        edge_W_tilde=lvl0.edge_W_tilde,
+    )
+    n_c = int(agg.max().item()) + 1
+    assert agg.shape == (g_het.num_nodes,) and 1 <= n_c < g_het.num_nodes
+    counts = torch.bincount(agg, minlength=n_c)
+    assert int(counts.max().item()) <= 6
+
+    # 2. Adaptive-refresh P-LBFGS stays penetration-free and competitive on dynamic SPH buoyancy
+    sc_sph, st_sph = make_fluid_buoyancy_scene(nx=4, ny=4, nz=4, with_rigid_ball=True)
+    rep_pl = solve_geode_plbfgs(nano, sc_sph, st_sph, iters=10, refresh_every=6)
+    rep_s1 = solve_geode(nano, sc_sph, st_sph, iters=10)
+    assert rep_pl.penetrations == 0
+    assert rep_pl.final_energy <= rep_pl.initial_energy
+    assert rep_pl.final_energy <= rep_s1.final_energy * 1.15
+
+    # 3. Relative residual reporting on PCG and high-RHS RHD Saddle MINRES
+    pcg_rep = benchmark_linear_pcg(nano, sc_het, st_het, max_iters=140, tol=1e-6)
+    assert "geode_rel_res" in pcg_rep and "rhs_norm" in pcg_rep
+    assert pcg_rep["geode_rel_res"] <= 1.5e-6
+    rhd = make_rhd_p1_vef_saddle_scene(nx=4, ny=4, nz=4, optical_contrast=1.0e4)
+    sad_rep = benchmark_saddle_minres(nano, rhd, max_iters=140, tol=1e-5)
+    assert "geode_rel_res" in sad_rep and "rhs_norm" in sad_rep
+    assert sad_rep["geode_rel_res"] <= 2.0e-5
+
+    # 4. Multi-RHS K=6 spectral context + batched Saddle + batched SGS
+    rng = random.Random(13)
+    h_het = build_amg_hierarchy(g_het, num_levels=3, adaptive_levels=True, use_native_6dof_gauge=False)
+    ctx_k6 = _prepare_supergraph_spectral_context([(sc_het, st_het, g_het, h_het)], rng, pcg_unroll_iters=4, num_probes=6)
+    assert ctx_k6.X_batch.ndim == 3 and ctx_k6.X_batch.shape[2] == 6
+    assert ctx_k6.step_limits is not None and len(ctx_k6.step_limits) == 6
+    ls, lp, _ = _eval_supergraph_spectral_loss(nano, ctx_k6, pcg_unroll_iters=4)
+    assert bool(torch.isfinite(ls).item()) and bool(torch.isfinite(lp).item())
+
+    sad_entries = [_sample_saddle_entry(nano.cfg, rng, device) for _ in range(2)]
+    l_sad_b = _saddle_schur_loss_batched(nano, sad_entries, rng, pcg_unroll_iters=3, num_probes=4)
+    assert bool(torch.isfinite(l_sad_b).item())
+
+    sgs_pool: list = []
+    l_sgs_b = _sgs_flux_loss_batched(nano, sgs_pool, batch_size=3, rng=rng, device=device)
+    assert bool(torch.isfinite(l_sgs_b).item()) and len(sgs_pool) >= 16
+
+    # 5. TrainConfig.nano_research + 2-rank CPU Gloo DDP + deferred pool refresh + sharded val telemetry
+    cfg_ddp = TrainConfig.nano_research(total_steps=6, device="cpu", world_size=2, seed=21, log_every=0, val_every=6)
+    cfg_ddp.pool_size = 12
+    cfg_ddp.batch_size = 2
+    cfg_ddp.defer_pool_refresh = True
+    trained_nano, hist = launch_ddp_training(GeodeConfig.nano(), cfg_ddp, world_size=2, backend="gloo")
+    assert len(hist["val_gmean_iters"]) == 2
+    assert len(hist["val_domain_iters"]) == 13
+    assert len(hist["step_ms"]) == len(hist["step"]) and len(hist["scenes_per_sec"]) == len(hist["step"])
+    assert all(math.isfinite(x) for x in hist["loss"])
+
+    # 6. 2-shard benchmark merge + learned_deltas + quality_gates + 14 Nano ablation variants
+    models = {"Nano(Init)": nano, "Nano(Trained)": trained_nano}
+    sh0 = run_multi_model_benchmark_suite(models, device="cpu", scale="fast", iters=3, shard_idx=0, num_shards=2)
+    sh1 = run_multi_model_benchmark_suite(models, device="cpu", scale="fast", iters=3, shard_idx=1, num_shards=2)
+    merged = merge_sharded_benchmark_payloads([sh0, sh1])
+    assert len(merged["Linear_PCG_Table"]) == 15
+    assert len(merged["Saddle_MINRES_Table"]) == 3
+    assert merged["learned_deltas"]["ref_tier"] == "Nano(Init)"
+    assert merged["learned_deltas"]["target_tier"] == "Nano(Trained)"
+    assert merged["quality_gates"]["zero_penetrations"] is True
+    assert merged["quality_gates"]["all_saddle_rel_res_le_1e4"] is True
+    assert len(NANO_ABLATION_VARIANTS) == 14
+    assert all(cfg.hidden_node == 32 and cfg.hidden_edge == 16 for _, cfg in NANO_ABLATION_VARIANTS)
+

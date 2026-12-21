@@ -5387,7 +5387,15 @@ class MergedSceneBatch:
 
             return g_all.detach(), _hvp_sc
 
-        if (not self.extra_contact_slices) and (not self.fluid_slices) and (3 * self.max_nodes <= 360):
+        max_ebe_d = 1350 if state.x.is_cuda else 360
+        ebe_elems = self.num_graphs * (3 * self.max_nodes) * (3 * self.max_nodes)
+        max_ebe_elems = 64_000_000 if state.x.is_cuda else 4_000_000
+        if (
+            (not self.extra_contact_slices)
+            and (not self.fluid_slices)
+            and (3 * self.max_nodes <= max_ebe_d)
+            and (ebe_elems <= max_ebe_elems)
+        ):
             g_all, H_blocks = self.assemble_ebe_grad_and_block_hessian(state)
             B = self.num_graphs
             N_max = self.max_nodes
