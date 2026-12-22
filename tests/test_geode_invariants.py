@@ -3361,3 +3361,14 @@ def test_small_graphs_are_aggregated_as_large_ones_are():
     small = clusters(1)
     assert len(set(small)) < n
     assert small == clusters(2)[:n]
+
+
+def test_a_fine_smooth_mesh_is_coarsened_all_the_way_down():
+    """Along a smooth mesh every node's strongest tie is to the next node, so few choose each other
+    and pairing by strength stalls. The mesh of 18,432 nodes used to be left as a single level."""
+    from geode.sheaf import build_amg_hierarchy
+
+    scene, state = make_mesh_sss_scene(192, 96, mfp_base=0.05, mfp_contrast=1.0, aspect_stretch=1.0)
+    hier = build_amg_hierarchy(scene.build_sheaf_graph(state), num_levels=3, adaptive_levels=True)
+    sizes = [lvl.num_nodes for lvl in hier.levels]
+    assert sizes[0] == 192 * 96 and sizes[-1] < 200, sizes

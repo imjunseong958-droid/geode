@@ -1194,6 +1194,7 @@ def _parallel_heavy_edge_aggregate(
     D_inv_sqrt: Optional[Tensor] = None,
     edge_W_tilde: Optional[Tensor] = None,
     use_true_sheaf: bool = True,
+    pair_by_chance: bool = False,
 ) -> Tensor:
     """Track 8 — 100% Tensor-Vectorized, Sync-Free GPU, O(3)-Invariant Notay Double-Pairwise AMG.
 
@@ -1205,6 +1206,11 @@ def _parallel_heavy_edge_aggregate(
         aggregates (size <= max_cluster_size, ~4x coarsening per level on 2D/3D grids!).
       - Stage C (star attachment): attaches remaining unmatched singletons to their strongest
         matched neighbor cluster with available capacity (`size < max_cluster_size`).
+
+    `pair_by_chance` ranks the strong ties (`strong_theta = 0.25`) by the edge hash alone. Where
+    strength changes slowly along a mesh every node's strongest tie is to the next one along, so
+    almost no two nodes choose each other and pairing by strength stalls. Mirrors
+    `kerf-geode/src/sheaf_coarsen.rs::PairedBy::Chance`.
     """
     device = D_trace.device
     if edges.num_edges == 0 or num_nodes <= 1:
@@ -1226,11 +1232,14 @@ def _parallel_heavy_edge_aggregate(
         use_true_sheaf=use_true_sheaf,
         fiber_kind=fiber_kind,
         free_mask=free_mask,
+        strong_theta=0.25 if pair_by_chance else 0.05,
     )
     valid = valid & (aff > 0.0)
     aff_v = torch.where(valid, aff, torch.zeros_like(aff))
     max_aff = aff_v.max().clamp_min(1e-30)
     buckets = torch.round(aff_v * (1.0e4 / max_aff)).to(torch.int64)
+    if pair_by_chance:
+        buckets = torch.zeros_like(buckets)
     h_edge = _hash_undirected_edges_20bit(u, v)
     # 34-bit symmetric edge priority (bucket DESC, symmetric hash DESC); -1 marks invalid edges
     neg_one = torch.full_like(buckets, -1)
@@ -2773,24 +2782,29 @@ def build_amg_hierarchy(
             break
 
         D_trace = torch.diagonal(prev.D_phys, dim1=-2, dim2=-1).sum(dim=-1)
-        f2c = _parallel_heavy_edge_aggregate(
-            prev.num_nodes,
-            prev.edges,
-            D_trace,
-            prev.fiber_kind,
-            prev.free_mask,
-            max_cluster_size=max_cluster_size,
-            D_inv_sqrt=prev.D_inv_sqrt if use_aniso_tensor_sheaf else None,
-            edge_W_tilde=prev.edge_W_tilde if use_aniso_tensor_sheaf else None,
-            use_true_sheaf=use_true_sheaf,
-        )
-        n_coarse = int(f2c.max().item()) + 1
-        free_c_chk = torch.zeros(n_coarse, dtype=torch.float32, device=prev.D_phys.device)
-        free_c_chk.index_add_(0, f2c, prev.free_mask.to(torch.float32))
-        n_free_coarse = int((free_c_chk > 0.5).sum().item())
-        if n_free_coarse >= max(int(n_free_prev * 0.85), 1) and n_free_coarse == n_free_prev:
-            break
-        if n_free_coarse >= int(n_free_prev * 0.90) and n_free_prev > min_coarse_nodes:
+        # Pair by strength; a level that keeps 90% of its free nodes is not worth having, so pair it
+        # by chance instead, and stop only where that stalls as well.
+        for pair_by_chance in (False, True):
+            f2c = _parallel_heavy_edge_aggregate(
+                prev.num_nodes,
+                prev.edges,
+                D_trace,
+                prev.fiber_kind,
+                prev.free_mask,
+                max_cluster_size=max_cluster_size,
+                D_inv_sqrt=prev.D_inv_sqrt if use_aniso_tensor_sheaf else None,
+                edge_W_tilde=prev.edge_W_tilde if use_aniso_tensor_sheaf else None,
+                use_true_sheaf=use_true_sheaf,
+                pair_by_chance=pair_by_chance,
+            )
+            n_coarse = int(f2c.max().item()) + 1
+            free_c_chk = torch.zeros(n_coarse, dtype=torch.float32, device=prev.D_phys.device)
+            free_c_chk.index_add_(0, f2c, prev.free_mask.to(torch.float32))
+            n_free_coarse = int((free_c_chk > 0.5).sum().item())
+            stalled = n_free_coarse >= (n_free_prev * 90) // 100
+            if not stalled:
+                break
+        if stalled:
             break
 
         c_dof = 6 if (do_6dof and prev.node_pos is not None) else 3
