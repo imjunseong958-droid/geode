@@ -2,7 +2,7 @@
 
 `nvidia-smi` is read twice a second beside the work, and each reading is put down to the phase the work was in.
 Its "utilization" only says that something ran, so power is kept too: a GPU that is "busy" at a third of its power is
-being fed work in crumbs.
+being fed work in crumbs; and its clock and heat, for one that has grown hot slows down.
 """
 
 from __future__ import annotations
@@ -17,7 +17,10 @@ from typing import Iterator, Optional
 
 import torch
 
-_ASKED = ("index", "utilization.gpu", "memory.used", "memory.total", "power.draw", "power.limit")
+_ASKED = {
+    "index": "gpu", "utilization.gpu": "busy", "memory.used": "memory", "memory.total": "memory_total", "power.draw": "power",
+    "power.limit": "power_limit", "clocks.sm": "clock", "clocks.max.sm": "clock_limit", "temperature.gpu": "heat",
+}  # fmt: skip
 IDLE_BELOW = 10.0  # percent
 
 
@@ -33,7 +36,7 @@ def read_line(line: str) -> Optional[dict]:
         except ValueError:  # "[N/A]"
             return float("nan")
 
-    return dict(zip(("gpu", "busy", "memory", "memory_total", "power", "power_limit"), [int(parts[0])] + [number(p) for p in parts[1:]]))
+    return dict(zip(_ASKED.values(), [int(parts[0])] + [number(p) for p in parts[1:]]))
 
 
 class Gauge:
@@ -67,7 +70,7 @@ class Gauge:
     def take(self, line: str) -> None:
         found = read_line(line)
         if found is not None:
-            self.readings.append(found | {"phase": self._now})
+            self.readings.append(found | {"phase": self._now, "at": time.perf_counter() - self._start})
 
     def __exit__(self, *_exc) -> None:
         self.seconds["all"] = time.perf_counter() - self._start
@@ -113,7 +116,8 @@ class Gauge:
             return {
                 "readings": len(rows), "busy": mean("busy"),
                 "idle_share": 100 * sum(r["busy"] < IDLE_BELOW for r in rows) / len(rows),
-                "power_share": 100 * mean("power") / mean("power_limit"),
+                "power": mean("power"), "power_share": 100 * mean("power") / mean("power_limit"),
+                "clock_share": 100 * mean("clock") / mean("clock_limit"), "hottest": max(r["heat"] for r in rows),
                 "memory_peak": max(r["memory"] for r in rows), "memory_total": rows[0]["memory_total"],
             }  # fmt: skip
 
@@ -121,7 +125,9 @@ class Gauge:
         for g in sorted({r["gpu"] for r in self.readings}):
             rows = [r for r in self.readings if r["gpu"] == g]
             phases = {p: sum_up([r for r in rows if r["phase"] == p]) for p in dict.fromkeys(r["phase"] for r in rows)}
-            gpus[g] = sum_up(rows) | {"phases": phases}
+            thin = rows[:: max(1, len(rows) // 600)]
+            line = [[round(r["at"], 1), r["busy"], r["memory"], r["power"], r["phase"]] for r in thin]
+            gpus[g] = sum_up(rows) | {"phases": phases, "line": line}
             if g in self.gpus and torch.cuda.is_available():
                 gpus[g]["torch_peak"] = torch.cuda.max_memory_allocated(g) / 2**20
         return {"seconds": dict(self.seconds), "pieces": dict(self.pieces), "gpus": gpus}
@@ -140,11 +146,11 @@ def merge_reports(reports: list[dict]) -> dict:
 def gauge_table(report: dict) -> str:
     """The report as Markdown."""
     seconds = report["seconds"]
-    lines = ["| GPU | phase | seconds | busy | idle | power | memory (MiB) |", "|---|---|---:|---:|---:|---:|---:|"]
+    lines = ["| GPU | phase | seconds | busy | idle | power | clock | hottest | memory (MiB) |", "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
     for g, all_of_it in report["gpus"].items():
         for name, r in [("all", all_of_it)] + sorted(all_of_it["phases"].items(), key=lambda p: -seconds.get(p[0], 0.0)):
             lines.append(f"| {g} | {name} | {seconds.get(name, float('nan')):.1f} | {r['busy']:.0f}% | {r['idle_share']:.0f}% "
-                         f"| {r['power_share']:.0f}% | {r['memory_peak']:.0f} / {r['memory_total']:.0f} |")  # fmt: skip
+                         f"| {r['power_share']:.0f}% | {r['clock_share']:.0f}% | {r['hottest']:.0f} °C | {r['memory_peak']:.0f} / {r['memory_total']:.0f} |")  # fmt: skip
     if not report["gpus"]:
         lines = ["No GPU was read.", "", "| phase | seconds |", "|---|---:|"]
         lines += [f"| {k} | {v:.1f} |" for k, v in sorted(seconds.items(), key=lambda p: -p[1])]

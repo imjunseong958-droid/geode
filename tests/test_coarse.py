@@ -11,12 +11,14 @@ from dataclasses import asdict
 import pytest
 import torch
 
-from geode.coarse.bench import bench_table, growth, run_bench, statics
+from geode.coarse.bench import bench_table, growth, run_bench, seconds_at
 from geode.coarse.classical import block_stiffness, classical_energy, plain_part
 from geode.coarse.elements import BoxMesh, Energy, isotropic, strain_pairs
 from geode.coarse.gauge import Gauge, gauge_table, merge_reports, read_line
 from geode.coarse.maker import CoarseConfig, CoarseMaker, load_maker, save_maker
+from geode.coarse.measure import aspects, spread, statics
 from geode.coarse.solve import CycleSteps, DenseSteps, Inertia, Nested, equilibrium, pull_back
+from geode.coarse.speed import run_speed, scaling, speed_table
 from geode.coarse.train import TrainConfig, fit_to_hours, learn, run
 from geode.coarse.truth import FAMILIES, Bodies, all_turns, gather_bodies, held_by_one_face, simulate
 
@@ -244,10 +246,11 @@ def test_untaught_it_says_what_theory_says_and_a_little_teaching_beats_theory():
 
 
 def test_two_processes_teach_one_maker(tmp_path):
-    train = TrainConfig(bodies=8, cells=2, steps=3, batch=2, simulate_at_once=4)
+    train = TrainConfig(bodies=8, cells=2, steps=3, batch=2, simulate_at_once=4, unseen=4)
     maker, notes, used = run(CoarseConfig.research(2, 2), train, tmp_path, world=2)
     assert notes["train"]["bodies"] == 8 and notes["history"][-1]["step"] == 3
-    assert {"simulate", "teach", "all"} <= set(used["seconds"]) and set(used["pieces"]) == {"read", "settle", "learn"}
+    assert {"simulate", "teach", "all"} <= set(used["seconds"]) and {"read", "settle", "learn"} <= set(used["pieces"])
+    assert all(0 < h["unseen"] < 2 for h in notes["history"]) and 0 < notes["unseen_theory"] < 2
     assert len(list(tmp_path.glob("bodies_*of2.pt"))) == 2
     assert float(maker.out.weight.abs().max()) > 0
 
@@ -267,23 +270,23 @@ def test_the_gauge_puts_each_reading_down_to_what_was_being_done():
     assert read_line("Unable to determine the device handle") is None
     with Gauge([]) as gauge:
         with gauge.phase("settle"):
-            gauge.take("0, 90, 4000, 15360, 60.0, 70.0")
-            gauge.take("1, 5, 100, 15360, [N/A], 70.0")
-        gauge.take("0, 0, 4100, 15360, 10.0, 70.0")
+            gauge.take("0, 90, 4000, 15360, 60.0, 70.0, 1500, 1600, 71")
+            gauge.take("1, 5, 100, 15360, [N/A], 70.0, 300, 1600, 40")
+        gauge.take("0, 0, 4100, 15360, 10.0, 70.0, 1300, 1600, 74")
     report = json.loads(json.dumps(gauge.report()))
     first = report["gpus"]["0"]
     assert (first["busy"], first["idle_share"], first["memory_peak"]) == (45, 50, 4100)
     assert first["phases"]["settle"]["busy"] == 90 and first["phases"]["other"]["idle_share"] == 100
     assert report["gpus"]["1"]["phases"]["settle"]["idle_share"] == 100
     table = gauge_table(merge_reports([report, {"seconds": {"settle": 7.0}, "pieces": {"read": 2.0}, "gpus": {}}]))
-    assert "| 0 | settle | 7.0 | 90% | 0% | 86% |" in table
+    assert "| 0 | settle | 7.0 | 90% | 0% | 86% | 94% | 71 °C | 4000 / 15360 |" in table
     assert table.endswith("Of which read 2.0 s.")
     assert "No GPU was read" in gauge_table({"seconds": {"all": 1.0}, "pieces": {}, "gpus": {}})
 
 
 def test_the_gauge_reads_nvidia_smi_beside_the_work(tmp_path, monkeypatch):
     fake = tmp_path / "nvidia-smi"
-    fake.write_text("#!/bin/sh\necho '0, 77, 2048, 15360, 35.0, 70.0'\n")
+    fake.write_text("#!/bin/sh\necho '0, 77, 2048, 15360, 35.0, 70.0, 1200, 1600, 60'\n")
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda _: None)
@@ -306,11 +309,79 @@ def test_growth_tries_every_size_on_every_amount(flat_bodies):
     assert rows[1]["parameters"] > rows[0]["parameters"]
 
 
-def test_the_whole_bench_runs_and_reads_as_a_table():
-    payload = json.loads(json.dumps(run_bench(CoarseMaker(CoarseConfig.research(2, 4)).eval(), 3, bodies=2, few=2)))
-    assert set(payload["statics"]) == set(FAMILIES)
-    assert {"geode", "theory/4", "theory/2", "truth"} == set(payload["worth"])
-    assert payload["worth"]["theory/2"]["median"] < payload["worth"]["theory/4"]["median"]
-    for name in ("motion", "aim"):
-        assert 0 < payload[name]["theory"]["median"] < 1
-    assert "| motion |" in bench_table(payload)
+def test_what_is_off_is_seen_from_every_side():
+    true, load = torch.randn(3, 5, 5, 5, 3, dtype=torch.float64), torch.randn(3, 5, 5, 5, 3, dtype=torch.float64)
+    seen = aspects(1.1 * true, true, load)
+    for name in ("whole", "worst point", "outer surface", "work done"):
+        assert torch.allclose(seen[name], torch.full((3,), 0.1, dtype=torch.float64))
+    waves = sum(seen[f"{name} waves"].square() for name in ("long", "middle", "short"))
+    assert torch.allclose(waves, seen["whole"].square())
+    shifted = aspects(true + 0.3, true, load)  # moved as a whole: as long a wave as there is
+    assert torch.allclose(shifted["long waves"], shifted["whole"]) and float(shifted["short waves"].max()) < 1e-12
+
+
+def test_the_range_of_a_median_narrows_with_more_bodies():
+    few, many = (spread(torch.linspace(0, 1, n)) for n in (10, 1000))
+    assert few["low"] < few["median"] < few["high"] and many["high"] - many["low"] < 0.3 * (few["high"] - few["low"])
+
+
+def test_speed_is_compared_at_equal_error_with_the_best_of_the_others():
+    others = [(1.0, 0.1), (100.0, 0.001), (5.0, 0.5)]  # the last is slower than the first and worse, so of no account
+    assert seconds_at(others, 0.01) == pytest.approx(10.0)
+    assert seconds_at(others, 0.2) == 1.0 and seconds_at(others, 0.0001) is None
+
+
+@pytest.fixture(scope="module")
+def report(flat_bodies) -> dict:
+    """One small report of every kind, as the command line would write it."""
+    maker = CoarseMaker(CoarseConfig.research(2, 4)).eval()
+    some, fine = simulate(torch.Generator().manual_seed(3), FAMILIES["same"], 2, 2, 4, 3)
+    speed = run_speed(maker, some, fine, TrainConfig(batch=2), seconds=0.01, most=4)
+    line = [[0.5 * k, 50, 100, 30.0, "simulate" if k < 5 else "teach"] for k in range(10)]
+    history = [{"step": k, "seconds": 1.0 * k, "error": 0.1 / k, "unseen": 0.2 / k, "settled": 1.0} for k in (1, 2, 3)]
+    out = {"bench": run_bench(maker, 3, bodies=2, few=2), "speed": speed, "training": {"history": history, "unseen_theory": 0.2},
+           "gpu_training": {"gpus": {"0": {"line": line}, "1": {"line": line}}}}  # fmt: skip
+    return json.loads(json.dumps(out))
+
+
+def test_the_whole_bench_runs_and_reads_as_a_table(report):
+    bench = report["bench"]
+    assert set(bench["statics"]) == set(FAMILIES)
+    rows = bench["worth"]["rows"]
+    assert {"geode", "theory/4", "theory/2", "fine, 1 step", "fine, 2 steps", "fine"} == set(rows)
+    assert rows["fine"]["median"] < 1e-3 < rows["theory/2"]["median"] < rows["theory/4"]["median"]
+    assert rows["fine"]["median"] < rows["fine, 1 step"]["median"]
+    for name in ("motion", "aim", "slopes"):
+        assert 0 < bench[name]["theory"]["median"] < 1
+    assert bench["slopes"]["theory"]["aligned"] > 0.9
+    assert bench["turning"]["theory"]["worst"] < 1e-3  # theory does not care how a body is turned
+    table = bench_table(bench)
+    assert "| motion, whole path |" in table
+    assert "times as long to solve" in table or "Nothing else tried" in table
+
+
+def test_the_speed_bench_runs_and_reads_as_a_table(report):
+    speed = report["speed"]
+    assert [r["batch"] for r in speed["throughput"]["settle"]] == [1, 4]
+    assert all(r["bodies_per_second"] > 0 for rows in speed["throughput"].values() for r in rows)
+    assert all(w["p50"] <= w["p90"] <= w["p99"] for w in speed["latency"].values())
+    assert speed["reading"]["flops_per_body"] > 1000 and 0 < speed["reading"]["share"]
+    assert 0 < sum(k["share"] for k in speed["kernels"]) <= 100.001
+    assert "GFLOP/s" in speed_table(speed)
+
+
+def test_teaching_is_timed_on_one_process_and_on_two(tmp_path):
+    rows = scaling(CoarseConfig.research(2, 2), TrainConfig(cells=2, batch=2), tmp_path, [1, 2])
+    assert [r["gpus"] for r in rows] == [1, 2] and rows[0]["efficiency"] == 1.0
+    assert rows[1]["efficiency"] == pytest.approx(rows[1]["bodies_per_second"] / (2 * rows[0]["bodies_per_second"]))
+
+
+def test_the_charts_are_drawn_for_one_edition_and_for_both(report, tmp_path):
+    pytest.importorskip("matplotlib").use("Agg")
+    from geode.coarse.charts import accuracy, hardware
+
+    grown = [{"parameters": p, "taught": t, "median": 0.1} for p in (1000, 10000) for t in (8, 16)]
+    for k, reports in enumerate(({"Research": report}, {"Research": report, "Scaled": report})):
+        accuracy(reports, tmp_path / f"a{k}.png", grown if k else None)
+        hardware(reports, tmp_path / f"h{k}.png")
+        assert (tmp_path / f"a{k}.png").stat().st_size > 10_000 and (tmp_path / f"h{k}.png").stat().st_size > 10_000

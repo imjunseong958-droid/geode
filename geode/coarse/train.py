@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -16,9 +17,11 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from geode.coarse.classical import classical_energy
 from geode.coarse.elements import BoxMesh
 from geode.coarse.gauge import Gauge, merge_reports
 from geode.coarse.maker import CoarseConfig, CoarseMaker, load_maker, save_maker
+from geode.coarse.measure import coarse_energies, judge, solve_dtype
 from geode.coarse.solve import DenseSteps, Nested, equilibrium, pull_back
 from geode.coarse.truth import FAMILIES, Bodies, all_turns, gather_bodies, load_bodies, save_bodies
 
@@ -31,6 +34,7 @@ class TrainConfig:
     batch: int = 16  # per process
     rate: float = 3e-3
     simulate_at_once: int = 16
+    unseen: int = 32  # bodies kept aside, to follow what it makes of those it is not taught
     seed: int = 0
 
     @classmethod
@@ -43,11 +47,6 @@ def fit_to_hours(train: TrainConfig, per_body: float, per_step: float, hours: fl
     """The same teaching cut to the time there is, bodies and steps alike, given the seconds each was seen to take."""
     share = min(1.0, 3600 * hours / (per_body * train.bodies + per_step * train.steps))
     return replace(train, bodies=max(train.batch, int(share * train.bodies)), steps=max(1, int(share * train.steps)))
-
-
-def solve_dtype(device: torch.device) -> torch.dtype:
-    """Forces are always weighed in double precision; a GPU finds its steps in single, which it is far quicker at."""
-    return torch.float32 if device.type == "cuda" else torch.float64
 
 
 class Learner:
@@ -101,23 +100,33 @@ class Learner:
 
 
 def learn(
-    cfg: CoarseConfig, train: TrainConfig, bodies: Bodies, rank: int = 0, world: int = 1, gauge: Optional[Gauge] = None, say=print
-) -> tuple[CoarseMaker, list[dict]]:
-    """A maker taught on `bodies`, this process's share of them, and how its error fell."""
+    cfg: CoarseConfig, train: TrainConfig, bodies: Bodies, rank: int = 0, world: int = 1, gauge: Optional[Gauge] = None, say=print,
+    unseen: Optional[Bodies] = None,
+) -> tuple[CoarseMaker, list[dict]]:  # fmt: skip
+    """A maker taught on `bodies`, this process's share of them, and how its error fell, on `unseen` ones too."""
     torch.manual_seed(train.seed)  # every process starts from the same maker
     learner = Learner(CoarseMaker(cfg).to(bodies.young.device), bodies, train, world, gauge)
-    rng, errors, held, history, start = random.Random(1000 * train.seed + rank), [], [], [], time.perf_counter()
+    rng, errors, held, history, paused = random.Random(1000 * train.seed + rank), [], [], [], 0.0
+    every, trial, start = max(1, train.steps // 40), copy.deepcopy(learner.maker), time.perf_counter()
     with learner.gauge.phase("teach"):
         for step in range(1, train.steps + 1):
             error, settled = learner.step(rng)
             errors.append(error)
             held.append(settled / train.batch)
-            if step % 100 == 0 or step == train.steps:
-                recent, share = sorted(errors[-100:]), sum(held[-100:]) / len(held[-100:])
-                history.append({"step": step, "seconds": time.perf_counter() - start, "error": recent[len(recent) // 2], "settled": share})
-                if rank == 0:
-                    say(f"[GEODE 0005 {cfg.edition} {cfg.dim}D] step {step}/{train.steps}  error {100 * history[-1]['error']:.2f}%  "
-                        f"settled {100 * share:.1f}%  {history[-1]['seconds']:.0f}s")  # fmt: skip
+            if step % every and step != train.steps:
+                continue
+            recent, share = sorted(errors[-every:]), sum(held[-every:]) / len(held[-every:])
+            now = {"step": step, "seconds": time.perf_counter() - start - paused, "error": recent[len(recent) // 2], "settled": share}
+            if unseen is not None:  # with the running mean, which is what is kept; the time it takes is not the teaching's
+                trial.load_state_dict(learner.kept)
+                with learner.gauge.piece("check"):
+                    now["unseen"] = judge(coarse_energies(trial, unseen)["geode"], unseen, cfg.block)["median"]
+                paused = time.perf_counter() - start - now["seconds"]
+            history.append(now)
+            if rank == 0:
+                seen = f"  unseen {100 * now['unseen']:.2f}%" if "unseen" in now else ""
+                say(f"[GEODE 0005 {cfg.edition} {cfg.dim}D] step {step}/{train.steps}  error {100 * now['error']:.2f}%{seen}  "
+                    f"settled {100 * share:.1f}%  {now['seconds']:.0f}s")  # fmt: skip
     learner.maker.load_state_dict(learner.kept)
     return learner.maker.eval(), history
 
@@ -144,12 +153,20 @@ def _work(rank: int, world: int, cfg: CoarseConfig, train: TrainConfig, out: str
                 bodies, settled = gather_bodies(seed, FAMILIES["same"], share, cfg.dim, cfg.block, train.cells, device, at_once)
                 print(f"[GEODE 0005 truth {rank}] {len(bodies)} bodies, {100 * settled:.0f}% of those drawn settled", flush=True)
             save_bodies(bodies, str(kept))
+        aside, theory = None, None
+        if rank == 0 and train.unseen:
+            with gauge.phase("simulate"):
+                aside, _ = gather_bodies(
+                    10**6 * (train.seed + 1) + 500_000, FAMILIES["same"], train.unseen, cfg.dim, cfg.block, train.cells, device,
+                    train.simulate_at_once,
+                )  # fmt: skip
+            theory = judge(classical_energy(*aside.by_cell(), cfg.dim), aside, cfg.block)["median"]
         if world > 1:
             dist.barrier()
-        maker, history = learn(cfg, train, bodies, rank, world, gauge)
+        maker, history = learn(cfg, train, bodies, rank, world, gauge, unseen=aside)
     (place / f"gauge_{cfg.edition}_{rank}.json").write_text(json.dumps(gauge.report()))
     if rank == 0:
-        save_maker(maker, str(place / f"geode0005_{cfg.edition}_{cfg.dim}d.pt"), train=asdict(train), history=history)
+        save_maker(maker, str(place / f"geode0005_{cfg.edition}_{cfg.dim}d.pt"), train=asdict(train), history=history, unseen_theory=theory)
     if world > 1:
         dist.barrier()
         dist.destroy_process_group()

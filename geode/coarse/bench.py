@@ -1,11 +1,15 @@
-"""What a maker is worth, against the truth and against theory, on bodies it never saw.
+"""What GEODE 0005 is measured by, against theory and against the truth.
 
-    statics    how far off the settled shape is, on what was learned from and on five kinds of body that were not
-    worth      how fine a mesh theory needs to come as close, and what each costs to solve
-    motion     bodies let go and followed in time, by a maker that only ever saw them at rest
-    aim        the force that gives an asked-for shape, found by the model's own derivatives and tried on the fine mesh
+`theory` is classical homogenisation: each coarse cell gets the stiffness of its own block repeated for ever. The
+rules are those asked of machine learning against numerical solvers: speed is only ever compared at equal error, and
+against the best the other side can do, which here is theory on finer meshes and the fine mesh itself, stopped early.
 
-Every error is that of the mean motion round the coarse nodes, against the true one, body by body.
+- `statics`: the settled shape, on bodies like those taught and on five kinds that were not, with where the median lies.
+- `worth`: error against time for every way to an answer, and how much sooner GEODE gets to its own.
+- `motion`: the same bodies let go from rest, followed step by step.
+- `slopes`: how a shape answers to a change of each force, the derivative that design goes by.
+- `aim`: forces sought on the coarse mesh for a shape asked for, judged on the fine mesh.
+- `turning`: whether a body turned gives the same answer turned.
 """
 
 from __future__ import annotations
@@ -13,7 +17,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import replace
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from torch import Tensor
@@ -22,16 +26,10 @@ from geode.coarse.classical import block_stiffness, classical_energy, plain_part
 from geode.coarse.elements import BoxMesh, Energy
 from geode.coarse.gauge import Gauge
 from geode.coarse.maker import COARSE_GENERATION, CoarseConfig, CoarseMaker
+from geode.coarse.measure import apart, clock, coarse_energies, settle, solve_dtype, spread, statics, steps_for
 from geode.coarse.solve import CycleSteps, DenseSteps, Nested, equilibrium, factor_of
-from geode.coarse.train import TrainConfig, learn, solve_dtype
-from geode.coarse.truth import FAMILIES, Bodies, FineBody, gather_bodies, held_by_one_face, march, simulate
-
-DENSE_UP_TO = 3000  # dofs
-
-
-def _steps(mesh: BoxMesh, free: Tensor):
-    dtype = solve_dtype(mesh.device)
-    return DenseSteps(mesh, free, dtype) if mesh.dofs <= DENSE_UP_TO else CycleSteps(Nested(mesh, 2), free, dtype)
+from geode.coarse.train import TrainConfig, learn
+from geode.coarse.truth import FAMILIES, Bodies, FineBody, all_turns, gather_bodies, held_by_one_face, march, simulate
 
 
 def _free(mesh: BoxMesh, count: int) -> Tensor:
@@ -39,72 +37,77 @@ def _free(mesh: BoxMesh, count: int) -> Tensor:
     return nodes[..., None].expand(nodes.shape + (mesh.dim,)).flatten(1)
 
 
-def _spread(errors: Tensor) -> dict:
-    return {"median": float(errors.median()), "mean": float(errors.mean()), "worst": float(errors.max()), "bodies": len(errors)}
+def _timed(work: Callable, device: torch.device, budget: float = 2.0) -> tuple[object, float]:
+    """What `work` gives, and the middle of its times over as many runs as fit in `budget` seconds, five at most."""
+    times, first = [], time.perf_counter()
+    while len(times) < 5 and (not times or time.perf_counter() - first < budget):
+        start = clock(device)
+        out = work()
+        times.append(clock(device) - start)
+    return out, sorted(times)[len(times) // 2]
 
 
-def _apart(a: Tensor, b: Tensor) -> Tensor:
-    return (a - b).norm(dim=1) / b.norm(dim=1)
-
-
-def _clock(device: torch.device) -> float:
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-    return time.perf_counter()
-
-
-def coarse_energies(maker: CoarseMaker, bodies: Bodies) -> dict[str, Energy]:
-    with torch.no_grad():
-        made = maker(bodies.young, bodies.poisson, *bodies.by_cell())
-    return {"theory": classical_energy(*bodies.by_cell(), bodies.dim), "geode": made}
-
-
-def statics(maker: CoarseMaker, bodies: Bodies) -> dict:
-    shape = tuple(bodies.young.shape[1:])
-    nested = Nested(BoxMesh(shape, 1.0 / shape[0], bodies.young.device), maker.cfg.block)
-    load, mean, free = bodies.by_dof()
-    out = {}
-    for name, energy in coarse_energies(maker, bodies).items():
-        found = equilibrium(nested.coarse, energy, load, free, _steps(nested.coarse, free), tol=1e-5)
-        error = _apart(nested.read(nested.prolong(found.u)), mean)
-        out[name] = _spread(torch.where(found.ok, error, torch.ones_like(error))) | {"settled": int(found.ok.sum())}
-    return out
+def seconds_at(rows: list[tuple[float, float]], error: float) -> Optional[float]:
+    """How long the best of the others, `(seconds, error)` each, take to come to `error`: straight lines between them on
+    a log scale. None if none of them gets there."""
+    best = []
+    for seconds, e in sorted(rows):
+        if not best or e < best[-1][1]:
+            best.append((seconds, max(e, 1e-6)))
+    for k, (seconds, e) in enumerate(best):
+        if e <= error:
+            if k == 0:
+                return seconds
+            before, was = best[k - 1]
+            part = math.log(was / max(error, 1e-6)) / math.log(was / e)
+            return math.exp(math.log(before) + part * math.log(seconds / before))
+    return None
 
 
 def worth(maker: CoarseMaker, bodies: Bodies, fine: FineBody) -> dict:
-    """`theory/k` is theory with k fine cells to each of its own along every axis; seconds are for the whole batch."""
+    """`theory/k` is theory with k fine cells to each of its own along every axis, `fine, n steps` the fine mesh left after n
+    of Newton's steps; `solve` is one answer, `once` what each body costs before its first."""
     at, mesh, count = fine.nested, fine.nested.fine, len(bodies)
     device, mean = bodies.young.device, bodies.mean.flatten(1)
     young, poisson = bodies.young.double(), bodies.poisson.double()
-    out = {}
+    rows: dict = {}
 
-    def solve(name: str, nested: Nested, energy: Energy, made_in: float) -> None:
-        free, load = _free(nested.coarse, count), nested.restrict(fine.load)
-        start = _clock(device)
-        found = equilibrium(nested.coarse, energy, load, free, _steps(nested.coarse, free), tol=1e-5)
-        seconds = _clock(device) - start
-        error = _apart(at.read(nested.prolong(found.u)), mean)
-        out[name] = _spread(torch.where(found.ok, error, torch.ones_like(error)))
-        out[name] |= {"cells": nested.coarse.cells, "solve_seconds": seconds, "once_seconds": made_in}
+    def add(name: str, on: Nested | None, energy: Energy, once: float, most: int = 50) -> None:
+        if on is None:
+            grid, solve = mesh, lambda: equilibrium(mesh, energy, fine.load, fine.free, whole, tol=1e-4, most=most)
+        else:
+            grid, free, load = on.coarse, _free(on.coarse, count), on.restrict(fine.load)
+            steps = steps_for(grid, free)
+            solve = lambda: equilibrium(grid, energy, load, free, steps, tol=1e-4)  # noqa: E731
+        found, seconds = _timed(solve, device)
+        error = apart(at.read(found.u if on is None else on.prolong(found.u)), mean)
+        rows[name] = spread(torch.where(found.ok | (most < 50), error, torch.ones_like(error)))
+        rows[name] |= {"cells": grid.cells, "solve": seconds / count, "once": once / count}
 
-    start = _clock(device)
-    stiffness = block_stiffness(young, poisson, at)
-    plain = plain_part(stiffness, bodies.dim)
-    theory = _clock(device) - start
-    with torch.no_grad():
-        made = maker(bodies.young, bodies.poisson, stiffness, plain)
-    solve("geode", at, made, _clock(device) - start)
-    solve(f"theory/{at.block}", at, classical_energy(stiffness, plain, bodies.dim), theory)
-    size = at.block // 2
+    def theory(on: Nested) -> tuple[Tensor, Tensor, Energy]:
+        stiffness = block_stiffness(young, poisson, on)
+        plain = plain_part(stiffness, bodies.dim)
+        return stiffness, plain, classical_energy(stiffness, plain, bodies.dim)
+
+    def read() -> Energy:
+        with torch.no_grad():
+            return maker(bodies.young, bodies.poisson, *theory(at)[:2])
+
+    whole = CycleSteps(at, fine.free, solve_dtype(device))
+    add("geode", at, *_timed(read, device))
+    size = at.block
     while size >= 2:
-        nested, start = Nested(mesh, size), _clock(device)
-        stiffness = block_stiffness(young, poisson, nested)
-        energy = classical_energy(stiffness, plain_part(stiffness, bodies.dim), bodies.dim)
-        solve(f"theory/{size}", nested, energy, _clock(device) - start)
+        on = Nested(mesh, size)
+        (_, _, energy), once = _timed(lambda: theory(on), device)  # noqa: B023
+        add(f"theory/{size}", on, energy, once)
         size //= 2
-    start = _clock(device)
-    equilibrium(mesh, fine.energy, fine.load, fine.free, CycleSteps(at, fine.free, solve_dtype(device)), tol=1e-5)
-    out["truth"] = {"median": 0.0, "cells": mesh.cells, "solve_seconds": _clock(device) - start, "once_seconds": 0.0, "bodies": count}
+    for most in (1, 2, 50):
+        add({1: "fine, 1 step", 2: "fine, 2 steps"}.get(most, "fine"), None, fine.energy, 0.0, most)
+    own, others = rows["geode"], {k: v for k, v in rows.items() if k != "geode"}
+    out = {"rows": rows}
+    for name, cost in (("sooner", lambda r: r["solve"]), ("sooner_with_once", lambda r: r["solve"] + r["once"])):
+        there = seconds_at([(cost(r), r["median"]) for r in others.values()], own["median"])
+        out[name] = None if there is None else there / cost(own)
     return out
 
 
@@ -123,15 +126,56 @@ def motion(maker: CoarseMaker, bodies: Bodies, fine: FineBody, steps: int = 36, 
     dt = float(swing.mean()) / per_swing
 
     def follow(on: BoxMesh, energy: Energy, push: Tensor, free: Tensor, cell_mass: Tensor, solver, read) -> tuple[Tensor, float]:
-        start = _clock(device)
+        start = clock(device)
         path = [read(u) for u in march(on, energy, push, free, solver, cell_mass / pace[:, None, None, None], dt, steps)]
-        return torch.stack(path, 1).flatten(1), _clock(device) - start
+        return torch.stack(path, 1), clock(device) - start
 
     true, seconds = follow(mesh, fine.energy, load, fine.free, mass, CycleSteps(nested, fine.free, solve_dtype(device)), nested.read)
     out, small, free = {"truth": {"seconds": seconds}}, nested.gather(mass), _free(coarse, count)
     for name, energy in coarse_energies(maker, bodies).items():
-        path, seconds = follow(coarse, energy, nested.restrict(load), free, small, _steps(coarse, free), lambda u: nested.read(nested.prolong(u)))
-        out[name] = _spread(_apart(path, true)) | {"seconds": seconds}
+        path, seconds = follow(coarse, energy, nested.restrict(load), free, small, steps_for(coarse, free), lambda u: nested.read(nested.prolong(u)))
+        size = true.square().sum(2).mean(1).sqrt()  # of the motion over the whole path, so that passing through rest is no blow-up
+        by_time = ((path - true).norm(dim=2) / size[:, None]).median(0).values
+        out[name] = spread(apart(path, true)) | {"seconds": seconds, "by_time": [float(e) for e in by_time]}
+    return out
+
+
+def _pushes(mesh: BoxMesh) -> Tensor:
+    """An even push along each axis, and one that turns over from side to side: `(dofs, kinds)`."""
+    side = torch.linspace(-0.5, 0.5, mesh.node_shape[1], dtype=torch.float64, device=mesh.device)
+    side = side.reshape((1, -1) + (1,) * (mesh.dim - 2)).expand(mesh.node_shape).reshape(-1)
+    share, kinds = mesh.shares()[0], []
+    for a in range(mesh.dim):
+        for along in (torch.ones_like(side), side):
+            push = torch.zeros(mesh.nodes, mesh.dim, dtype=torch.float64, device=mesh.device)
+            push[:, a] = along
+            kinds.append(push.reshape(-1) * share)
+    return torch.stack(kinds, 1)
+
+
+def slopes(maker: CoarseMaker, bodies: Bodies, fine: FineBody) -> dict:
+    """The change of the settled shape with each kind of push, by one linear solve each, against the fine mesh's own.
+
+    `aligned` is the cosine between the gradients both give for a pull back towards rest: at 1 a search goes the right way.
+    """
+    nested, count, device = fine.nested, len(bodies), bodies.young.device
+    mesh, coarse, kinds = nested.fine, nested.coarse, _pushes(nested.fine)
+    solver, dense = CycleSteps(nested, fine.free, solve_dtype(device)), DenseSteps(coarse, _free(coarse, count))
+    start = clock(device)
+    _, cells = mesh.force_and_stiffness(fine.u, fine.energy)
+    true = torch.stack([nested.read(solver(cells, kinds[:, k].expand(count, -1) * fine.free, 1e-5)[0]) for k in range(kinds.shape[1])], 2)
+    out, load = {"truth": {"seconds": clock(device) - start}}, nested.restrict(fine.load)
+    pull = (true * bodies.mean.flatten(1)[:, :, None]).sum(1)
+    see = nested.read(nested.prolong(torch.eye(coarse.dofs, dtype=torch.float64, device=device))).T
+    for name, energy in coarse_energies(maker, bodies).items():
+        u = equilibrium(coarse, energy, load, dense.free.bool(), dense, tol=1e-8).u
+        start = clock(device)
+        _, cells = coarse.force_and_stiffness(u, energy)
+        moves = torch.cholesky_solve(nested.restrict(kinds.T).T[None] * dense.free[:, :, None], factor_of(dense.matrix(cells)))
+        seconds, moves = clock(device) - start, see @ moves
+        own = (moves * (u @ see.T)[:, :, None]).sum(1)
+        aligned = (own * pull).sum(1) / (own.norm(dim=1) * pull.norm(dim=1))
+        out[name] = spread(apart(moves, true)) | {"aligned": float(aligned.median()), "least_aligned": float(aligned.min()), "seconds": seconds}
     return out
 
 
@@ -139,16 +183,7 @@ def aim(maker: CoarseMaker, bodies: Bodies, fine: FineBody, rng: torch.Generator
     """Shapes made by hidden forces are asked for; the forces found on the coarse mesh are then tried on the fine one."""
     nested, count, device = fine.nested, len(bodies), bodies.young.device
     mesh, coarse, dim = nested.fine, nested.coarse, bodies.dim
-    side = torch.linspace(-0.5, 0.5, mesh.node_shape[1], dtype=torch.float64, device=device)
-    side = side.reshape((1, -1) + (1,) * (dim - 2)).expand(mesh.node_shape).reshape(-1)
-    share = mesh.shares()
-    kinds = []  # an even push along each axis, and one that turns over from side to side
-    for a in range(dim):
-        for along in (torch.ones_like(side), side):
-            push = torch.zeros(mesh.nodes, dim, dtype=torch.float64, device=device)
-            push[:, a] = along
-            kinds.append(push.reshape(-1) * share[0])
-    kinds = torch.stack(kinds, 1)  # (dofs, kinds)
+    kinds = _pushes(mesh)
     solver = CycleSteps(nested, fine.free, solve_dtype(device))
     hidden = torch.randn(count, kinds.shape[1], generator=rng, dtype=torch.float64, device=device)
     _, rest = mesh.force_and_stiffness(torch.zeros_like(fine.load), fine.energy)
@@ -168,7 +203,7 @@ def aim(maker: CoarseMaker, bodies: Bodies, fine: FineBody, rng: torch.Generator
     see = nested.read(nested.prolong(torch.eye(coarse.dofs, dtype=torch.float64, device=device))).T
     out = {}
     for name, energy in coarse_energies(maker, bodies).items():
-        force, u, start = torch.zeros_like(hidden), None, _clock(device)
+        force, u, start = torch.zeros_like(hidden), None, clock(device)
         best, stride, last = torch.full((count,), math.inf, dtype=torch.float64, device=device), torch.zeros_like(hidden), None
         for _ in range(rounds):
             found = equilibrium(coarse, energy, (force * unit[:, None]) @ small.T, free, dense, start=u, tol=1e-8)
@@ -187,18 +222,31 @@ def aim(maker: CoarseMaker, bodies: Bodies, fine: FineBody, rng: torch.Generator
             stride = torch.where(better[:, None], newton, stride)
             last, best, u = base, torch.minimum(best, error), found.u
             force = base + stride
-        seconds = _clock(device) - start
+        seconds = clock(device) - start
         got, ok = shape_of(last)
-        error = _apart(got, asked)[real & ok]
-        out[name] = _spread(error) | {"seconds": seconds}
+        error = apart(got, asked)[real & ok]
+        out[name] = spread(error) | {"seconds": seconds}
     return out
+
+
+def turning(maker: CoarseMaker, bodies: Bodies, most: int = 8) -> dict:
+    """How far the answer for a turned body is from the answer turned, over a spread of the ways to turn it."""
+    turns, block = all_turns(bodies.dim)[1:], maker.cfg.block
+    turns, own, off = turns[:: max(1, len(turns) // most)][:most], {}, {"theory": [], "geode": []}
+    for name, energy in coarse_energies(maker, bodies).items():
+        own[name] = replace(bodies, mean=settle(energy, bodies, block)[0])
+    for turn in turns:
+        seen = bodies.turned(*turn)
+        for name, energy in coarse_energies(maker, seen).items():
+            off[name].append(apart(settle(energy, seen, block)[0], own[name].turned(*turn).mean))
+    return {name: spread(torch.cat(e)) for name, e in off.items()}
 
 
 def run_bench(
     maker: CoarseMaker, cells: int, device: torch.device | str = "cpu", bodies: int = 64, few: int = 8, seed: int = 9_000_000,
     gauge: Optional[Gauge] = None, sets: Optional[dict[str, Bodies]] = None,
 ) -> dict:  # fmt: skip
-    """The whole table. `bodies` are settled for each family, `few` followed in time and aimed; `sets` may bring some."""
+    """The whole of it. `bodies` are settled for each family, `few` followed in time and aimed; `sets` may bring some."""
     cfg, device, gauge = maker.cfg, torch.device(device), gauge or Gauge([])
     out: dict = {"generation": COARSE_GENERATION, "config": cfg.to_dict(), "parameters": maker.num_parameters(), "cells": cells, "statics": {}}
     for k, (name, family) in enumerate(FAMILIES.items()):
@@ -210,11 +258,14 @@ def run_bench(
                 made, _ = gather_bodies(seed + k, family, count, cfg.dim, cfg.block, cells, device, batch=max(1, 16 // family.cells**cfg.dim))
         with gauge.phase("test"):
             out["statics"][name] = statics(maker, made)
+            if name == "same":
+                out["turning"] = turning(maker, made[slice(16)])
     with gauge.phase("simulate"):
         rng = torch.Generator(device).manual_seed(seed + 100)
         some, fine = simulate(rng, FAMILIES["same"], few, cfg.dim, cfg.block, cells)
     with gauge.phase("test"):
-        out["worth"], out["motion"] = worth(maker, some, fine), motion(maker, some, fine)
+        for test in (worth, motion, slopes):
+            out[test.__name__] = test(maker, some, fine)
         out["aim"] = aim(maker, some, fine, rng)
     return out
 
@@ -230,23 +281,40 @@ def growth(cfg: CoarseConfig, train: TrainConfig, bodies: Bodies, unseen: Bodies
 
 
 def bench_table(payload: dict) -> str:
-    """The table as Markdown."""
+    """The tables as Markdown."""
 
     def pct(x: float) -> str:
         return f"{100 * x:.1f}%"
 
-    cfg = payload["config"]
+    def ms(x: float) -> str:
+        return f"{1000 * x:.3g}"
+
+    cfg, same, w = payload["config"], payload["statics"]["same"], payload["worth"]
     lines = [f"### GEODE {payload['generation']} {cfg['edition'].capitalize()}, {cfg['dim']}D, {payload['parameters']:,} parameters", "",
-             "| settled shapes | bodies | theory | GEODE | GEODE mean | GEODE worst |", "|---|---:|---:|---:|---:|---:|"]  # fmt: skip
+             "| settled shapes | bodies | theory | GEODE | 95% sure | theory, mean | GEODE, mean | GEODE, 90% within | GEODE, worst |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]  # fmt: skip
     for name, row in payload["statics"].items():
         t, g = row["theory"], row["geode"]
-        lines.append(f"| {name} | {g['bodies']} | {pct(t['median'])} | **{pct(g['median'])}** | {pct(g['mean'])} | {pct(g['worst'])} |")
-    lines += ["", "| mesh | cells | error | solve (s) | once per body (s) |", "|---|---:|---:|---:|---:|"]
-    for name, row in payload["worth"].items():
-        lines.append(f"| {name} | {row['cells']:,} | {pct(row['median'])} | {row['solve_seconds']:.3f} | {row['once_seconds']:.3f} |")
-    lines += ["", "| test | theory | GEODE | GEODE (s) |", "|---|---:|---:|---:|"]
-    for name in ("motion", "aim"):
+        lines.append(f"| {name} | {g['bodies']} | {pct(t['median'])} | **{pct(g['median'])}** | {pct(g['low'])} to {pct(g['high'])} "
+                     f"| {pct(t['mean'])} | {pct(g['mean'])} | {pct(g['p90'])} | {pct(g['worst'])} |")  # fmt: skip
+    lines += ["", "| what is off, on `same` | theory | GEODE |", "|---|---:|---:|"]
+    lines += [f"| {k} | {pct(v)} | **{pct(same['geode']['aspects'][k])}** |" for k, v in same["theory"]["aspects"].items()]
+    lines += ["", "| way to an answer | cells | error | one solve (ms a body) | once a body (ms) |", "|---|---:|---:|---:|---:|"]
+    for name, row in sorted(w["rows"].items(), key=lambda r: r[1]["solve"]):
+        shown = "**GEODE**" if name == "geode" else name
+        lines.append(f"| {shown} | {row['cells']:,} | {pct(row['median'])} | {ms(row['solve'])} | {ms(row['once'])} |")
+    lines.append("")
+    if w["sooner"] is None:
+        lines.append("Nothing else tried here comes to GEODE's error.")
+    else:
+        lines.append(f"At GEODE's own error the best of the others takes {w['sooner']:.1f} times as long to solve, "
+                     f"{w['sooner_with_once']:.1f} times with what each body costs once.")  # fmt: skip
+    lines += ["", "| test | theory | GEODE | GEODE (s) | fine mesh (s) |", "|---|---:|---:|---:|---:|"]
+    for name, what in (("motion", "motion, whole path"), ("slopes", "derivative by the forces"), ("aim", "aim at a shape"), ("turning", "turned bodies")):
         t, g = payload[name]["theory"], payload[name]["geode"]
-        lines.append(f"| {name} | {pct(t['median'])} | **{pct(g['median'])}** | {g['seconds']:.2f} |")
-    lines.append(f"\nThe fine mesh took {payload['motion']['truth']['seconds']:.2f} s to follow the same motion.")
+        took, fine = g.get("seconds"), payload[name].get("truth", {}).get("seconds")
+        shown = [f"{x:.2f}" if x is not None else "" for x in (took, fine)]
+        lines.append(f"| {what} | {pct(t['median'])} | **{pct(g['median'])}** | {shown[0]} | {shown[1]} |")
+    s = payload["slopes"]
+    lines.append(f"\nGradients point the right way to a cosine of {s['geode']['aligned']:.4f} (theory {s['theory']['aligned']:.4f}).")
     return "\n".join(lines)
