@@ -19,7 +19,7 @@ from geode.coarse.elements import BoxMesh, Energy, isotropic, strain_pairs
 from geode.coarse.gauge import Gauge, gauge_table, merge_reports, read_line
 from geode.coarse.maker import CoarseConfig, CoarseMaker, load_maker, save_maker
 from geode.coarse.measure import aspects, spread, statics
-from geode.coarse.solve import CycleSteps, DenseSteps, Inertia, Nested, equilibrium, pull_back
+from geode.coarse.solve import CycleSteps, DenseSteps, Inertia, Nested, equilibrium, pull_back, solve_with
 from geode.coarse.speed import run_speed, scaling, speed_table
 from geode.coarse.train import TrainConfig, fit_to_hours, learn, run
 from geode.coarse.truth import FAMILIES, Bodies, all_turns, gather_bodies, held_by_one_face, simulate
@@ -28,6 +28,17 @@ from geode.coarse.truth import FAMILIES, Bodies, all_turns, gather_bodies, held_
 @pytest.fixture(autouse=True)
 def _seeded() -> None:
     torch.manual_seed(0)
+
+
+@pytest.fixture(autouse=True)
+def _nothing_a_t4_lacks(monkeypatch) -> None:
+    """For a batch these go to MAGMA, without kernels for a T4 on Kaggle. A CPU does not mind; the tests must."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("use geode.coarse.solve.solve_with")
+
+    for name in ("cholesky_solve", "cholesky_inverse"):
+        monkeypatch.setattr(torch, name, refuse)
 
 
 def _any_energy(mesh: BoxMesh, count: int) -> Energy:
@@ -249,7 +260,7 @@ def test_untaught_it_says_what_theory_says_and_a_little_teaching_beats_theory():
 
 def test_two_processes_teach_one_maker(tmp_path):
     train = TrainConfig(bodies=8, cells=2, steps=3, batch=2, simulate_at_once=4, unseen=4)
-    maker, notes, used = run(CoarseConfig.research(2, 2), train, tmp_path, world=2)
+    maker, notes, used = run(CoarseConfig.research(2, 2), train, tmp_path, world=2, data=tmp_path)
     assert notes["train"]["bodies"] == 8 and notes["history"][-1]["step"] == 3
     assert {"simulate", "teach", "all"} <= set(used["seconds"]) and {"read", "settle", "learn"} <= set(used["pieces"])
     assert all(0 < h["unseen"] < 2 for h in notes["history"]) and 0 < notes["unseen_theory"] < 2
@@ -260,8 +271,8 @@ def test_two_processes_teach_one_maker(tmp_path):
 def test_a_maker_is_kept_and_brought_back_whole(tmp_path, flat_bodies):
     maker = CoarseMaker(CoarseConfig.research(2, 4)).eval()
     torch.nn.init.normal_(maker.out.weight, std=0.1)
-    save_maker(maker, str(tmp_path / "m.pt"), why="test")
-    again, notes = load_maker(str(tmp_path / "m.pt"))
+    save_maker(maker, tmp_path / "m.kmdl", why="test")
+    again, notes = load_maker(tmp_path / "m.kmdl")
     assert again.cfg == maker.cfg and notes == {"why": "test"}
     ask = (flat_bodies.young, flat_bodies.poisson, *flat_bodies.by_cell())
     with torch.no_grad():
@@ -377,6 +388,25 @@ def test_teaching_is_timed_on_one_process_and_on_two(tmp_path):
     rows = scaling(CoarseConfig.research(2, 2), TrainConfig(cells=2, batch=2), tmp_path, [1, 2])
     assert [r["gpus"] for r in rows] == [1, 2] and rows[0]["efficiency"] == 1.0
     assert rows[1]["efficiency"] == pytest.approx(rows[1]["bodies_per_second"] / (2 * rows[0]["bodies_per_second"]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("dim", [2, 3])
+def test_the_whole_of_it_runs_on_a_gpu(dim):
+    gpu, train = torch.device("cuda", 0), TrainConfig(bodies=4, cells=2, steps=3, batch=2)
+    bodies, _ = gather_bodies(5, FAMILIES["same"], 4, dim, 4, 2, gpu, 4)
+    maker, history = learn(CoarseConfig.research(dim), train, bodies, unseen=bodies, say=lambda _: None)
+    assert history[-1]["settled"] > 0
+    bench = run_bench(maker, 2, gpu, bodies=2, few=2)
+    assert all(math.isfinite(row["geode"]["median"]) for row in bench["statics"].values())
+    some, fine = simulate(torch.Generator(gpu).manual_seed(3), FAMILIES["same"], 2, dim, 4, 2)
+    speed_table(run_speed(maker, some, fine, train))
+
+
+def test_one_large_batch_is_solved_as_many_small_ones_are():
+    a = torch.randn(10, 520, 520, dtype=torch.float64)
+    a, b = a @ a.transpose(1, 2) + 520 * torch.eye(520, dtype=torch.float64), torch.randn(10, 520, 3, dtype=torch.float64)
+    assert torch.allclose(a @ solve_with(torch.linalg.cholesky(a), b), b)
 
 
 def test_the_notebook_runs_research_and_nothing_else():

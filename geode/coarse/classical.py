@@ -10,7 +10,7 @@ import torch
 from torch import Tensor
 
 from geode.coarse.elements import BoxMesh, Energy, lame, strain_pairs
-from geode.coarse.solve import Nested
+from geode.coarse.solve import Nested, solve_with
 
 PLAIN = 0.98  # how much of what could be neo-Hookean in a cell is made so
 
@@ -49,7 +49,7 @@ def block_stiffness(young: Tensor, poisson: Tensor, nested: Nested, chunk: int =
         load = torch.zeros(m.shape[0], size, len(pairs), dtype=torch.float64, device=device)
         load.index_add_(1, dofs.reshape(-1), force.reshape(m.shape[0], -1, len(pairs)))
         load = load[:, held]
-        give = torch.cholesky_solve(load, torch.linalg.cholesky(whole))
+        give = solve_with(torch.linalg.cholesky(whole), load)
         c = torch.einsum("cks,mckt->mst", pull, force) - load.transpose(1, 2) @ give
         out.append(0.5 * (c + c.transpose(1, 2)))
     return torch.cat(out).reshape(young.shape[0], nested.coarse.cells, len(pairs), len(pairs))

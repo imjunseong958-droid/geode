@@ -59,6 +59,31 @@ def _compute_kmdl_sha256(manifest_json: bytes, tensor_slab: bytes) -> bytes:
     return h.digest()
 
 
+def write_kmdl(out_path: str | Path, manifest: dict[str, Any], tensors: dict[str, np.ndarray]) -> dict[str, Any]:
+    """Write a .kmdl v2 capsule of `tensors` under a `manifest`, which is given the list of where each one lies."""
+    slab, specs = bytearray(), []
+    for name, arr in tensors.items():
+        if arr.dtype not in (np.float16, np.float32):
+            raise ValueError(f"Tensor '{name}' is {arr.dtype}; a capsule holds float16 or float32")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Parameter '{name}' contains non-finite values")
+        raw = np.ascontiguousarray(arr).tobytes()
+        slab.extend(b"\x00" * (_align_up(len(slab)) - len(slab)))
+        label = "f16" if arr.dtype == np.float16 else "f32"
+        specs.append({"name": name, "dtype": label, "shape": [int(d) for d in arr.shape], "byte_offset": len(slab), "byte_len": len(raw)})
+        slab.extend(raw)
+    slab.extend(b"\x00" * (_align_up(len(slab)) - len(slab)))
+    slab_bytes = bytes(slab)
+    manifest_json = json.dumps(manifest | {"tensors": specs}, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    digest = _compute_kmdl_sha256(manifest_json, slab_bytes)
+    body = KMDL_MAGIC + struct.pack("<II", len(manifest_json), 0) + digest + manifest_json
+    blob = body + b"\x00" * (_align_up(len(body)) - len(body)) + slab_bytes
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(blob)
+    return {"path": str(out_path), "total_bytes": len(blob), "slab_bytes": len(slab_bytes), "sha256": digest.hex(), "tensors": len(specs)}
+
+
 def export_geode_to_kmdl(
     solver: GeodeSolver,
     out_path: str | Path,
@@ -71,32 +96,7 @@ def export_geode_to_kmdl(
         raise ValueError(f"Unsupported kmdl dtype '{dtype}', expected 'f16' or 'f32'")
 
     np_dtype = np.float16 if dtype == "f16" else np.float32
-    kmdl_dtype = "f16" if dtype == "f16" else "f32"
-
-    slab = bytearray()
-    tensor_specs: list[dict[str, Any]] = []
-
-    def append_tensor(name: str, arr: np.ndarray, t_dtype_label: str) -> None:
-        raw = np.ascontiguousarray(arr).tobytes()
-        offset = _align_up(len(slab), KMDL_ALIGNMENT)
-        if offset > len(slab):
-            slab.extend(b"\x00" * (offset - len(slab)))
-        slab.extend(raw)
-        tensor_specs.append(
-            {
-                "name": name,
-                "dtype": t_dtype_label,
-                "shape": [int(d) for d in arr.shape],
-                "byte_offset": offset,
-                "byte_len": len(raw),
-            }
-        )
-
-    for name, param in solver.named_parameters():
-        arr = param.detach().cpu().numpy().astype(np_dtype)
-        if not np.all(np.isfinite(arr)):
-            raise ValueError(f"Parameter '{name}' contains non-finite values")
-        append_tensor(name, arr, kmdl_dtype)
+    tensors = {name: param.detach().cpu().numpy().astype(np_dtype) for name, param in solver.named_parameters()}
 
     # Pack full GEODE 0002 architectural hyperparameters into a compact 32-float f32 tensor
     # (prefix-compatible with GEODE 1.x [0..10], 2.0 [10..18], 3.0 [18..26], + Tracks 11-15 [26..32]).
@@ -142,12 +142,7 @@ def export_geode_to_kmdl(
         dtype=np.float32,
     )
     assert int(hyper.shape[0]) == GEODE_HYPER_LEN
-    append_tensor("geode_hyper", hyper, "f32")
-
-    final_len = _align_up(len(slab), KMDL_ALIGNMENT)
-    if final_len > len(slab):
-        slab.extend(b"\x00" * (final_len - len(slab)))
-    slab_bytes = bytes(slab)
+    tensors["geode_hyper"] = hyper
 
     manifest = {
         "model_id": model_id,
@@ -165,7 +160,6 @@ def export_geode_to_kmdl(
                 {"name": "dq_phys", "dtype": "f32", "dims": [-1, 3]},
             ],
         },
-        "tensors": tensor_specs,
         "estimated_step_us": 55 if cfg.hidden_node <= 48 else (85 if cfg.hidden_node <= 64 else 150),
         "max_storage_buffers": 6,
         "metadata": {
@@ -191,33 +185,7 @@ def export_geode_to_kmdl(
             ),
         },
     }
-    manifest_json = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    digest = _compute_kmdl_sha256(manifest_json, slab_bytes)
-
-    header = bytearray()
-    header.extend(KMDL_MAGIC)
-    header.extend(struct.pack("<I", len(manifest_json)))
-    header.extend(struct.pack("<I", 0))
-    header.extend(digest)
-    assert len(header) == HEADER_BYTES
-
-    body_end = HEADER_BYTES + len(manifest_json)
-    slab_start = _align_up(body_end, KMDL_ALIGNMENT)
-    pad = b"\x00" * (slab_start - body_end)
-    blob = bytes(header) + manifest_json + pad + slab_bytes
-
-    out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(blob)
-
-    return {
-        "path": str(out_path),
-        "total_bytes": len(blob),
-        "slab_bytes": len(slab_bytes),
-        "sha256": digest.hex(),
-        "tensors": len(tensor_specs),
-        "dtype": dtype,
-    }
+    return write_kmdl(out_path, manifest, tensors) | {"dtype": dtype}
 
 
 def verify_and_read_kmdl(path: str | Path) -> tuple[dict[str, Any], dict[str, np.ndarray], str]:

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+import tempfile
 import time
 from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
@@ -131,7 +132,7 @@ def learn(
     return learner.maker.eval(), history
 
 
-def _work(rank: int, world: int, cfg: CoarseConfig, train: TrainConfig, out: str, port: int) -> None:
+def _work(rank: int, world: int, cfg: CoarseConfig, train: TrainConfig, out: str, port: int, data: str) -> None:
     cuda = torch.cuda.is_available()
     device = torch.device("cuda", rank) if cuda else torch.device("cpu")
     if cuda:
@@ -144,7 +145,7 @@ def _work(rank: int, world: int, cfg: CoarseConfig, train: TrainConfig, out: str
     place = Path(out)
     with Gauge([rank] if cuda else []) as gauge:
         share = train.bodies // world
-        kept = place / f"bodies_{cfg.dim}d_{cfg.block}x{train.cells}_{train.bodies}_{train.seed}_{rank}of{world}.pt"
+        kept = Path(data) / f"bodies_{cfg.dim}d_{cfg.block}x{train.cells}_{train.bodies}_{train.seed}_{rank}of{world}.pt"
         if kept.exists():
             bodies = load_bodies(str(kept)).to(device)
         else:
@@ -166,20 +167,27 @@ def _work(rank: int, world: int, cfg: CoarseConfig, train: TrainConfig, out: str
         maker, history = learn(cfg, train, bodies, rank, world, gauge, unseen=aside)
     (place / f"gauge_{cfg.edition}_{rank}.json").write_text(json.dumps(gauge.report()))
     if rank == 0:
-        save_maker(maker, str(place / f"geode0005_{cfg.edition}_{cfg.dim}d.pt"), train=asdict(train), history=history, unseen_theory=theory)
+        save_maker(maker, str(place / f"geode0005_{cfg.edition}_{cfg.dim}d.kmdl"), train=asdict(train), history=history, unseen_theory=theory)
     if world > 1:
         dist.barrier()
         dist.destroy_process_group()
 
 
-def run(cfg: CoarseConfig, train: TrainConfig, out: str | Path, world: Optional[int] = None) -> tuple[CoarseMaker, dict, dict]:
-    """Simulate, teach and keep one edition, on every GPU there is: `(maker, its notes, how the GPUs were used)`."""
+def run(
+    cfg: CoarseConfig, train: TrainConfig, out: str | Path, world: Optional[int] = None, data: Optional[str | Path] = None
+) -> tuple[CoarseMaker, dict, dict]:
+    """Simulate, teach and keep one edition, on every GPU there is: `(maker, its notes, how the GPUs were used)`.
+
+    The bodies simulated are kept in `data`, for another run to go on from; what is learned, in `out`.
+    """
+    data = Path(tempfile.gettempdir()) / "geode0005" if data is None else Path(data)
+    data.mkdir(parents=True, exist_ok=True)
     world = max(1, torch.cuda.device_count()) if world is None else world
     Path(out).mkdir(parents=True, exist_ok=True)
     if world == 1:
-        _work(0, 1, cfg, train, str(out), 0)
+        _work(0, 1, cfg, train, str(out), 0, str(data))
     else:
-        mp.spawn(_work, args=(world, cfg, train, str(out), 29500 + os.getpid() % 2000), nprocs=world, join=True)
+        mp.spawn(_work, args=(world, cfg, train, str(out), 29500 + os.getpid() % 2000, str(data)), nprocs=world, join=True)
     reports = [json.loads((Path(out) / f"gauge_{cfg.edition}_{r}.json").read_text()) for r in range(world)]
-    maker, notes = load_maker(str(Path(out) / f"geode0005_{cfg.edition}_{cfg.dim}d.pt"))
+    maker, notes = load_maker(str(Path(out) / f"geode0005_{cfg.edition}_{cfg.dim}d.kmdl"))
     return maker, notes, merge_reports(reports)

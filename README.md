@@ -44,7 +44,7 @@ python -m geode.coarse --edition research            # simulate, teach, test and
 python -m geode.coarse --edition research --dim 2    # the same in the plane, much quicker
 ```
 
-Every run writes its weights, a report (`.json`, `.md`) and two pages of charts:
+Every run writes its weights (`.kmdl`, version `0005`; Industrial Kerf turns that version away until it can solve with it), a report (`.json`, `.md`) and two pages of charts:
 
 - **What comes out right**: the settled shape on six kinds of body with 95% ranges, the worst point, the outer surface, the work done, long and short waves; motion step by step; derivatives by the forces; aiming at a shape; the same body turned.
 - **Speed at equal error**, against the best of theory on finer meshes and the fine mesh itself.

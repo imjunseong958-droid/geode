@@ -119,6 +119,19 @@ def factor_of(a: Tensor, tries: int = 14) -> Tensor:
     return factor
 
 
+def solve_with(factor: Tensor, asked: Tensor) -> Tensor:
+    """Solve with the matrix whose lower Cholesky factor is given, (body, dofs, forces) at a time.
+
+    By two triangular solves, not `torch.cholesky_solve` or `cholesky_inverse`: for a batch those go to MAGMA, which the
+    builds on Kaggle hold no kernels of for a T4 ("no kernel image is available"). Triangular ones go to cuBLAS, but for
+    more than eight matrices of over 512, hence the slices.
+    """
+    if factor.shape[0] > 8 and factor.shape[-1] > 512:
+        return torch.cat([solve_with(f, a) for f, a in zip(factor.split(8), asked.expand(factor.shape[0], -1, -1).split(8))])
+    half = torch.linalg.solve_triangular(factor, asked, upper=False)
+    return torch.linalg.solve_triangular(factor.transpose(-1, -2), half, upper=True)
+
+
 class DenseSteps:
     """Newton steps by factorising the whole matrix."""
 
@@ -138,7 +151,7 @@ class DenseSteps:
     def __call__(self, cells: Tensor, over: Tensor, tol: float) -> tuple[Tensor, int]:
         size = over.norm(dim=1, keepdim=True).clamp_min(1e-300)
         factor = factor_of(self.matrix(cells.to(self.dtype)))
-        return torch.cholesky_solve((over / size).to(self.dtype)[:, :, None], factor)[:, :, 0].to(over.dtype) * size, 0
+        return solve_with(factor, (over / size).to(self.dtype)[:, :, None])[:, :, 0].to(over.dtype) * size, 0
 
 
 class CycleSteps:
@@ -174,7 +187,8 @@ class CycleSteps:
         factor, bad = torch.linalg.cholesky_ex(diag)
         eye = torch.eye(d, dtype=dtype, device=b.device)
         size_of = diag.abs().sum((2, 3))[..., None, None]  # stands in where a node alone would rather move
-        inverse = torch.where(bad[..., None, None] > 0, eye / size_of, torch.cholesky_inverse(torch.where(bad[..., None, None] > 0, eye, factor)))
+        half = torch.linalg.solve_triangular(torch.where(bad[..., None, None] > 0, eye, factor), eye, upper=False)
+        inverse = torch.where(bad[..., None, None] > 0, eye / size_of, half.transpose(-1, -2) @ half)
 
         def scale(v: Tensor) -> Tensor:
             return (inverse @ v.reshape(v.shape[0], -1, d, 1)).reshape(v.shape)
@@ -202,7 +216,7 @@ class CycleSteps:
 
         def cycle(r: Tensor) -> Tensor:
             z = smooth(r)
-            low = torch.cholesky_solve((self.nested.restrict(r - apply(z)) * coarse_free)[:, :, None], factor)[:, :, 0]
+            low = solve_with(factor, (self.nested.restrict(r - apply(z)) * coarse_free)[:, :, None])[:, :, 0]
             z = z + self.nested.prolong(low * coarse_free) * free
             return z + smooth(r - apply(z))
 
@@ -322,9 +336,9 @@ def pull_back(
     # A shape settled at the bottom of its energy has a positive matrix; one balanced on a crest is no answer to learn from.
     factor, bad = torch.linalg.cholesky_ex(matrix.to(dtype))
     asked = -(loss_slope * keep)[:, :, None]
-    push = torch.cholesky_solve(asked.to(dtype), factor).to(asked.dtype)
+    push = solve_with(factor, asked.to(dtype)).to(asked.dtype)
     for _ in range(0 if dtype == torch.float64 else 3):  # what single precision lost
-        push = push + torch.cholesky_solve((asked - matrix @ push).to(dtype), factor).to(asked.dtype)
+        push = push + solve_with(factor, (asked - matrix @ push).to(dtype)).to(asked.dtype)
     push = push[:, :, 0]
     fine = solved.ok & (bad == 0) & torch.isfinite(push).all(1)
     push = torch.where(fine[:, None], push, torch.zeros_like(push)).detach()

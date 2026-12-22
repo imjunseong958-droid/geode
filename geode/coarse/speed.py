@@ -178,7 +178,7 @@ def scaling(cfg: CoarseConfig, train: TrainConfig, out: Path, worlds: Optional[l
     rows = []
     for world in worlds or sorted({1, max(1, torch.cuda.device_count())}):
         short = TrainConfig(bodies=16 * world, cells=train.cells, steps=80, batch=train.batch, rate=train.rate, unseen=0)
-        history = run(cfg, short, out / f"scaling_{world}", world)[1]["history"]
+        history = run(cfg, short, out / f"scaling_{world}", world, out)[1]["history"]
         early, late = history[len(history) // 4], history[-1]  # what comes before is warming up
         rate = world * train.batch * (late["step"] - early["step"]) / (late["seconds"] - early["seconds"])
         rows.append({"gpus": world, "bodies_per_second": rate, "efficiency": rate / (world * rows[0]["bodies_per_second"]) if rows else 1.0})
