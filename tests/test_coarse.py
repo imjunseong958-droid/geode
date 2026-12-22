@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import os
 import time
 from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 import torch
@@ -375,6 +377,15 @@ def test_teaching_is_timed_on_one_process_and_on_two(tmp_path):
     rows = scaling(CoarseConfig.research(2, 2), TrainConfig(cells=2, batch=2), tmp_path, [1, 2])
     assert [r["gpus"] for r in rows] == [1, 2] and rows[0]["efficiency"] == 1.0
     assert rows[1]["efficiency"] == pytest.approx(rows[1]["bodies_per_second"] / (2 * rows[0]["bodies_per_second"]))
+
+
+def test_the_notebook_runs_research_and_nothing_else():
+    kept = list((Path(__file__).resolve().parents[1] / "notebooks").glob("*.ipynb"))
+    assert [p.name for p in kept] == ["geode0005_research_kaggle.ipynb"]
+    cells = ["".join(c["source"]) for c in json.loads(kept[0].read_text())["cells"] if c["cell_type"] == "code"]
+    for cell in cells:
+        ast.parse(cell)
+    assert sum("'geode.coarse'" in c for c in cells) == 1 and not any("scaled" in c.lower() for c in cells)
 
 
 def test_the_charts_are_drawn_for_one_edition_and_for_both(report, tmp_path):
