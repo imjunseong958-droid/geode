@@ -1,0 +1,268 @@
+"""GEODE 0005: that its cells obey mechanics, its solvers agree, its gradients are true, and that it learns."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from dataclasses import asdict
+
+import pytest
+import torch
+
+from geode.coarse.bench import bench_table, growth, run_bench, statics
+from geode.coarse.classical import block_stiffness, classical_energy, plain_part
+from geode.coarse.elements import BoxMesh, Energy, isotropic, strain_pairs
+from geode.coarse.gauge import Gauge, gauge_table, merge_reports, read_line
+from geode.coarse.maker import CoarseConfig, CoarseMaker, load_maker, save_maker
+from geode.coarse.solve import CycleSteps, DenseSteps, Nested, equilibrium, pull_back
+from geode.coarse.train import TrainConfig, fit_to_hours, learn, run
+from geode.coarse.truth import FAMILIES, Bodies, all_turns, gather_bodies, held_by_one_face, simulate
+
+
+@pytest.fixture(autouse=True)
+def _seeded() -> None:
+    torch.manual_seed(0)
+
+
+def _any_energy(mesh: BoxMesh, count: int) -> Energy:
+    at, v = (count, mesh.cells, mesh.corners), len(strain_pairs(mesh.dim))
+    new = dict(dtype=torch.float64)
+    return Energy(0.5 + torch.rand(at, **new), torch.rand(at, **new), torch.randn(at + (v, v), **new).triu(),
+                  torch.rand(at + (3,), **new), 2 * torch.randn(at + (3, v), **new))  # fmt: skip
+
+
+def _held(mesh: BoxMesh, count: int) -> torch.Tensor:
+    nodes = held_by_one_face(mesh, count)
+    return nodes[..., None].expand(nodes.shape + (mesh.dim,)).flatten(1)
+
+
+@pytest.fixture(scope="module")
+def flat_bodies() -> Bodies:
+    return gather_bodies(5, FAMILIES["same"], 24, 2, 4, 4)[0]
+
+
+@pytest.mark.parametrize("shape", [(3, 4), (2, 3, 2)])
+def test_force_and_stiffness_are_the_slopes_of_the_energy(shape):
+    mesh = BoxMesh(shape, 0.25)
+    e = _any_energy(mesh, 2)
+    u, v, h = 0.02 * torch.randn(2, mesh.dofs, dtype=torch.float64), torch.randn(2, mesh.dofs, dtype=torch.float64), 1e-6
+    force, cells = mesh.force_and_stiffness(u, e)
+    assert torch.allclose((mesh.energy(u + h * v, e) - mesh.energy(u - h * v, e)) / (2 * h), (force * v).sum(1), rtol=1e-6)
+    change = (mesh.force_and_stiffness(u + h * v, e, False)[0] - mesh.force_and_stiffness(u - h * v, e, False)[0]) / (2 * h)
+    assert torch.allclose(change, (mesh.assemble(cells) @ v[..., None])[..., 0], atol=1e-6 * float(change.abs().max()))
+    assert torch.allclose(cells, cells.transpose(-1, -2), atol=1e-12)
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+def test_a_body_moved_and_turned_whole_holds_no_energy(dim):
+    mesh = BoxMesh((2,) * dim, 0.5)
+    turn = torch.linalg.qr(torch.randn(dim, dim, dtype=torch.float64))[0]
+    turn[:, 0] *= torch.sign(torch.linalg.det(turn))
+    place = torch.stack(torch.meshgrid(*[torch.arange(3, dtype=torch.float64) / 2] * dim, indexing="ij"), -1).reshape(-1, dim)
+    u = (place @ turn.T + 0.3 - place).reshape(1, -1)
+    e = _any_energy(mesh, 1)
+    assert abs(float(mesh.energy(u, e))) < 1e-12
+    assert float(mesh.force_and_stiffness(u, e, False)[0].abs().max()) < 1e-11
+
+
+@pytest.mark.parametrize("cells", [(16, 16), (8, 8, 8)])
+def test_the_cycle_and_the_factorisation_find_the_same_shape(cells):
+    mesh, dim = BoxMesh(cells, 1 / cells[0]), len(cells)
+    young = torch.where(torch.rand((2,) + cells, dtype=torch.float64) > 0.5, 100.0, 1.0)
+    e, free = isotropic(young, torch.full_like(young, 0.3)), _held(mesh, 2)
+    load = 0.03 * mesh.side**dim * torch.ones(2, mesh.dofs, dtype=torch.float64)
+    dense = equilibrium(mesh, e, load, free, DenseSteps(mesh, free), tol=1e-9)
+    assert bool(dense.ok.all()) and float(dense.u.abs().max()) > 1e-3
+    for dtype in (torch.float64, torch.float32):  # single precision finds the steps, never the answer
+        cycle = equilibrium(mesh, e, load, free, CycleSteps(Nested(mesh, 4), free, dtype), tol=1e-9)
+        assert bool(cycle.ok.all())
+        assert torch.allclose(cycle.u, dense.u, atol=1e-7 * float(dense.u.abs().max()))
+
+
+def test_a_nested_mesh_carries_motion_force_and_stiffness_alike():
+    nested = Nested(BoxMesh((8, 4, 4), 0.125), 2)
+    fine, coarse = nested.fine, nested.coarse
+    u = torch.randn(2, coarse.dofs, dtype=torch.float64)
+    _, cells = fine.force_and_stiffness(0.01 * torch.randn(2, fine.dofs, dtype=torch.float64), isotropic(1 + torch.rand(2, 8, 4, 4), torch.full((2, 8, 4, 4), 0.3)))
+    through = nested.restrict((fine.assemble(cells) @ nested.prolong(u)[..., None])[..., 0])
+    assert torch.allclose((coarse.assemble(nested.gather(cells)) @ u[..., None])[..., 0], through, atol=1e-10)
+    assert torch.allclose(nested.unread(nested.read(nested.prolong(u))), u, atol=1e-10)
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+def test_theory_is_exact_for_plain_and_for_layered_blocks(dim):
+    nested = Nested(BoxMesh((4,) * dim, 0.25), 4)
+    nu, shape = 0.3, (1,) + (4,) * dim
+    along = lambda e: e * (1 - nu) / ((1 + nu) * (1 - 2 * nu))  # noqa: E731  stretched with its sides held
+    plain = block_stiffness(torch.full(shape, 2.0, dtype=torch.float64), torch.full(shape, nu, dtype=torch.float64), nested)[0, 0]
+    assert plain[0, 0] == pytest.approx(along(2.0)) and plain[-1, -1] == pytest.approx(2.0 / (2 * (1 + nu)))
+    young = torch.ones(shape, dtype=torch.float64)
+    young[:, ::2] = 50.0  # layers across the first axis: springs one after the other
+    layered = block_stiffness(young, torch.full(shape, nu, dtype=torch.float64), nested)[0, 0]
+    assert layered[0, 0] == pytest.approx(2 / (1 / along(1.0) + 1 / along(50.0)))
+    assert layered[-1, -1] == pytest.approx(2 / (2.6 / 1.0 + 2.6 / 50.0))
+
+
+def test_turning_a_body_turns_all_that_is_known_of_it(flat_bodies):
+    solid, _ = simulate(torch.Generator().manual_seed(1), FAMILIES["same"], 2, 3, 2, 2)
+    for bodies, block in ((flat_bodies[:3], 4), (solid, 2)):
+        shape = tuple(bodies.young.shape[1:])
+        nested = Nested(BoxMesh(shape, 1 / shape[0]), block)
+
+        def errors(b: Bodies) -> torch.Tensor:
+            load, mean, free = b.by_dof()
+            found = equilibrium(nested.coarse, classical_energy(*b.by_cell(), b.dim), load, free, DenseSteps(nested.coarse, free), tol=1e-9)
+            return (nested.read(nested.prolong(found.u)) - mean).norm(dim=1) / mean.norm(dim=1)
+
+        was, turns = errors(bodies), all_turns(bodies.dim)
+        assert len(turns) == {2: 8, 3: 48}[bodies.dim]
+        for turn in turns[1 :: max(1, len(turns) // 8)]:
+            seen = bodies.turned(*turn)
+            again = block_stiffness(seen.young, seen.poisson, nested)
+            assert torch.allclose(again, seen.by_cell()[0], rtol=1e-5, atol=1e-5 * float(again.max()))
+            assert torch.allclose(errors(seen), was, rtol=1e-6)
+
+
+def test_the_gradient_through_a_settled_shape_is_true(flat_bodies):
+    bodies, maker = flat_bodies[:2], CoarseMaker(CoarseConfig.research(2, 4)).double()
+    torch.nn.init.normal_(maker.out.weight, std=0.02)
+    mesh = BoxMesh((4, 4), 0.25)
+    load, _, free = bodies.by_dof()
+
+    def settle(tol: float = 1e-12):
+        energy = maker(bodies.young, bodies.poisson, *bodies.by_cell())
+        return energy, equilibrium(mesh, energy, load, free, DenseSteps(mesh, free), tol=tol)
+
+    for dtype in (torch.float64, torch.float32):
+        maker.zero_grad()
+        energy, found = settle()
+        assert bool((found.left < 1e-10).all())
+        found.ok[:] = True
+        pull_back(mesh, energy, found, free, 2 * found.u, dtype).backward()
+        way = {n: torch.randn_like(p) for n, p in maker.named_parameters()}
+        slope = sum(float((p.grad * way[n]).sum()) for n, p in maker.named_parameters())
+        ends = []
+        for h in (1e-5, -1e-5):
+            with torch.no_grad():
+                for n, p in maker.named_parameters():
+                    p.add_(h * way[n])
+                ends.append(float(settle()[1].u.square().sum()))
+                for n, p in maker.named_parameters():
+                    p.sub_(h * way[n])
+        assert slope == pytest.approx((ends[0] - ends[1]) / 2e-5, rel=1e-4)
+
+
+def test_there_are_two_editions_and_only_size_sets_them_apart():
+    small, large = asdict(CoarseConfig.research()), asdict(CoarseConfig.scaled())
+    assert {small["edition"], large["edition"]} == {"research", "scaled"}
+    assert {k for k in small if small[k] != large[k]} == {"edition", "width", "depth"}
+    assert CoarseMaker(CoarseConfig.scaled()).num_parameters() > 20 * CoarseMaker(CoarseConfig.research()).num_parameters()
+    assert TrainConfig.of("scaled").bodies > TrainConfig.of("research").bodies
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+def test_whatever_it_is_taught_its_cells_are_stable_and_know_no_units(dim):
+    shape, nested = (2,) + (4,) * dim, Nested(BoxMesh((4,) * dim, 0.25), 2)
+    young = 10 ** (2 * torch.rand(shape, dtype=torch.float64))
+    poisson = torch.full(shape, 0.3, dtype=torch.float64)
+    maker = CoarseMaker(CoarseConfig.research(dim, 2))
+    torch.nn.init.normal_(maker.out.weight, std=0.3)
+
+    def made(scale: float) -> torch.Tensor:
+        stiffness = block_stiffness(scale * young, poisson, nested)
+        with torch.no_grad():
+            energy = maker(scale * young, poisson, stiffness, plain_part(stiffness, dim))
+        return nested.coarse.assemble(nested.coarse.force_and_stiffness(torch.zeros(2, nested.coarse.dofs, dtype=torch.float64), energy)[1])
+
+    one = made(1.0)
+    values = torch.linalg.eigvalsh(one)
+    whole = dim * (dim + 1) // 2  # the ways to move and turn it whole, which cost nothing
+    assert float(values[:, :whole].abs().max()) < 1e-9 * float(values.max())
+    assert bool((values[:, whole] > 1e-6 * values[:, -1]).all())
+    assert torch.allclose(made(1000.0), 1000 * one, rtol=1e-4, atol=1e-4 * float(values.max()))
+
+
+def test_untaught_it_says_what_theory_says_and_a_little_teaching_beats_theory():
+    cfg, train = CoarseConfig.research(2, 4), TrainConfig(steps=80, batch=8)
+    seen, unseen = (gather_bodies(seed, FAMILIES["same"], count, 2, 4, 6)[0] for seed, count in ((5, 24), (6, 40)))
+    before = statics(CoarseMaker(cfg), unseen)
+    assert before["geode"]["mean"] == pytest.approx(before["theory"]["mean"], rel=0.03)
+    maker, history = learn(cfg, train, seen, say=lambda _: None)
+    after = statics(maker, unseen)
+    assert after["geode"]["settled"] == 40 and math.isfinite(history[-1]["error"])
+    for of in ("median", "mean"):
+        assert after["geode"][of] < 0.9 * after["theory"][of]
+
+
+def test_two_processes_teach_one_maker(tmp_path):
+    train = TrainConfig(bodies=8, cells=2, steps=3, batch=2, simulate_at_once=4)
+    maker, notes, used = run(CoarseConfig.research(2, 2), train, tmp_path, world=2)
+    assert notes["train"]["bodies"] == 8 and notes["history"][-1]["step"] == 3
+    assert {"simulate", "read", "settle", "learn", "all"} <= set(used["seconds"])
+    assert len(list(tmp_path.glob("bodies_*of2.pt"))) == 2
+    assert float(maker.out.weight.abs().max()) > 0
+
+
+def test_a_maker_is_kept_and_brought_back_whole(tmp_path, flat_bodies):
+    maker = CoarseMaker(CoarseConfig.research(2, 4)).eval()
+    torch.nn.init.normal_(maker.out.weight, std=0.1)
+    save_maker(maker, str(tmp_path / "m.pt"), why="test")
+    again, notes = load_maker(str(tmp_path / "m.pt"))
+    assert again.cfg == maker.cfg and notes == {"why": "test"}
+    ask = (flat_bodies.young, flat_bodies.poisson, *flat_bodies.by_cell())
+    with torch.no_grad():
+        assert all(torch.equal(a, b) for a, b in zip(maker(*ask).tensors(), again(*ask).tensors()))
+
+
+def test_the_gauge_puts_each_reading_down_to_what_was_being_done():
+    assert read_line("Unable to determine the device handle") is None
+    with Gauge([]) as gauge:
+        with gauge.phase("settle"):
+            gauge.take("0, 90, 4000, 15360, 60.0, 70.0")
+            gauge.take("1, 5, 100, 15360, [N/A], 70.0")
+        gauge.take("0, 0, 4100, 15360, 10.0, 70.0")
+    report = json.loads(json.dumps(gauge.report()))
+    first = report["gpus"]["0"]
+    assert (first["busy"], first["idle_share"], first["memory_peak"]) == (45, 50, 4100)
+    assert first["phases"]["settle"]["busy"] == 90 and first["phases"]["other"]["idle_share"] == 100
+    assert report["gpus"]["1"]["phases"]["settle"]["idle_share"] == 100
+    table = gauge_table(merge_reports([report, {"seconds": {"settle": 7.0}, "gpus": {}}]))
+    assert "| 0 | settle | 7.0 | 90% | 0% | 86% |" in table
+    assert "No GPU was read" in gauge_table({"seconds": {"all": 1.0}, "gpus": {}})
+
+
+def test_the_gauge_reads_nvidia_smi_beside_the_work(tmp_path, monkeypatch):
+    fake = tmp_path / "nvidia-smi"
+    fake.write_text("#!/bin/sh\necho '0, 77, 2048, 15360, 35.0, 70.0'\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda _: None)
+    with Gauge([0], every=0.02) as gauge, gauge.phase("learn"):
+        time.sleep(0.5)
+    use = gauge.report()["gpus"][0]["phases"]["learn"]
+    assert use["readings"] > 3 and (use["busy"], use["power_share"]) == (77, 50)
+
+
+def test_teaching_is_cut_to_the_hours_there_are():
+    full = TrainConfig.of("scaled")
+    assert fit_to_hours(full, 0.01, 0.01, 10) == full
+    cut = fit_to_hours(full, 1.0, 1.0, 1)
+    assert cut.bodies + cut.steps == pytest.approx(3600, abs=2) and cut.bodies / cut.steps == pytest.approx(full.bodies / full.steps, rel=0.01)
+
+
+def test_growth_tries_every_size_on_every_amount(flat_bodies):
+    rows = growth(CoarseConfig.research(2, 4), TrainConfig(steps=2, batch=2), flat_bodies, flat_bodies[:4], [4, 8], [4, 8])
+    assert [(r["width"], r["taught"]) for r in rows] == [(4, 4), (8, 4), (4, 8), (8, 8)]
+    assert rows[1]["parameters"] > rows[0]["parameters"]
+
+
+def test_the_whole_bench_runs_and_reads_as_a_table():
+    payload = json.loads(json.dumps(run_bench(CoarseMaker(CoarseConfig.research(2, 4)).eval(), 3, bodies=2, few=2)))
+    assert set(payload["statics"]) == set(FAMILIES)
+    assert {"geode", "theory/4", "theory/2", "truth"} == set(payload["worth"])
+    assert payload["worth"]["theory/2"]["median"] < payload["worth"]["theory/4"]["median"]
+    for name in ("motion", "aim"):
+        assert 0 < payload[name]["theory"]["median"] < 1
+    assert "| motion |" in bench_table(payload)
