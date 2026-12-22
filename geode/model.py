@@ -2750,18 +2750,42 @@ class GeodeSolver(nn.Module):
                 B_m = len(lvl0_m.batch_node_counts)
                 g_pg_b = torch.zeros(B_m, dtype=g_tilde.dtype, device=g_tilde.device)
                 g_dm_b = torch.zeros(B_m, dtype=g_tilde.dtype, device=g_tilde.device)
+                pg_sq_b = torch.zeros(B_m, dtype=g_tilde.dtype, device=g_tilde.device)
+                dm_sq_b = torch.zeros(B_m, dtype=g_tilde.dtype, device=g_tilde.device)
                 g_pg_b.index_add_(0, gid_m, (g_tilde * p_g).sum(dim=-1))
                 g_dm_b.index_add_(0, gid_m, (g_tilde * d_mom).sum(dim=-1))
-                limit_b = eta * g_pg_b
-                scale_b = torch.where(
-                    g_dm_b > limit_b, limit_b / g_dm_b.clamp_min(1e-18), torch.ones_like(g_dm_b)
+                pg_sq_b.index_add_(0, gid_m, (p_g * p_g).sum(dim=-1))
+                dm_sq_b.index_add_(0, gid_m, (d_mom * d_mom).sum(dim=-1))
+                limit_desc_b = eta * g_pg_b
+                scale_desc_b = torch.where(
+                    g_dm_b > limit_desc_b,
+                    limit_desc_b / g_dm_b.clamp_min(1e-18),
+                    torch.ones_like(g_dm_b),
                 )
+                pg_norm_b = torch.sqrt(pg_sq_b.clamp_min(0.0))
+                dm_norm_b = torch.sqrt(dm_sq_b.clamp_min(0.0))
+                limit_norm_b = eta * pg_norm_b
+                scale_norm_b = torch.where(
+                    dm_norm_b > limit_norm_b,
+                    limit_norm_b / dm_norm_b.clamp_min(1e-18),
+                    torch.ones_like(dm_norm_b),
+                )
+                scale_b = torch.minimum(scale_desc_b, scale_norm_b)
                 d_mom = d_mom * scale_b[gid_m].unsqueeze(-1)
             else:
                 g_pg = (g_tilde * p_g).sum()
                 g_dm = (g_tilde * d_mom).sum()
-                limit = eta * g_pg
-                scale = torch.where(g_dm > limit, limit / g_dm.clamp_min(1e-18), g_dm.new_ones(()))
+                limit_desc = eta * g_pg
+                scale_desc = torch.where(
+                    g_dm > limit_desc, limit_desc / g_dm.clamp_min(1e-18), g_dm.new_ones(())
+                )
+                pg_norm = torch.sqrt((p_g * p_g).sum().clamp_min(0.0))
+                dm_norm = torch.sqrt((d_mom * d_mom).sum().clamp_min(0.0))
+                limit_norm = eta * pg_norm
+                scale_norm = torch.where(
+                    dm_norm > limit_norm, limit_norm / dm_norm.clamp_min(1e-18), dm_norm.new_ones(())
+                )
+                scale = torch.minimum(scale_desc, scale_norm)
                 d_mom = d_mom * scale
             d_total = d_spd + d_mom
 

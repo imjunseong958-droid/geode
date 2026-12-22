@@ -48,6 +48,7 @@ from geode.baselines import (
     _build_solver_hierarchy,
     _minres_solve,
     _pcg_solve,
+    solve_geode,
 )
 from geode.model import GeodeConfig, GeodeLinearOperator, GeodeSolver, GeodeStepState, set_compiled_kernels
 from geode.physics import (
@@ -202,6 +203,49 @@ def _restore_head1_state(solver: GeodeSolver, head1_state: dict[str, Tensor], de
         if k in cur_sd:
             cur_sd[k] = v.to(device)
     solver.load_state_dict(cur_sd)
+
+
+_STAGE1_PARAM_PREFIXES = (
+    "mom_enc.",
+    "mom_head.",
+    "mem_gate.",
+    "mem_cand.",
+)
+
+
+def _is_stage1_param(name: str) -> bool:
+    return name.startswith(_STAGE1_PARAM_PREFIXES)
+
+
+def _snapshot_stage1_state(solver: GeodeSolver) -> dict[str, Tensor]:
+    """Capture ONLY Stage-1 momentum/GRU parameters on CPU."""
+    return {k: v.detach().cpu().clone() for k, v in solver.state_dict().items() if _is_stage1_param(k)}
+
+
+def _restore_stage1_state(solver: GeodeSolver, stage1_state: dict[str, Tensor], device: torch.device) -> None:
+    """Restore ONLY Stage-1 momentum/GRU parameters while preserving Head-1 SPD & SGS heads."""
+    cur_sd = solver.state_dict()
+    for k, v in stage1_state.items():
+        if k in cur_sd:
+            cur_sd[k] = v.to(device)
+    solver.load_state_dict(cur_sd)
+
+
+def _scene_ebe_key(scene: UnifiedScene) -> tuple[bool, bool]:
+    """Classify EBE cuBLAS compatibility `(has_fluid, has_extra_contact)` so SPH/IPC scenes never poison EBE buckets."""
+    has_fluid = scene.fluid_nodes is not None and scene.fluid_nodes.numel() > 0
+    has_extra_contact = bool(scene.contacts.use_ipc_log_barrier) and (
+        bool(scene.contacts.planes)
+        or bool(scene.contacts.spheres)
+        or (scene.rigid_pairs is not None and scene.rigid_radius is not None and scene.rigid_pairs.shape[0] > 1)
+        or (scene.contacts.vt_pairs is not None and scene.contacts.vt_pairs.numel() > 0)
+    )
+    return (has_fluid, has_extra_contact)
+
+
+def _entry_batch_signature(entry: "_PoolEntry") -> tuple:
+    """Combined hierarchy + EBE compatibility signature for Super-Graph batch bucketing."""
+    return (hierarchy_batch_signature(entry.hierarchy), _scene_ebe_key(entry.scene))
 
 
 class _Head1Ema:
@@ -897,10 +941,10 @@ def _unrolled_pcg_spectral_loss(
     ratio = (eK_clean.clamp_min(0.0) + 1e-16 * e0_safe) / e0_safe
     loss_pcg_raw = 0.5 * torch.log(ratio).clamp(-16.0, 0.5)
 
-    # Scale-invariant Kantorovich dispersion + exact Lanczos-Kaporin Ritz spread + unbiased mu_1 anchor
+    # Scale-invariant Kantorovich dispersion + exact Lanczos-Kaporin Ritz spread + strong unbiased mu_1 anchor
     kant_ratio = (mu2 / (mu1 * mu1).clamp_min(1e-12)).clamp_min(1.0)
     loss_kant = torch.log(kant_ratio)
-    loss_scale = 0.15 * (torch.log(mu1) ** 2)
+    loss_scale = 0.50 * (torch.log(mu1) ** 2)
 
     m_t = torch.stack(alpha_ok, dim=0).to(dtype).sum(dim=0)
     inv_a = [torch.where(ok, 1.0 / a.clamp(1e-5, 1e5), zero_s) for a, ok in zip(alphas, alpha_ok)]
@@ -1603,7 +1647,7 @@ def _run_stage1_rollout(
     rel_res_sq = (gK_tilde * gK_tilde).sum() / g0_w_sq
     drop_ratio = (E0_val - E_prev) / g0_w_sq
     loss_stage1 = (
-        loss_energy + cfg.lambda_res * torch.log1p(rel_res_sq)
+        loss_energy + cfg.lambda_res * 0.5 * torch.log(rel_res_sq.clamp_min(0.0) + 1e-6).clamp(-12.0, 6.0)
         if train_stage1
         else torch.zeros((), dtype=dtype, device=device)
     )
@@ -1790,7 +1834,7 @@ def _run_stage1_rollout_batched(
     rel_res_sq_b = gK_sq_b / g0_w_sq_b
     drop_ratio_b = (E0_val_b - E_prev_b) / g0_w_sq_b
     loss_stage1_b = (
-        loss_energy_b + cfg.lambda_res * torch.log1p(rel_res_sq_b)
+        loss_energy_b + cfg.lambda_res * 0.5 * torch.log(rel_res_sq_b.clamp_min(0.0) + 1e-6).clamp(-12.0, 6.0)
         if train_stage1
         else torch.zeros(B, dtype=dtype, device=device)
     )
@@ -2210,11 +2254,31 @@ def _build_validation_suite(
                 device=device,
             ),
         ),
+        (
+            "cloth_contact",
+            *make_cloth_scene(
+                grid_n=8,
+                layers=1,
+                stiffness_mu=1.0e4,
+                stiffness_lam=3.0e4,
+                bending_k=0.5,
+                with_sphere=True,
+                device=device,
+            ),
+        ),
+        ("tet_1e5_1e4", *make_tet_softbody_scene(nx=5, ny=3, nz=3, stiffness_contrast=1.0e4, device=device)),
         ("bar_6dof", *make_3d_bending_bar_scene(nx=8, ny=2, nz=2, device=device)),
+        ("rigid_tower", *make_rigid_stack_and_fracture_scene(num_blocks=5, device=device)),
         ("cantilever_24", *make_static_fracture_cantilever_scene(num_shards=24, side=0.2, device=device)),
         (
             "shell_100k",
             *make_kirchhoff_bending_shell_scene(grid_n=8, stiffness_contrast=1.0e5, device=device),
+        ),
+        (
+            "fluid_neumann_1000x",
+            *make_coarse_brick_fluid_fsi_scene(
+                nx=5, ny=5, nz=5, density_contrast=1000.0, seed=77, device=device
+            ),
         ),
         (
             "multiphase_1000x",
@@ -2328,6 +2392,81 @@ def _build_validation_suite(
             )
         )
     return pcg_cases, saddle_cases
+
+
+def _build_stage1_val_suite(device: torch.device) -> list[tuple[str, UnifiedScene, UnifiedState]]:
+    """Fast deterministic nonlinear validation subset gating Stage-1 momentum/GRU weights."""
+    return [
+        (
+            "nl_cloth_contact",
+            *make_cloth_scene(
+                grid_n=6,
+                layers=1,
+                stiffness_mu=1.0e4,
+                stiffness_lam=3.0e4,
+                bending_k=0.5,
+                with_sphere=True,
+                device=device,
+            ),
+        ),
+        ("nl_tet_1e4", *make_tet_softbody_scene(nx=4, ny=2, nz=2, stiffness_contrast=1.0e4, device=device)),
+        ("nl_rigid_stack", *make_rigid_stack_and_fracture_scene(num_blocks=4, device=device)),
+        ("nl_sph_buoy", *make_fluid_buoyancy_scene(nx=4, ny=4, nz=4, with_rigid_ball=True, device=device)),
+    ]
+
+
+def _evaluate_stage1_val_suite(
+    solver: GeodeSolver,
+    s1_suite: list[tuple[str, UnifiedScene, UnifiedState]],
+    *,
+    iters: int = 10,
+    ddp_rank: int = 0,
+    ddp_world_size: int = 1,
+) -> tuple[float, dict[str, float]]:
+    """Return geometric mean final-grad ratio `Stage1(with mom) / Head1(no mom)` across nonlinear scenes.
+
+    At step-0 zero-initialized `mom_head`, the ratio is identically `1.0`. Values `< 1.0` certify
+    that Stage-1 momentum strictly improves nonlinear convergence over pure Head-1 SPD descent.
+    """
+    was_training = solver.training
+    solver.eval()
+    use_ddp = ddp_world_size > 1 and dist.is_available() and dist.is_initialized()
+    local_ratios: dict[str, float] = {}
+
+    for c_idx, (name, sc, st) in enumerate(s1_suite):
+        if use_ddp and (c_idx % ddp_world_size != ddp_rank):
+            continue
+        rep_mom = solve_geode(solver, sc, st, iters=iters, polish_newton_pcg_steps=0, use_momentum=True)
+        rep_spd = solve_geode(solver, sc, st, iters=iters, polish_newton_pcg_steps=0, use_momentum=False)
+        if (
+            not math.isfinite(rep_mom.final_grad_norm)
+            or not math.isfinite(rep_mom.final_energy)
+            or rep_mom.penetrations > rep_spd.penetrations
+            or rep_mom.final_energy > rep_mom.initial_energy + 1e-6 * (1.0 + abs(rep_mom.initial_energy))
+        ):
+            ratio = 100.0
+        else:
+            ratio = (max(rep_mom.final_grad_norm, 0.0) + 1e-8) / (max(rep_spd.final_grad_norm, 0.0) + 1e-8)
+        local_ratios[name] = float(ratio)
+
+    if use_ddp:
+        gathered: list[Optional[dict[str, float]]] = [None] * ddp_world_size
+        dist.all_gather_object(gathered, local_ratios)
+        merged: dict[str, float] = {}
+        for part in gathered:
+            if part is not None:
+                merged.update(part)
+        ratios_map = {name: merged[name] for name, *_ in s1_suite if name in merged}
+    else:
+        ratios_map = local_ratios
+
+    if was_training:
+        solver.train()
+    if not ratios_map:
+        return 1.0, {}
+    log_sum = sum(math.log(max(v, 1e-6)) for v in ratios_map.values())
+    gmean_ratio = math.exp(log_sum / float(len(ratios_map)))
+    return gmean_ratio, ratios_map
 
 
 def _evaluate_validation_suite(
@@ -2452,13 +2591,14 @@ def _sample_signature_batch(
     rng: random.Random,
     exclude_sigs: Optional[set[tuple]] = None,
 ) -> list[int]:
-    """Sample `batch_size` pool indices grouped by `hierarchy_batch_signature` for maximal Super-Graph fusion.
+    """Sample `batch_size` pool indices grouped by `_entry_batch_signature` for maximal EBE Super-Graph fusion.
 
     Picks the primary signature bucket with probability proportional to its pool share, preserving
-    uniform marginal coverage across every scene in `pool` while packing compatible hierarchies into
-    1 fused Disjoint-Union Super-Graph instead of fragmenting into size-1/2 buckets.
+    uniform marginal coverage across every scene in `pool` while packing compatible hierarchies AND
+    EBE cuBLAS compatibility keys `(has_fluid, has_extra_contact)` into 1 fused Super-Graph so SPH/IPC
+    scenes never force regular EBE scenes onto slow sequential autograd HVP.
     When `exclude_sigs` is given (e.g. across micro-steps inside an `accum_steps` window), prefers
-    unvisited signature buckets so each optimizer update averages across distinct domain families.
+    unvisited signature buckets (matching either full `_entry_batch_signature` or `hierarchy_batch_signature`).
     """
     n_pool = len(pool)
     if batch_size <= 1 or n_pool <= 1:
@@ -2468,17 +2608,20 @@ def _sample_signature_batch(
 
     sig_buckets: dict[tuple, list[int]] = {}
     for idx, entry in enumerate(pool):
-        sig_buckets.setdefault(hierarchy_batch_signature(entry.hierarchy), []).append(idx)
+        sig_buckets.setdefault(_entry_batch_signature(entry), []).append(idx)
 
     # Pick anchor index uniformly from unvisited signatures (falling back to full pool if all visited)
     if exclude_sigs:
         eligible = [
-            idx for sig, b_idxs in sig_buckets.items() if sig not in exclude_sigs for idx in b_idxs
+            idx
+            for sig, b_idxs in sig_buckets.items()
+            if (sig not in exclude_sigs and sig[0] not in exclude_sigs)
+            for idx in b_idxs
         ]
         anchor_idx = rng.choice(eligible) if eligible else rng.randrange(n_pool)
     else:
         anchor_idx = rng.randrange(n_pool)
-    anchor_sig = hierarchy_batch_signature(pool[anchor_idx].hierarchy)
+    anchor_sig = _entry_batch_signature(pool[anchor_idx])
     primary = sig_buckets[anchor_sig]
     if len(primary) >= batch_size:
         return rng.sample(primary, batch_size)
@@ -2605,10 +2748,12 @@ def train_geode(
         "val_step": [],
         "val_gmean_iters": [],
         "val_domain_iters": {},
+        "val_stage1_ratio": [],
     }
     t0 = time.perf_counter()
 
-    # Fixed deterministic validation suite guarantees trained Head-1 can NEVER regress below step-0 init!
+    # Fixed deterministic validation suites guarantee Head-1 AND Stage-1 can NEVER regress below step-0 init!
+    train_stage1 = scfg.use_momentum_head and solver.mom_enc is not None and solver.mom_head is not None
     val_every = cfg.val_every
     if val_every == 0 and cfg.total_steps >= 100:
         val_every = max(50, cfg.total_steps // 10)
@@ -2617,36 +2762,46 @@ def train_geode(
         if val_every > 0
         else None
     )
+    s1_val_suite = _build_stage1_val_suite(device) if (val_every > 0 and train_stage1) else None
     init_head1_state: Optional[dict[str, Tensor]] = None
     best_val_score = float("inf")
     best_head1_state: Optional[dict[str, Tensor]] = None
+    init_stage1_state: Optional[dict[str, Tensor]] = None
+    best_s1_score = 1.0  # Exact analytical score of step-0 zero-init mom_head (ratio == 1.0 vs pure SPD)
+    best_stage1_state: Optional[dict[str, Tensor]] = None
     head1_ema = _Head1Ema(solver, cfg.head1_ema_decay) if cfg.head1_ema_decay > 0.0 else None
 
-    def _record_val(step_idx: int, score: float, vmap: dict[str, int], tag: str) -> None:
+    def _record_val(
+        step_idx: int, score: float, vmap: dict[str, int], tag: str, s1_ratio: Optional[float] = None
+    ) -> None:
         history["val_step"].append(float(step_idx))
         history["val_gmean_iters"].append(score)
         for dom_k, it_v in vmap.items():
             history["val_domain_iters"].setdefault(dom_k, []).append(int(it_v))
+        if s1_ratio is not None:
+            history["val_stage1_ratio"].append(float(s1_ratio))
         if is_main and cfg.log_every > 0:
             summary = " ".join(f"{k}={v}" for k, v in vmap.items())
+            s1_txt = f" s1={s1_ratio:.3f} (best={best_s1_score:.3f})" if s1_ratio is not None else ""
             print(
                 f"[GEODE {GEODE_MODEL_VERSION} val  step {step_idx:4d}] "
-                f"gmean={score:.2f} (best={best_val_score:.2f}){tag} | {summary}",
+                f"gmean={score:.2f} (best={best_val_score:.2f}){s1_txt}{tag} | {summary}",
                 flush=True,
             )
 
     if val_suite is not None:
         init_head1_state = _snapshot_head1_state(solver)
+        if train_stage1:
+            init_stage1_state = _snapshot_stage1_state(solver)
         best_val_score, val_map0 = _evaluate_validation_suite(
             solver, val_suite, ddp_rank=ddp_rank, ddp_world_size=ddp_world_size
         )
-        _record_val(0, best_val_score, val_map0, "")
+        _record_val(0, best_val_score, val_map0, "", s1_ratio=(1.0 if train_stage1 else None))
 
     optimizer.zero_grad(set_to_none=True)
     accum_count = 0
     window_had_valid = False
     window_sigs: set[tuple] = set()
-    train_stage1 = scfg.use_momentum_head and solver.mom_enc is not None and solver.mom_head is not None
     batch_size = max(1, min(int(cfg.batch_size), len(pool)))
     num_probes = max(1, int(cfg.pcg_num_probes))
     sad_batch_sz = max(1, int(cfg.saddle_batch_size))
@@ -2668,7 +2823,7 @@ def train_geode(
                 pool, batch_size, rng, exclude_sigs=window_sigs if accum_steps > 1 else None
             )
             if accum_steps > 1 and idxs:
-                window_sigs.add(hierarchy_batch_signature(pool[idxs[0]].hierarchy))
+                window_sigs.add(_entry_batch_signature(pool[idxs[0]]))
             sampled_entries: list[tuple[int, _PoolEntry]] = []
             for idx in idxs:
                 entry = pool[idx]
@@ -2677,10 +2832,10 @@ def train_geode(
                     pool[idx] = entry
                 sampled_entries.append((idx, entry))
 
-            # Group sampled scenes by signature so Stage-1 rollouts run BATCHED on fused Super-Graphs!
+            # Group sampled scenes by (hierarchy_signature, ebe_key) so SPH/IPC never poison EBE Super-Graphs!
             s1_buckets: dict[tuple, list[tuple[int, _PoolEntry]]] = {}
             for idx, entry in sampled_entries:
-                s1_buckets.setdefault(hierarchy_batch_signature(entry.hierarchy), []).append((idx, entry))
+                s1_buckets.setdefault(_entry_batch_signature(entry), []).append((idx, entry))
 
             valid_entries: list[
                 tuple[int, _PoolEntry, UnifiedState, UnifiedState, SheafGraph, AmgHierarchy, Tensor, Tensor, Tensor]
@@ -2734,10 +2889,10 @@ def train_geode(
                             lambda_pcg=cfg.lambda_pcg,
                         )
                     else:
-                        # Group structurally compatible hierarchies into Disjoint-Union Super-Graphs!
+                        # Group structurally & EBE-compatible hierarchies into Disjoint-Union Super-Graphs!
                         buckets: dict[tuple, list[tuple[UnifiedScene, UnifiedState, SheafGraph, AmgHierarchy]]] = {}
                         for _, ent, _, st_p, g_p, h_p, _, _, _ in valid_entries:
-                            sig = hierarchy_batch_signature(h_p)
+                            sig = (hierarchy_batch_signature(h_p), _scene_ebe_key(ent.scene))
                             buckets.setdefault(sig, []).append((ent.scene, st_p, g_p, h_p))
                         for sig_b, b_items in buckets.items():
                             w_b = float(len(b_items)) / float(n_v)
@@ -2903,8 +3058,16 @@ def train_geode(
                 if improved:
                     best_val_score = val_score
                     best_head1_state = cand_h1
+                s1_ratio: Optional[float] = None
+                if s1_val_suite is not None:
+                    s1_ratio, _ = _evaluate_stage1_val_suite(
+                        solver, s1_val_suite, ddp_rank=ddp_rank, ddp_world_size=ddp_world_size
+                    )
+                    if s1_ratio < best_s1_score:
+                        best_s1_score = s1_ratio
+                        best_stage1_state = _snapshot_stage1_state(solver)
                 tag = (" *BEST/EMA*" if used_ema else " *BEST*") if improved else (" (EMA)" if used_ema else "")
-                _record_val(step, val_score, val_map, tag)
+                _record_val(step, val_score, val_map, tag, s1_ratio=s1_ratio)
 
         if (not is_ddp) and accum_count > 0:
             stepped = _safe_optimizer_step(solver.parameters(), optimizer, None, cfg.grad_clip)
@@ -2926,18 +3089,31 @@ def train_geode(
             if improved:
                 best_val_score = val_score
                 best_head1_state = cand_h1
+            s1_ratio = None
+            if s1_val_suite is not None:
+                s1_ratio, _ = _evaluate_stage1_val_suite(
+                    solver, s1_val_suite, ddp_rank=ddp_rank, ddp_world_size=ddp_world_size
+                )
+                if s1_ratio < best_s1_score:
+                    best_s1_score = s1_ratio
+                    best_stage1_state = _snapshot_stage1_state(solver)
             tag = (" *BEST/EMA*" if used_ema else " *BEST*") if improved else (" (EMA)" if used_ema else "")
-            _record_val(cfg.total_steps, val_score, val_map, tag)
+            _record_val(cfg.total_steps, val_score, val_map, tag, s1_ratio=s1_ratio)
     finally:
         if compiled_active:
             set_compiled_kernels(False)
 
-    # Restore ONLY Head-1 SPD weights from best validation checkpoint (or step-0 init fallback),
-    # preserving final cosine-annealed Stage-1 momentum/GRU and Metriplectic SGS heads!
+    # Restore best validated Head-1 SPD weights AND best validated Stage-1 momentum/GRU weights
+    # (falling back to step-0 zero-init so neither Head-1 nor Stage-1 can ever regress below Init),
+    # while preserving final cosine-annealed Metriplectic SGS heads!
     if best_head1_state is not None:
         _restore_head1_state(solver, best_head1_state, device)
     elif init_head1_state is not None:
         _restore_head1_state(solver, init_head1_state, device)
+    if best_stage1_state is not None:
+        _restore_stage1_state(solver, best_stage1_state, device)
+    elif init_stage1_state is not None:
+        _restore_stage1_state(solver, init_stage1_state, device)
 
     if is_ddp:
         _broadcast_solver_state(solver, src=0)
@@ -3353,9 +3529,14 @@ def train_geode_multi_tier(
         if val_every > 0
         else None
     )
+    any_train_stage1 = any(train_stage1_map.values())
+    s1_val_suite = _build_stage1_val_suite(device) if (val_every > 0 and any_train_stage1) else None
     init_head1_states: dict[str, dict[str, Tensor]] = {}
     best_val_scores: dict[str, float] = {t: float("inf") for t in tier_names}
     best_head1_states: dict[str, Optional[dict[str, Tensor]]] = {t: None for t in tier_names}
+    init_stage1_states: dict[str, dict[str, Tensor]] = {}
+    best_s1_scores: dict[str, float] = {t: 1.0 for t in tier_names}
+    best_stage1_states: dict[str, Optional[dict[str, Tensor]]] = {t: None for t in tier_names}
     head1_emas: dict[str, Optional[_Head1Ema]] = {
         t: (_Head1Ema(solvers[t], cfg.head1_ema_decay) if cfg.head1_ema_decay > 0.0 else None)
         for t in tier_names
@@ -3363,6 +3544,8 @@ def train_geode_multi_tier(
     if val_suite is not None:
         for t in tier_names:
             init_head1_states[t] = _snapshot_head1_state(solvers[t])
+            if train_stage1_map[t]:
+                init_stage1_states[t] = _snapshot_stage1_state(solvers[t])
             sc_val, val_map0 = _evaluate_validation_suite(solvers[t], val_suite)
             best_val_scores[t] = sc_val
             histories[t]["val_step"].append(0.0)
@@ -3389,7 +3572,7 @@ def train_geode_multi_tier(
                 pool, batch_size, rng, exclude_sigs=window_sigs if accum_steps > 1 else None
             )
             if accum_steps > 1 and idxs:
-                window_sigs.add(hierarchy_batch_signature(pool[idxs[0]].hierarchy))
+                window_sigs.add(_entry_batch_signature(pool[idxs[0]]))
             sampled_entries: list[tuple[int, _PoolEntry]] = []
             for idx in idxs:
                 entry = pool[idx]
@@ -3401,7 +3584,7 @@ def train_geode_multi_tier(
             # 1. Lead-tier BATCHED Stage-1 rollout determines valid batch items & shared Super-Graphs
             s1_buckets: dict[tuple, list[tuple[int, _PoolEntry]]] = {}
             for idx, entry in sampled_entries:
-                s1_buckets.setdefault(hierarchy_batch_signature(entry.hierarchy), []).append((idx, entry))
+                s1_buckets.setdefault(_entry_batch_signature(entry), []).append((idx, entry))
 
             lead_valid: list[
                 tuple[int, _PoolEntry, UnifiedState, UnifiedState, SheafGraph, AmgHierarchy, Tensor, Tensor, Tensor]
@@ -3455,7 +3638,7 @@ def train_geode_multi_tier(
                 else:
                     buckets: dict[tuple, list[tuple[UnifiedScene, UnifiedState, SheafGraph, AmgHierarchy]]] = {}
                     for _, ent, _, st_p, g_p, h_p, _, _, _ in lead_valid:
-                        sig = hierarchy_batch_signature(h_p)
+                        sig = (hierarchy_batch_signature(h_p), _scene_ebe_key(ent.scene))
                         buckets.setdefault(sig, []).append((ent.scene, st_p, g_p, h_p))
                     for sig_b, b_items in buckets.items():
                         pre_m = (
@@ -3669,6 +3852,11 @@ def train_geode_multi_tier(
                     if improved:
                         best_val_scores[t] = val_score
                         best_head1_states[t] = cand_h1
+                    if s1_val_suite is not None and train_stage1_map[t]:
+                        s1_r, _ = _evaluate_stage1_val_suite(solvers[t], s1_val_suite)
+                        if s1_r < best_s1_scores[t]:
+                            best_s1_scores[t] = s1_r
+                            best_stage1_states[t] = _snapshot_stage1_state(solvers[t])
                     if cfg.log_every > 0:
                         tag = (" *BEST/EMA*" if used_ema else " *BEST*") if improved else (" (EMA)" if used_ema else "")
                         summary = " ".join(f"{k}={v}" for k, v in val_map.items())
@@ -3700,6 +3888,11 @@ def train_geode_multi_tier(
                 if improved:
                     best_val_scores[t] = val_score
                     best_head1_states[t] = cand_h1
+                if s1_val_suite is not None and train_stage1_map[t]:
+                    s1_r, _ = _evaluate_stage1_val_suite(solvers[t], s1_val_suite)
+                    if s1_r < best_s1_scores[t]:
+                        best_s1_scores[t] = s1_r
+                        best_stage1_states[t] = _snapshot_stage1_state(solvers[t])
                 if cfg.log_every > 0:
                     tag = (" *BEST/EMA*" if used_ema else " *BEST*") if improved else (" (EMA)" if used_ema else "")
                     summary = " ".join(f"{k}={v}" for k, v in val_map.items())
@@ -3717,6 +3910,10 @@ def train_geode_multi_tier(
             _restore_head1_state(solvers[t], best_head1_states[t], device)
         elif t in init_head1_states:
             _restore_head1_state(solvers[t], init_head1_states[t], device)
+        if best_stage1_states[t] is not None:
+            _restore_stage1_state(solvers[t], best_stage1_states[t], device)
+        elif t in init_stage1_states:
+            _restore_stage1_state(solvers[t], init_stage1_states[t], device)
         solvers[t].eval()
 
     return histories

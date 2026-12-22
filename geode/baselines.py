@@ -136,6 +136,7 @@ def solve_geode(
     polish_newton_pcg_steps: int = 0,
     polish_cg_iters: int = 12,
     refresh_metrics_every: int = 1,
+    use_momentum: bool = True,
 ) -> SolveReport:
     """Run GEODE v3 Stage 1 (+ optional Stage 2 SPD-PCG polishing) with zero CPU AMG rebuilds."""
     t0 = time.perf_counter()
@@ -160,7 +161,7 @@ def solve_geode(
 
         with torch.no_grad():
             dq_prop, op, next_state = solver.propose_step(
-                graph, hier, cur_g, state=step_state, iteration=k, use_momentum=True
+                graph, hier, cur_g, state=step_state, iteration=k, use_momentum=use_momentum
             )
             last_op = op
             if use_dat:
