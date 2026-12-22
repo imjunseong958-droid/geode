@@ -753,7 +753,7 @@ def run_multi_model_benchmark_suite(
     shard_idx: int = 0,
     num_shards: int = 1,
 ) -> dict:
-    """Run the complete GEODE 0003 benchmark suite across one or more models (e.g. `Nano(Init)` vs `Nano(Trained)`,
+    """Run the complete GEODE 0004 benchmark suite across one or more models (e.g. `Nano(Init)` vs `Nano(Trained)`,
     or `Nano / Core / Pro`), computing every classical baseline and cached HVP/matvec ONCE.
 
     Supports multi-GPU sharding via `(shard_idx, num_shards)` combined with `merge_sharded_benchmark_payloads`.
@@ -1249,11 +1249,11 @@ def launch_sharded_benchmark_suite(
 
 
 def format_multi_model_markdown(payload: dict) -> str:
-    """Format multi-model GEODE 0003 benchmark payload (Nano Init vs Trained or Nano/Core/Pro) as Markdown."""
+    """Format multi-model GEODE 0004 benchmark payload (Nano Init vs Trained or Nano/Core/Pro) as Markdown."""
     tiers: list[str] = payload["tiers"]
     lines = [
         "",
-        "### GEODE 0003 Lineup Summary (Shared Classical Baselines)",
+        "### GEODE 0004 Lineup Summary (Shared Classical Baselines)",
         "| Model | Params | FP16 KB | PCG GMean Iters | PCG GMean vs Jacobi | Saddle GMean Iters | IFT vs Jacobi | SGS Rel Err | Pens |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
@@ -1281,7 +1281,7 @@ def format_multi_model_markdown(payload: dict) -> str:
     lines.extend(
         [
             "",
-            "### Linear SPD-PCG Comparison (CG vs Block-Jacobi vs GEODE 0003)",
+            "### Linear SPD-PCG Comparison (CG vs Block-Jacobi vs GEODE 0004)",
             f"| Problem | CG | Jacobi | {tier_hdr} |",
             f"|---|---:|---:| {tier_sep} |",
         ]
@@ -1332,7 +1332,7 @@ def format_multi_model_markdown(payload: dict) -> str:
     lines.extend(
         [
             "",
-            "### 20-Scene Forward Nonlinear Benchmark (L-BFGS vs GEODE 0003 P-LBFGS)",
+            "### 20-Scene Forward Nonlinear Benchmark (L-BFGS vs GEODE 0004 P-LBFGS)",
             f"| Benchmark | L-BFGS E / ||g~|| | {pl_hdr} |",
             f"|---|---:| {tier_sep} |",
         ]
@@ -1381,9 +1381,9 @@ def format_multi_model_markdown(payload: dict) -> str:
 
 
 def format_multi_model_ascii(payload: dict) -> str:
-    """Format multi-model GEODE 0003 benchmark payload as fixed-width ASCII for stdout."""
+    """Format multi-model GEODE 0004 benchmark payload as fixed-width ASCII for stdout."""
     tiers: list[str] = payload["tiers"]
-    lines = ["=== GEODE 0003 Multi-Tier Benchmark Summary ==="]
+    lines = ["=== GEODE 0004 Multi-Tier Benchmark Summary ==="]
     lines.append(
         f"{'Model':14s} | {'Params':>7s} | {'KB':>6s} | {'PCG GMean':>9s} | {'vsJac':>6s} | {'Sad GMean':>9s} | {'IFT':>6s} | {'SGS Err':>7s} | {'Pens':>4s}"
     )
@@ -1417,8 +1417,8 @@ def format_multi_model_ascii(payload: dict) -> str:
 
 
 ABLATION_VARIANTS: list[tuple[str, GeodeConfig]] = [
-    ("GEODE 0003 Core (Full)", GeodeConfig.core()),
-    ("GEODE 0003 SPD-Core (T5/T13)", GeodeConfig.spd_core()),
+    ("GEODE 0004 Core (Full)", GeodeConfig.core()),
+    ("GEODE 0004 SPD-Core (T5/T13)", GeodeConfig.spd_core()),
     ("w/o Aniso Tensor Sheaf (T11)", GeodeConfig(use_aniso_tensor_sheaf=False)),
     ("w/o Galerkin Coarse (T12)", GeodeConfig(use_galerkin_coarse=False)),
     ("w/o Mult V-Cycle (T12)", GeodeConfig(use_multiplicative_vcycle=False)),
@@ -1442,7 +1442,7 @@ def _nano_cfg(**overrides: Any) -> GeodeConfig:
 
 
 NANO_ABLATION_VARIANTS: list[tuple[str, GeodeConfig]] = [
-    ("GEODE 0003 Nano (Full)", GeodeConfig.nano()),
+    ("GEODE 0004 Nano (Full)", GeodeConfig.nano()),
     ("Nano SPD-Only (w/o Stage1)", _nano_cfg(use_momentum_head=False, use_scalar_memory=False)),
     ("Nano w/o Aniso Tensor Sheaf (T11)", _nano_cfg(use_aniso_tensor_sheaf=False)),
     ("Nano w/o Galerkin Coarse (T12)", _nano_cfg(use_galerkin_coarse=False)),
@@ -1472,7 +1472,7 @@ def run_ablation_study(
     pool_size: int = 32,
     defer_pool_refresh: bool = False,
 ) -> list[dict]:
-    """Run controlled GEODE 0003 ablations isolating Tracks 1–15 (supports GPU sharding & Nano variants)."""
+    """Run controlled GEODE 0004 ablations isolating Tracks 1–15 (supports GPU sharding & Nano variants)."""
     var_list = variants if variants is not None else ABLATION_VARIANTS
     selected = (
         [var_list[i] for i in variant_indices]
@@ -1536,10 +1536,10 @@ def run_ablation_study(
 
 
 def format_markdown_table(payload: dict) -> str:
-    """Format GEODE 0003 benchmark payload as valid GitHub Markdown."""
+    """Format GEODE 0004 benchmark payload as valid GitHub Markdown."""
     lines = [
         "",
-        "### Forward 4D Multiphysics Benchmark (GEODE 0003)",
+        "### Forward 4D Multiphysics Benchmark (GEODE 0004)",
         "| Benchmark | Method | Params | FP16 KB | Iters | Time (ms) | E_final | Whitened g_norm | Pens |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
@@ -1553,8 +1553,8 @@ def format_markdown_table(payload: dict) -> str:
         lines.extend(
             [
                 "",
-                "### Linear SPD-PCG Acceptance Table (CG vs Block-Jacobi vs GEODE 0003)",
-                "| Problem | CG Iters | Jacobi Iters | GEODE 0003 Iters | Lvls | vs Jacobi | vs CG | Build (ms) | Solve (ms) |",
+                "### Linear SPD-PCG Acceptance Table (CG vs Block-Jacobi vs GEODE 0004)",
+                "| Problem | CG Iters | Jacobi Iters | GEODE 0004 Iters | Lvls | vs Jacobi | vs CG | Build (ms) | Solve (ms) |",
                 "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
@@ -1570,7 +1570,7 @@ def format_markdown_table(payload: dict) -> str:
             [
                 "",
                 "### Track 9: Monolithic Added-Mass FSI Saddle-Point MINRES (Shared-Weight 2-Block Schur)",
-                "| Problem | rho_f/rho_s | MINRES | Block-Jacobi | GEODE 0003 Schur | vs Jacobi | vs MINRES |",
+                "| Problem | rho_f/rho_s | MINRES | Block-Jacobi | GEODE 0004 Schur | vs Jacobi | vs MINRES |",
                 "|---|---:|---:|---:|---:|---:|---:|",
             ]
         )
@@ -1585,7 +1585,7 @@ def format_markdown_table(payload: dict) -> str:
             [
                 "",
                 "### Track 8/12: Adaptive-RG Galerkin V-Cycle Depth L(N) Mesh Scaling",
-                "| Grid | Nodes | RG Depth L | Jacobi PCG | GEODE 0003 PCG | vs Jacobi |",
+                "| Grid | Nodes | RG Depth L | Jacobi PCG | GEODE 0004 PCG | vs Jacobi |",
                 "|---|---:|---:|---:|---:|---:|",
             ]
         )
@@ -1600,7 +1600,7 @@ def format_markdown_table(payload: dict) -> str:
     lines.append("")
     lines.append(
         f"**B7 IFT Adjoint Backward Pass**: Jacobi-PCG = `{ift['jacobi_cg_iters']}` iters "
-        f"({ift['jacobi_ms']:.2f} ms) vs **GEODE 0003 SPD-PCG** = `{ift['geode_spd_cg_iters']}` iters "
+        f"({ift['jacobi_ms']:.2f} ms) vs **GEODE 0004 SPD-PCG** = `{ift['geode_spd_cg_iters']}` iters "
         f"({ift['geode_spd_ms']:.2f} ms, **{speedup:.2f}x fewer CG iters**) | "
         f"cosine sim = `{ift['adjoint_cosine_similarity']}`"
     )
@@ -1617,7 +1617,7 @@ def format_markdown_table(payload: dict) -> str:
 
 
 def format_ascii_table(payload: dict) -> str:
-    """Format GEODE 0003 benchmark payload as a crisp fixed-width ASCII table for stdout."""
+    """Format GEODE 0004 benchmark payload as a crisp fixed-width ASCII table for stdout."""
     header = (
         f"{'Benchmark':28s} | {'Method':18s} | {'Params':>7s} | {'KB':>5s} | {'It':>2s} | "
         f"{'Time(ms)':>8s} | {'E_final':>10s} | {'||g~||':>9s} | {'Pen':>3s}"
@@ -1671,7 +1671,7 @@ def format_ascii_table(payload: dict) -> str:
     lines.append(sep)
     lines.append(
         f"B7 IFT Adjoint: Jacobi-PCG = {ift['jacobi_cg_iters']} iters ({ift['jacobi_ms']:.2f} ms) vs "
-        f"GEODE 0003 SPD-PCG = {ift['geode_spd_cg_iters']} iters ({ift['geode_spd_ms']:.2f} ms, "
+        f"GEODE 0004 SPD-PCG = {ift['geode_spd_cg_iters']} iters ({ift['geode_spd_ms']:.2f} ms, "
         f"{speedup:.2f}x fewer CG iters) | cos_sim = {ift['adjoint_cosine_similarity']}"
     )
     return "\n".join(lines)

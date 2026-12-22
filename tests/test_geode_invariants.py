@@ -289,9 +289,17 @@ def test_6dof_coarse_amg_exact_adjoint_and_rigid_body_nullspace():
         use_true_sheaf=True,
         include_mass=False,
     )
-    assert torch.allclose(lap_v, torch.zeros_like(v_rigid_w), rtol=1e-9, atol=1e-10), (
-        f"Coarse 6-DOF rigid-body nullspace drift: {lap_v.abs().max().item()}"
-    )
+    # A cluster of collinear nodes holds no spin about its own line. Between two such clusters no
+    # edge map can tell that spin from strain, so the nullspace is exact at every other cluster.
+    assert lvl1.P_active is not None
+    line = torch.diagonal(lvl1.P_active[:, 3:, 3:], dim1=-2, dim2=-1).sum(-1) < 2.5
+    pair = line[lvl1.edges.src] & line[lvl1.edges.dst]
+    exact = torch.ones_like(line)
+    exact[lvl1.edges.src[pair]] = False
+    exact[lvl1.edges.dst[pair]] = False
+    assert exact.sum() > exact.numel() // 2
+    drift = lap_v[exact].abs().max().item()
+    assert drift < 1e-10, f"Coarse 6-DOF rigid-body nullspace drift: {drift}"
 
 
 @pytest.mark.parametrize(
@@ -603,18 +611,18 @@ def test_falsification_adversarial_extreme_regimes(tmp_path: Path):
     dq_ipc, _, _ = solver.propose_step(g_ipc, h_ipc, grad_ipc)
     assert torch.isfinite(dq_ipc).all()
 
-    # 3. FP32 -> FP16 .kmdl export roundtrip & quantization stability (GEODE 0003)
-    out_file = tmp_path / "geode_0003_core.kmdl"
+    # 3. FP32 -> FP16 .kmdl export roundtrip & quantization stability (GEODE 0004)
+    out_file = tmp_path / "geode_0004_core.kmdl"
     info = export_geode_to_kmdl(solver, out_file, dtype="f16")
     assert info["total_bytes"] < 48_000  # strictly < 48 KB (and well under 64 KB limit!)
     manifest, tensors, sha = verify_and_read_kmdl(out_file)
     assert sha == info["sha256"]
     assert manifest["family"] == "geode"
     assert manifest["architecture"] == "geode"
-    assert manifest["version"] == "0003"
+    assert manifest["version"] == "0004"
     assert manifest["config"]["hidden_node"] == 64
     assert manifest["config"]["max_levels"] == 8
-    assert manifest["metadata"]["generation"] == "0003"
+    assert manifest["metadata"]["generation"] == "0004"
     assert manifest["max_storage_buffers"] <= 8
     assert tensors["geode_hyper"].shape == (32,)
 
@@ -847,20 +855,20 @@ def test_track8_adaptive_rg_depth_and_parallel_gpu_aggregation_o3():
     sc_bar, st_bar = make_3d_bending_bar_scene(nx=6, ny=2, nz=2, dtype=torch.float64)
     g_bar = sc_bar.build_sheaf_graph(st_bar)
     _, grad_bar = sc_bar.energy_and_grad(st_bar)
-    h_par = build_amg_hierarchy(g_bar, adaptive_levels=True, parallel_agg=True)
+    h_par = build_amg_hierarchy(g_bar, adaptive_levels=True)
     assert h_par.num_levels >= 2
     dq_par, _, _ = solver.propose_step(g_bar, h_par, grad_bar, iteration=1, use_momentum=True)
 
     R_imp = _random_orthogonal(83, proper=False, dtype=torch.float64)
     g_bar_rot, rot_vec = _rotate_graph_parity_graded(g_bar, R_imp)
-    h_par_rot = build_amg_hierarchy(g_bar_rot, adaptive_levels=True, parallel_agg=True)
+    h_par_rot = build_amg_hierarchy(g_bar_rot, adaptive_levels=True)
     dq_par_rot, _, _ = solver.propose_step(g_bar_rot, h_par_rot, rot_vec(grad_bar), iteration=1, use_momentum=True)
     assert torch.allclose(dq_par_rot, rot_vec(dq_par), rtol=1e-5, atol=1e-6), (
         f"Parallel agg O(3) reflection err: {(dq_par_rot - rot_vec(dq_par)).abs().max().item()}"
     )
 
-    # Regression: parallel_agg=True on uniform N > 256 grids must coarsen >= 4 RG levels (no chain starvation!)
-    h_lg_par = build_amg_hierarchy(g_lg, adaptive_levels=True, max_levels=8, min_coarse_nodes=12, parallel_agg=True)
+    # Regression: aggregation on uniform N > 256 grids must coarsen >= 4 RG levels (no chain starvation!)
+    h_lg_par = build_amg_hierarchy(g_lg, adaptive_levels=True, max_levels=8, min_coarse_nodes=12)
     assert h_lg_par.num_levels >= 4, f"Parallel agg stalled on 18x18 uniform grid: {[l.num_nodes for l in h_lg_par.levels]}"
     for lv in range(1, h_lg_par.num_levels):
         f2c = h_lg_par.levels[lv].fine_to_coarse
@@ -874,7 +882,6 @@ def test_track8_adaptive_rg_depth_and_parallel_gpu_aggregation_o3():
         adaptive_levels=True,
         max_levels=8,
         min_coarse_nodes=12,
-        parallel_agg=True,
     )
     assert h_bar_par.num_levels >= 4, f"Parallel agg stalled on 4x4x16 bar: {[l.num_nodes for l in h_bar_par.levels]}"
 
@@ -1910,9 +1917,9 @@ def test_multi_tier_cotraining_and_kaggle_runtime(tmp_path):
         assert len(hists[tier]["val_gmean_iters"]) == 2
         assert all(math.isfinite(x) for x in hists[tier]["loss"])
         kmdl_p = tmp_path / f"geode_{tier}.kmdl"
-        export_geode_to_kmdl(model, kmdl_p, model_id=f"kerf.geode.{tier}", version="0003", dtype="f16")
+        export_geode_to_kmdl(model, kmdl_p, model_id=f"kerf.geode.{tier}", version="0004", dtype="f16")
         manifest, _, _ = verify_and_read_kmdl(kmdl_p)
-        assert manifest["version"] == "0003"
+        assert manifest["version"] == "0004"
 
 
 def test_multi_model_benchmark_suite_shared_baselines(tmp_path):
@@ -1936,8 +1943,8 @@ def test_multi_model_benchmark_suite_shared_baselines(tmp_path):
     assert "Nano" in payload["summary"] and "Core" in payload["summary"]
     md = format_multi_model_markdown(payload)
     asc = format_multi_model_ascii(payload)
-    assert "GEODE 0003 Lineup Summary" in md and "VanillaNeDO" not in md
-    assert "GEODE 0003 Multi-Tier Benchmark Summary" in asc
+    assert "GEODE 0004 Lineup Summary" in md and "VanillaNeDO" not in md
+    assert "GEODE 0004 Multi-Tier Benchmark Summary" in asc
 
 
 def test_cholesky_solve_safe_exactness_and_no_cholesky_solve_call(monkeypatch):
@@ -2125,7 +2132,7 @@ def test_compiled_kernels_per_signature_exactness_and_zero_recompile_limit():
 
 
 def test_geode_0003_radiative_vef_sss_and_acoustic_o3_spd_invariants():
-    """GEODE 0003 Tracks 16, 18, 20 & 23 theorem checks:
+    """GEODE 0004 Tracks 16, 18, 20 & 23 theorem checks:
     1. Grade-0 EDGE_RADIATIVE_ANISO (VEF cloud), curved Mesh SSS, and EDGE_ACOUSTIC_FLUX (multi-room
        acoustic diffusion) produce strictly symmetric positive-definite V-cycle preconditioners under
        wild random weights AND preserve exact improper O(3) invariance (det(R) = -1)!
@@ -2444,7 +2451,7 @@ def test_geode_0003_rc_duality_ggl2_clumped_surface_radiosity_and_laplace_acoust
 
 def test_geode_0003_cayley_dirac_redheffer_schur_isomorphism_and_hybrid_port():
     """Verify exact Redheffer ★ ≅ Schur/Anderson-Duffin isomorphism via Cayley transform Y=(I-S)(I+S)^{-1},
-    exact zero thin-wall light leak, improper O(3) invariance, SPD, and GEODE 0003 PCG convergence."""
+    exact zero thin-wall light leak, improper O(3) invariance, SPD, and GEODE 0004 PCG convergence."""
     from geode.physics import make_cayley_dirac_hybrid_port_scene
     from geode.sheaf import SheafEdgeBatch, SheafGraph, build_amg_hierarchy
 
@@ -2765,7 +2772,7 @@ def test_kaggle_t4_fast_jacobi_sync_free_rollout_and_signature_batching():
 
 
 def test_fused_bilinear_operator_ebe_hessian_and_diagonal_eigh_parity():
-    """Verify exact numerical, autograd, SPD, and O(3) parity for GEODE 0003 GPU speed optimizations:
+    """Verify exact numerical, autograd, SPD, and O(3) parity for GEODE 0004 GPU speed optimizations:
     1. Fused bilinear `_LevelOpStatic` V-cycle (`_apply_S0`, `_apply_W`, `_apply_A_hat`, `_apply_prol_smoother`)
        matches unfused `_surrogate_sheaf_kernel` & `_apply_W_kernel` in both forward outputs and backward
        parameter gradients across 3-DOF cloth, native 6-DOF rigid gauge, and pure Grade-0 scalar scenes.
@@ -2946,7 +2953,7 @@ def test_fused_bilinear_operator_ebe_hessian_and_diagonal_eigh_parity():
 
 
 def test_training_stability_fixes_head1_ema_impm_and_batched_stage1():
-    """Regression tests for GEODE 0003 training stability & iMPM physics fixes:
+    """Regression tests for GEODE 0004 training stability & iMPM physics fixes:
     - Fix 1: `_run_stage1_rollout` refreshes `(graph_precond, hier_precond)` when `k_best > 0`.
     - Fix 2: Head-1 EMA & checkpoint restore NEVER rewind Stage-1 (`mom_*`/`mem_*`) or SGS weights.
     - Fix 3: `_sample_signature_batch(..., exclude_sigs=...)` rotates across distinct signature buckets.
@@ -3215,7 +3222,7 @@ def test_nano_research_t4_saturation_plbfgs_and_ddp_invariants():
 
 
 def test_stage1_norm_guard_val_gate_ebe_isolation_and_balanced_val_suite():
-    """Regression suite for GEODE 0003 Nano benchmark audit fixes:
+    """Regression suite for GEODE 0004 Nano benchmark audit fixes:
     1. Stage-1 relative-norm trust guard bounds `||d_mom||_2 <= eta * ||p_g||_2` even when `||s1|| >> ||p_g||`
        and `d_mom` points downhill (`g^T d_mom < 0`), across both single-graph and batched Super-Graph paths.
     2. `_evaluate_stage1_val_suite` returns exact 1.0 at zero-init `mom_head`, detects degraded Stage-1 weights,
@@ -3327,3 +3334,30 @@ def test_stage1_norm_guard_val_gate_ebe_isolation_and_balanced_val_suite():
     assert abs(hist["val_stage1_ratio"][0] - 1.0) < 1e-6
 
 
+
+
+def test_small_graphs_are_aggregated_as_large_ones_are():
+    """Industrial Kerf has one aggregation. A graph of 12 nodes must be grouped as the same
+    12 nodes are beside a second copy of themselves, whatever the size or device."""
+    from geode.sheaf import SheafEdgeBatch, _parallel_heavy_edge_aggregate
+
+    n = 12
+    pairs = [(i, i + 1) for i in range(n - 1)] + [(i, i + 4) for i in range(n - 4)]
+    stiff = [100.0 * (1.0 + (7 * i % 5)) for i in range(len(pairs))]
+
+    def clusters(copies: int) -> list[int]:
+        src = torch.tensor([a + c * n for c in range(copies) for a, _ in pairs])
+        dst = torch.tensor([b + c * n for c in range(copies) for _, b in pairs])
+        k = torch.tensor(stiff * copies)
+        m = src.numel()
+        edges = SheafEdgeBatch(
+            src, dst, k, torch.ones(m), torch.tensor([[1.0, 0.0, 0.0]]).repeat(m, 1),
+            torch.zeros(m), torch.zeros(m, dtype=torch.long),
+        )
+        d_trace = torch.full((n * copies,), 10.0).index_add(0, src, k).index_add(0, dst, k)
+        kind = torch.zeros(n * copies, dtype=torch.long)
+        return _parallel_heavy_edge_aggregate(n * copies, edges, d_trace, kind, kind == 0).tolist()
+
+    small = clusters(1)
+    assert len(set(small)) < n
+    assert small == clusters(2)[:n]

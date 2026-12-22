@@ -1,4 +1,4 @@
-"""GEODE 0003: Gauge-Equivariant Anisotropic-Sheaf Galerkin Multiplicative Unified 4D Mechanics/Optics/Acoustics Operator."""
+"""GEODE 0004: Gauge-Equivariant Anisotropic-Sheaf Galerkin Multiplicative Unified 4D Mechanics/Optics/Acoustics Operator."""
 
 from geode.spec import (
     EDGE_ACOUSTIC_FLUX,

@@ -31,8 +31,8 @@ from geode.spec import (
 
 
 def test_spec_presets_and_manifest_dict() -> None:
-    assert GEODE_MODEL_GENERATION == 3
-    assert GEODE_MODEL_VERSION == "0003"
+    assert GEODE_MODEL_GENERATION == 4
+    assert GEODE_MODEL_VERSION == "0004"
     assert GEODE_RG_GAIN_DELTA_MAX == 0.25
     assert GEODE_SCALE_DELTA_MAX == 0.35
     assert GEODE_COARSEST_REG_FLOOR == 1.0e-7
@@ -43,7 +43,7 @@ def test_spec_presets_and_manifest_dict() -> None:
     assert EDGE_ACOUSTIC_FLUX == 8
     for cfg in (GeodeConfig.nano(), GeodeConfig.spd_core(), GeodeConfig.core(), GeodeConfig.pro()):
         d = cfg.to_manifest_dict()
-        assert d["generation"] == GEODE_MODEL_GENERATION == 3
+        assert d["generation"] == GEODE_MODEL_GENERATION == 4
         assert d["node_scalars"] == GEODE_NODE_SCALARS == 15
         assert d["edge_scalars"] == GEODE_EDGE_SCALARS == 17
         assert d["mom_scalars"] == GEODE_MOM_SCALARS == 18

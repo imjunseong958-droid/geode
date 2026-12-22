@@ -2687,7 +2687,7 @@ def train_geode(
     solver: GeodeSolver,
     cfg: Optional[TrainConfig] = None,
 ) -> dict[str, Any]:
-    """Train GEODE 0003 unsupervised via Decoupled Spectral Operator-Fusion + 19-Domain Curriculum.
+    """Train GEODE 0004 unsupervised via Decoupled Spectral Operator-Fusion + 19-Domain Curriculum.
 
     Supports single-device training and deadlock-proof Multi-GPU Synchronous DDP (`nccl` / `gloo`)
     with Multi-RHS probes (`pcg_num_probes`), batched Saddle/SGS Super-Graphs, deferred GPU Jacobi
@@ -3443,7 +3443,7 @@ def train_geode_multi_tier(
     solvers: dict[str, GeodeSolver],
     cfg: Optional[TrainConfig] = None,
 ) -> dict[str, dict[str, list[float]]]:
-    """Co-train multiple GEODE 0003 tiers (e.g. `{'core': core, 'nano': nano}` on cuda:1) sharing ONE
+    """Co-train multiple GEODE 0004 tiers (e.g. `{'core': core, 'nano': nano}` on cuda:1) sharing ONE
     procedural scene pool, AMG hierarchy cache, Disjoint-Union Super-Graph, energy Hessian AD graph,
     initial probe HVPs, Saddle-Point pool, Metriplectic SGS+Clumping targets, and FP64 validation suite.
 
