@@ -10,7 +10,8 @@
     bench      shapes, meshes' worth, motion and aim, against theory and the truth
     gauge      how busy each GPU was, and in what
 
-`python -m geode.coarse --edition research` simulates, teaches, tests and reports.
+`python -m geode.coarse --edition research` simulates, teaches, tests and reports; `python -m geode.coarse.school` does so for
+every field GEODE covers, by the rule in `shrink`.
 """
 
 from geode.coarse.maker import COARSE_GENERATION, CoarseConfig, CoarseMaker, load_maker, save_maker

@@ -20,11 +20,24 @@ from torch import Tensor
 
 FLAT = 1e-6  # motions of a group smaller than this beside its largest are no motions of their own
 LOOSE = 0.05  # two groups that drag each other along by less than this part are not joined
+KEPT = 1e-6  # beside the largest, the square of a kept motion that some neighbours cannot tell from the others
 DONE = 1e-10  # what is left, against what there was, when a search has got as far as double precision goes
 
 
 def _dot(a: Tensor, b: Tensor) -> Tensor:
-    return (a * b).sum() if not a.is_sparse else (a * b).coalesce().values().sum()
+    """Column by column."""
+    if not a.is_sparse:
+        return (a * b).sum(0)
+    both = (a * b).coalesce()
+    return torch.zeros(a.shape[1], dtype=a.dtype, device=a.device).index_add_(0, both.indices()[1], both.values())
+
+
+def _times(x: Tensor, scale: Tensor) -> Tensor:
+    """`x` with each column taken so many times."""
+    if not x.is_sparse:
+        return x * scale
+    x = x.coalesce()
+    return torch.sparse_coo_tensor(x.indices(), x.values() * scale[x.indices()[1]], x.shape, is_coalesced=True)
 
 
 def _root(block: Tensor) -> Tensor:
@@ -123,6 +136,7 @@ class Shrunk:
     spread: Tensor  # P, sparse: how the large body goes when one coarse unknown does
     small: Tensor  # K_c = P^T K P
     near: Callable[[Tensor], Tensor]  # what stands for the inverse of K close by
+    home: Tensor  # the group of every coarse unknown
 
     def mean(self, u: Tensor) -> Tensor:
         return self.motions.t() @ (self.weight @ u)
@@ -146,56 +160,191 @@ class Shrunk:
             fine = fine + self._least(torch.zeros_like(force), force - self.matrix @ fine, layers)
         return coarse, fine
 
-    def _least(self, x: Tensor, left: Tensor, layers: int) -> Tensor:
-        """Conjugate gradients among motions without a mean; each step sees one layer of neighbours more."""
+    def _least(self, x: Tensor, left: Tensor, layers: int, together: bool = False) -> Tensor:
+        """Conjugate gradients among motions without a mean; each step sees one layer of neighbours more.
+
+        Forces are problems of their own, and each goes at its own pace. The columns of the spread go `together`: what comes
+        out is then linear in the free motions, so a mix of them that costs nothing is still carried for nothing.
+        """
+
+        def pace(a: Tensor, b: Tensor) -> Tensor:
+            each = _dot(a, b)
+            return each.sum().expand(len(each)) if together else each
+
         left = self.without(left)
         step = near = self.within(self.near(left))
-        size = first = _dot(left, near)
+        size = first = pace(left, near)
         for _ in range(layers):
-            if float(size) <= DONE**2 * float(first):
+            going = size > DONE**2 * first
+            if not bool(going.any()):
                 break
             push = self.matrix @ step
-            far = size / _dot(step, push)
-            x, left = x + far * step, self.without(left - far * push)  # or rounding lets the means in
+            cost = pace(step, push)
+            far = torch.where(going, size / torch.where(going, cost, torch.ones_like(cost)), torch.zeros_like(size))
+            x, left = x + _times(step, far), self.without(left - _times(push, far))  # or rounding lets the means in
             near = self.within(self.near(left))
-            size, last = _dot(left, near), size
-            step = near + (size / last) * step
+            size, last = pace(left, near), size
+            step = near + _times(step, torch.where(going, size / torch.where(going, last, torch.ones_like(last)), torch.zeros_like(size)))
         return x
+
+    def off(self, force: Tensor, fine: Tensor, rounds: int = 12) -> Tensor:
+        """About how far `fine` is from the true answer in energy, `|u - fine|_K`, from what it leaves over; no truth needed.
+
+        What is left over, `r`, says it exactly: `r^T K^-1 r`. The small system and `near` together stand in for `K^-1` in a few
+        rounds of conjugate gradients, and what those have not found yet is put at the most it can be, by the smallest
+        eigenvalue they have met. That one is met from above, so this is a sound estimate and not a proof.
+        """
+        left = force - self.matrix @ fine
+
+        def stand_in(r: Tensor) -> Tensor:
+            return self.spread @ torch.linalg.solve(self.small, self.spread.t() @ r) + self.within(self.near(self.without(r)))
+
+        r = left.clone()
+        z = stand_in(r)
+        size, step, first = _dot(r, z), z, _dot(r, z)
+        total, ratios, turns = torch.zeros_like(size), [], []
+        for _ in range(rounds):
+            push = self.matrix @ step
+            far = size / _dot(step, push)
+            r = r - _times(push, far)
+            z = stand_in(r)
+            size, last = _dot(r, z), size
+            total = total + far * last
+            ratios.append(far)
+            turns.append(size / last)
+            step = z + _times(step, size / last)
+            if bool((size <= DONE * first).all()):
+                break
+        n, a, b = len(ratios), torch.stack(ratios), torch.stack(turns)
+        lanczos = torch.zeros((a.shape[1], n, n), dtype=a.dtype, device=a.device)
+        for k in range(n):
+            lanczos[:, k, k] = 1 / a[k] + (b[k - 1] / a[k - 1] if k else 0)
+            if k:
+                lanczos[:, k, k - 1] = lanczos[:, k - 1, k] = b[k - 1].sqrt() / a[k - 1]
+        lowest = torch.linalg.eigvalsh(lanczos)[:, 0]
+        return (total + size / lowest).sqrt()
+
+
+def held_inverse(block: Tensor, motions: Tensor) -> Tensor:
+    """The inverse of `block` among the motions with no mean, those that do no work against `motions`; nothing for the rest."""
+    left, size, _ = torch.linalg.svd(motions, full_matrices=True)
+    free = left[:, int((size > FLAT * size[0]).sum()) :]
+    return free @ torch.linalg.solve(free.T @ block @ free, free.T)
+
+
+class _Within:
+    """What a spread may be: it stays within `reach` groups, has no mean, and carries the kept motions as they are.
+
+    Cut short and nothing more, a spread no longer moves as one when the body does, and a motion that costs nothing comes to
+    cost a great deal. So with `kept` (coarse unknowns, motions) the motions as the coarse unknowns have them, orthonormal,
+    `X kept = bent` is asked for, where `bent` is how much more those few motions bend when left to.
+    """
+
+    def __init__(self, made: "Shrunk", group: Tensor, kept: Tensor, reach: int):
+        self.made, self.group, self.kept = made, group, kept
+        count, at = int(group.max()) + 1, group[made.matrix.indices()]
+        one = torch.ones(at.shape[1], dtype=made.matrix.dtype, device=group.device)
+        near = torch.sparse_coo_tensor(at, one, (count, count)).coalesce()
+        wide = near
+        for _ in range(reach - 1):
+            wide = (wide @ near).coalesce()
+        rows = torch.sparse_coo_tensor(torch.stack([torch.arange(len(group), device=group.device), group]), torch.ones_like(group, dtype=one.dtype), (len(group), count))
+        columns = torch.sparse_coo_tensor(torch.stack([made.home, torch.arange(len(made.home), device=group.device)]), torch.ones_like(made.home, dtype=one.dtype), (count, len(made.home)))
+        self.at = (rows @ wide @ columns).coalesce().indices()
+        self.key = self.at[0] * len(made.home) + self.at[1]
+        pairs = (wide @ columns).coalesce().indices()  # a group, and a coarse unknown within its reach
+        told = torch.zeros((count, kept.shape[1], kept.shape[1]), dtype=kept.dtype, device=kept.device)
+        told.index_add_(0, pairs[0], kept[pairs[1], :, None] * kept[pairs[1], None])
+        size, way = torch.linalg.eigh(told)
+        size = torch.where(size > KEPT * size[:, -1:], 1 / size, torch.zeros_like(size))
+        self.back = (way * size[:, None]) @ way.mT
+
+    def sparse(self, values: Tensor) -> Tensor:
+        return torch.sparse_coo_tensor(self.at, values, (len(self.group), len(self.made.home)), is_coalesced=True)
+
+    def seen(self, x: Tensor) -> Tensor:
+        """The values of sparse `x` within reach."""
+        x = x.coalesce()
+        key = x.indices()[0] * x.shape[1] + x.indices()[1]
+        place = torch.searchsorted(key, self.key).clamp_max(len(key) - 1)
+        return torch.where(key[place] == self.key, x.values()[place], torch.zeros_like(x.values()[place]))
+
+    def laid(self, bent: Tensor) -> Tensor:
+        """The least spread that has `bent` (unknowns, motions) for the kept motions."""
+        return ((bent[:, None] @ self.back[self.group])[self.at[0], 0] * self.kept[self.at[1]]).sum(1)
+
+    def __call__(self, x: Tensor, change: Callable[[Tensor], Tensor]) -> Tensor:
+        """The values of sparse `x`, with what is not allowed taken out."""
+        values = self.seen(change(x))
+        return values - self.laid(self.sparse(values) @ self.kept)
 
 
 def shrink(
-    matrix: Tensor, motions: Tensor, node: Tensor, layers: int = 3, rounds: int = 2, group: Optional[Tensor] = None,
-    near: Optional[Callable[[Tensor], Tensor]] = None,
+    matrix: Tensor, motions: Tensor, node: Tensor, layers: int = 4, rounds: int = 2,
+    group: Optional[Tensor] = None, near: Optional[Callable[[Tensor], Tensor]] = None, reach: Optional[int] = 2,
+    cheap: Optional[Tensor] = None,
 ) -> Shrunk:  # fmt: skip
-    """The small system for `matrix`, sparse, symmetric and positive; `node` is the node of every unknown.
+    """The small system for sparse `matrix`, found in `layers` steps and with no spread wider than `reach` groups.
 
-    Unknowns are put together by how tied they are, unless `group` says how. `near` is where there is something to learn:
-    any symmetric positive map that keeps to neighbours will do, the answer is the same in the end, and the nearer it is to
-    the inverse the fewer layers it takes. Left out, it is the inverse of each group by itself.
+    `motions` (unknowns, kinds) as for `group_motions`. `cheap` ones of the whole body (`softest`) cost no coarse unknowns:
+    the spread is only made to carry them, as it is the `motions`, which takes a `reach`. `node` and `rounds` as for `tied_groups`, whose place a `group` given takes. `near` stands for the inverse close by, any
+    symmetric positive map: the inverse of each group among its motions without a mean, unless something better is known.
+    With no `reach` every step sees a group further.
     """
     matrix = matrix.coalesce()
     at = matrix.indices()
     on = at[0] == at[1]
     if int(on.sum()) < len(node) or float(matrix.values()[on].min()) <= 0:
         raise ValueError("every unknown must cost something to move: the system is not positive")
-    members = _members(torch.unique(tied_groups(matrix, node, rounds) if group is None else group, return_inverse=True)[1])
     weight = _blocks(matrix, _members(torch.unique(node, return_inverse=True)[1]))
+    group = tied_groups(matrix, node, rounds) if group is None else torch.unique(group, return_inverse=True)[1]
+    members = _members(group)
     free = group_motions(motions, members, weight)
+    home = torch.zeros(free.shape[1], dtype=torch.long, device=node.device)
+    home[free.indices()[1]] = group[free.indices()[0]]
     if near is None:
-        inverse = _blocks(matrix, members, torch.linalg.inv)
+        push, turn = (weight @ free).coalesce(), iter(range(len(members)))
+
+        def held(block: Tensor) -> Tensor:
+            k = next(turn)
+            return held_inverse(block, push.index_select(0, members[k]).index_select(1, (home == k).nonzero()[:, 0]).to_dense())
+
+        inverse = _blocks(matrix, members, held)
         near = lambda x: inverse @ x  # noqa: E731
-    made = Shrunk(matrix, weight, free, free, free, near)
-    made.spread = made._least(free, -(matrix @ free), layers).coalesce()
+    made = Shrunk(matrix, weight, free, free, free, near, home)
+    if layers and reach is None:
+        made.spread = made._least(free, -(matrix @ free), layers, together=True).coalesce()
+    elif layers:
+        whole = motions if cheap is None else torch.cat([motions, cheap], 1)
+        left, size, turn = torch.linalg.svd(made.mean(whole), full_matrices=False)
+        true = size > FLAT * size[0]
+        kept, mix = left[:, true], turn[true].T / size[true]
+        bent = made.within(whole) @ mix  # as the motions themselves bend; then as they would if only their means were held
+        bent = made._least(bent, -(matrix @ (free @ kept + bent)), 2 * layers)
+        allowed = _Within(made, group, kept, reach)
+        x = allowed.laid(bent)
+        step = size = first = None
+        for _ in range(layers):
+            left = allowed(-(matrix @ (free + allowed.sparse(x))), made.without)
+            new = allowed(near(allowed.sparse(left)), made.within)
+            size, last = (left * new).sum(), size
+            first = size if first is None else first
+            if not float(size) > DONE**2 * float(first):
+                break
+            step = new if step is None else new + size / last * step
+            x = x + size / (step * allowed.seen(matrix @ allowed.sparse(step))).sum() * step
+        made.spread = (free + allowed.sparse(x)).coalesce()
     small = (made.spread.t() @ (matrix @ made.spread)).to_dense()
     made.small = 0.5 * (small + small.T)
     return made
 
 
-def softest(matrix: Tensor, motions: Tensor, node: Tensor, count: int = 1, rounds: int = 6, seed: int = 0) -> Tensor:
-    """The `count` cheapest motions of the whole body, near enough, (unknowns, count), to go beside `motions`.
+def softest(matrix: Tensor, motions: Tensor, node: Tensor, count: int = 2, rounds: int = 6, seed: int = 0) -> Tensor:
+    """The `count` cheapest motions of the whole body, near enough, (unknowns, count): what `shrink` takes for `cheap`.
 
     The small system has to be right to within the cheapest motion's cost, or it misses what the body mostly does. Near
-    buckling, or drifting almost freely, that cost is next to nothing; carried by the coarse unknowns, it is exact.
+    buckling, or drifting almost freely, that cost is next to nothing; carried by the spread, it is right. Two, since what
+    bends one way as a rule bends the other as easily.
     """
     rng = torch.Generator().manual_seed(seed)
     ways = torch.randn(len(node), count, dtype=matrix.dtype, generator=rng).to(matrix.device)
@@ -206,3 +355,41 @@ def softest(matrix: Tensor, motions: Tensor, node: Tensor, count: int = 1, round
             found = found + first.answer(asked - matrix @ found, 3)[1]
         ways = torch.linalg.qr(found)[0]
     return ways
+
+
+@dataclass
+class Ladder:
+    """A system shrunk over and over, each small one by the same rule: shrinking twice is shrinking once."""
+
+    steps: list[Shrunk]
+
+    def answer(self, force: Tensor, layers: int = 3) -> tuple[Tensor, Tensor]:
+        """`(answer at the top, fine answer)` to forces (unknowns, forces)."""
+        forces = [force]
+        for step in self.steps:
+            forces.append(step.spread.t() @ forces[-1])
+        top = found = torch.linalg.solve(self.steps[-1].small, forces[-1])
+        for step, asked in zip(reversed(self.steps), reversed(forces[:-1])):
+            fine = step.spread @ found
+            found = fine + step._least(torch.zeros_like(asked), asked - step.matrix @ fine, layers)
+        return top, found
+
+    def mean(self, u: Tensor) -> Tensor:
+        for step in self.steps:
+            u = step.mean(u)
+        return u
+
+
+def ladder(
+    matrix: Tensor, motions: Tensor, node: Tensor, layers: int = 4, rounds: int = 2, most: int = 48, cheap: Optional[Tensor] = None
+) -> Ladder:
+    """Shrink until no more than `most` unknowns are left, or nothing more is to be put together."""
+    steps: list[Shrunk] = []
+    while len(node) > most or not steps:
+        made = shrink(matrix, motions, node, layers, rounds, cheap=cheap)
+        steps.append(made)
+        if len(made.small) > 0.8 * len(node):
+            break
+        matrix, motions, node = made.small.to_sparse_coo(), made.mean(motions), made.home
+        cheap = None if cheap is None else made.mean(cheap)
+    return Ladder(steps)

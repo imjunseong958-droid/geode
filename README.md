@@ -50,9 +50,13 @@ Every run writes its weights (`.kmdl`, version `0005`; Industrial Kerf turns tha
 - **Speed at equal error**, against the best of theory on finer meshes and the fine mesh itself.
 - **What it asks of a GPU**: waits (50, 90 and 99 of 100), throughput up to the memory's limit, joules a body, load second by second with clock and heat, the kernels a step goes to, and what a second GPU adds.
 
-On Kaggle, [notebooks/geode0005_research_kaggle.ipynb](notebooks/geode0005_research_kaggle.ipynb) runs Research on `GPU T4 x2`: it simulates, teaches, tests and draws the charts.
+**Every field.** The maker above knows blocks of solid only. The rule that takes `0005` to what `0004` solves (cloth, shells, rods, rigid bodies, fluids, plastic flow, sound, light), and to what a flow carries, is derived in [docs/geode0005_theory.md](docs/geode0005_theory.md) and written in `geode/coarse/shrink.py`. With half the unknowns and nothing learned its answers are within 1% on all 20 benchmark scenes after four steps; a very soft rod can need more. Turbulence is still `0004`'s.
 
-**Beyond solids.** The maker above knows blocks of solid only. The rule that takes `0005` to everything `0004` covers (cloth, rods, rigid bodies, fluids, plastic flow, sound, light) is derived in [docs/geode0005_theory.md](docs/geode0005_theory.md) and holds on all its benchmark scenes; `geode/coarse/shrink.py` is that rule, and teaching on it comes next.
+```bash
+python -m geode.coarse.school --edition research     # teach 21 fields at once, test, and say whether it pays
+```
+
+What a network can add to the rule is about one step in three, and on a processor it takes longer than that step; the report puts the two side by side with the times measured. On Kaggle, [notebooks/geode0005_research_kaggle.ipynb](notebooks/geode0005_research_kaggle.ipynb) runs this on `GPU T4 x2`.
 
 `0005` stands beside `0004`, which is still what Industrial Kerf reads; `GEODE_MODEL_GENERATION` moves when `0005` replaces it.
 
