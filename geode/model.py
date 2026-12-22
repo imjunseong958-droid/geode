@@ -2762,12 +2762,12 @@ class GeodeSolver(nn.Module):
                     limit_desc_b / g_dm_b.clamp_min(1e-18),
                     torch.ones_like(g_dm_b),
                 )
-                pg_norm_b = torch.sqrt(pg_sq_b.clamp_min(0.0))
-                dm_norm_b = torch.sqrt(dm_sq_b.clamp_min(0.0))
+                pg_norm_b = torch.sqrt(pg_sq_b.clamp_min(1e-30))
+                dm_norm_b = torch.sqrt(dm_sq_b.clamp_min(1e-30))
                 limit_norm_b = eta * pg_norm_b
                 scale_norm_b = torch.where(
                     dm_norm_b > limit_norm_b,
-                    limit_norm_b / dm_norm_b.clamp_min(1e-18),
+                    limit_norm_b / dm_norm_b.clamp_min(1e-15),
                     torch.ones_like(dm_norm_b),
                 )
                 scale_b = torch.minimum(scale_desc_b, scale_norm_b)
@@ -2779,11 +2779,11 @@ class GeodeSolver(nn.Module):
                 scale_desc = torch.where(
                     g_dm > limit_desc, limit_desc / g_dm.clamp_min(1e-18), g_dm.new_ones(())
                 )
-                pg_norm = torch.sqrt((p_g * p_g).sum().clamp_min(0.0))
-                dm_norm = torch.sqrt((d_mom * d_mom).sum().clamp_min(0.0))
+                pg_norm = torch.sqrt((p_g * p_g).sum().clamp_min(1e-30))
+                dm_norm = torch.sqrt((d_mom * d_mom).sum().clamp_min(1e-30))
                 limit_norm = eta * pg_norm
                 scale_norm = torch.where(
-                    dm_norm > limit_norm, limit_norm / dm_norm.clamp_min(1e-18), dm_norm.new_ones(())
+                    dm_norm > limit_norm, limit_norm / dm_norm.clamp_min(1e-15), dm_norm.new_ones(())
                 )
                 scale = torch.minimum(scale_desc, scale_norm)
                 d_mom = d_mom * scale
