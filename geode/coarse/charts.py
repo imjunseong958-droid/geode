@@ -147,7 +147,8 @@ def accuracy(reports: dict[str, dict], path: str | Path, growth: list[dict] | No
             rows = sorted((g["parameters"], 100 * g["median"]) for g in growth if g["taught"] == count)
             a.plot(*zip(*rows), "o-", color=shade, label=f"taught on {count:,} bodies")
         a.set(title="Growth: error by size and by how much is taught", xlabel="parameters", ylabel="% of the true motion")
-        a.margins(0.08, 0.15)
+        a.margins(0.08)
+        a.set_ylim(0, 130 * max(g["median"] for g in growth))
         _plain_logs(a, "x")
         a.legend()
     else:

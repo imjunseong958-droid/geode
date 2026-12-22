@@ -7,7 +7,54 @@ GEODE `0004` is an ultra-compact ($\le 64\text{ KB}$ FP16), structurally SPD, re
 - **`GEODE`**: one unified multiscale `.kmdl` capsule (revision `0004`) covering all coupled global solves and subgrid closures — cloth, volumetric Neo-Hookean FEM, 3D bending bars, Kirchhoff–Love bending shells, 1D Cosserat rods, native 6-DOF $SE(3)$ rigid/fracture equilibrium, two-way Dirac ports, implicit SPH fluid+buoyancy, Grade-0 $8^3$ coarse-brick fluids (rubble cut-cells + 1000:1 curved multiphase + CSF), implicit MPM Drucker-Prager / $J_2$ elasto-plasticity, monolithic added-mass FSI & RHD $P_1$/VEF saddle-point Schur solves, anisotropic Variable-Eddington volumetric RC-DSA & curved-mesh subsurface scattering (`EDGE_RADIATIVE_ANISO`), 4D vibro-acoustics & multi-room acoustic diffusion (`EDGE_ACOUSTIC_FLUX`), and coarse-grained 3D Metriplectic turbulence + non-exponential Gamma optical clumping closure (`clumping_beta`).
 - **Model-Centric Policy**: `geode` is the architectural source of truth — Industrial Kerf (`kerf-geode` / `kerf-kmdl` / `kerf-sim`) adapts forward via `geode/spec.py` + `geode/export_rust_mirror.py` whenever GEODE increments to a new 4-digit revision.
 
-## Core Design (Tracks 1–23)
+## GEODE 0005 — in research
+
+`0004` learned to solve a given system sooner. `0005` ([geode/coarse](geode/coarse)) learns **which smaller system to solve instead**: it reads what a body is made of, once, and writes the energy its coarse cells should carry, so that a coarse mesh moves as the fine one would.
+
+- **What it writes is an energy.** Forces and stiffness are its exact derivatives, turning a body costs nothing, every cell is stable at rest whatever was learned, and gradients pass through a settled shape by one linear solve.
+- **It is not run while the body moves.** A larger model costs a simulation nothing per step.
+- **It learns from fine simulations only.** No target is a formula.
+- **One code** for the plane and for space, at rest and in motion.
+
+There are two editions, alike in everything but size and the amount they learn from:
+
+| Edition | For | Parameters (3D) | Taught on |
+|---|---|---:|---:|
+| **Research** | trying ideas and drawing benchmarks, small and quick | `56,808` | 1,024 bodies |
+| **Scaled** | the same thing grown, to be used | `3,944,968` | 16,384 bodies |
+
+First figures of **Research** in 3D, taught on 608 bodies for 1,500 steps on one CPU core (21 minutes, after some 25 on four cores to simulate the bodies). `theory` is classical homogenisation on the same 64 cells; the truth has 4,096. Errors are medians over bodies never seen, in % of the true motion.
+
+| | theory | Research |
+|---|---:|---:|
+| bodies like those taught (32) | 18.5 | **10.1** |
+| stiffer contrasts (16) | 55.2 | **40.1** |
+| harder pushed (16) | 21.5 | **13.6** |
+| finer grain (16) | 13.8 | **5.3** |
+| twice as large (6) | 9.5 | **3.9** |
+| plain materials (16) | 7.2 | **2.0** |
+| motion, let go from rest (8) | 23.0 | **12.8** |
+| derivative by the forces (8) | 20.9 | **9.0** |
+| forces found for a shape asked for (8) | 18.5 | **7.9** |
+
+At equal error, the best of theory on finer meshes and the fine mesh itself takes 6.2 times as long for an answer, 2.7 times if what each body costs once is counted. A second seed comes to 9.5 where this one comes to 10.1. Known limits: the worst bodies are no better than in theory (67% against 61%), an answer changes by 4% when the same body is laid another way on the mesh, and bodies are boxes held by one face, without contact. **Scaled** has not been taught yet and its size is provisional: in single runs, eight times the parameters did not help on 608 bodies (12.7 against 11.9 after 1,000 steps), while going from 160 bodies to 608 did a little (13.1 to 11.9). No figure here comes from a GPU.
+
+```bash
+python -m geode.coarse --edition research            # simulate, teach, test and report, on every GPU there is
+python -m geode.coarse --edition research --dim 2    # the same in the plane, much quicker
+```
+
+Every run writes its weights, a report (`.json`, `.md`) and two pages of charts:
+
+- **What comes out right**: the settled shape on six kinds of body with 95% ranges, the worst point, the outer surface, the work done, long and short waves; motion step by step; derivatives by the forces; aiming at a shape; the same body turned.
+- **Speed at equal error**, against the best of theory on finer meshes and the fine mesh itself.
+- **What it asks of a GPU**: waits (50, 90 and 99 of 100), throughput up to the memory's limit, joules a body, load second by second with clock and heat, the kernels a step goes to, and what a second GPU adds.
+
+On Kaggle, [notebooks/geode0005_kaggle.ipynb](notebooks/geode0005_kaggle.ipynb) runs both editions on `GPU T4 x2`, draws them side by side, and measures how the error falls with size and with data.
+
+`0005` stands beside `0004`, which is still what Industrial Kerf reads; `GEODE_MODEL_GENERATION` moves when `0005` replaces it.
+
+## Core Design of `0004` (Tracks 1–23)
 
 1. **6-DOF Rigid-Body Near-Nullspace SA-AMG (Track 1)**: Coarse aggregates ($l \ge 1$) carry dimensionless translation + scaled-rotation stalks $B_i = [I_3, -\frac{1}{L_c}[p_i - p_c]_\times]$ with exact adjoint transfers $(R_l, R_l^\top)$ and anisotropy-immune kinematic Gram projectors $G_C = \sum_{i \in C} B_i^\top P_{\text{act},f}[i] B_i$.
 2. **Parity-Graded $O(3)/\mathrm{Cl}_{3,0}$ True Cellular Sheaf (Track 2)** + **Anderson–Duffin Anisotropic Edge-Tensor Sheaf (Track 11)**: Replaces scalar edge weights with the $O(d)$-equivariant Anderson–Duffin matrix parallel sum $\tilde{W}_e = W_{\text{raw},e} : \bar{C}_e^+$ (degree-weighted stiffness-only compliance) and exact congruence sandwich $\hat{W}_e^{1/2} M_e(\theta) \hat{W}_e^{1/2}$, preventing $10^5\times$ membrane-to-bending spectral collapse while unconditionally guaranteeing $0 \preceq \hat{A}_l(\theta) \preceq 2 P_{\text{act},l}$ and $\ker(\delta) = \mathfrak{se}(3)$.
@@ -16,7 +63,7 @@ GEODE `0004` is an ultra-compact ($\le 64\text{ KB}$ FP16), structurally SPD, re
 5. **Grade-0 Scalar Fields & Cross-Grade FSI (Track 6)**, **Native Level-0 Steiner 6-DOF $SE(3)$ Gauge & `w_rot` (Track 7)**, **Adaptive RG Depth & Vectorized GPU Aggregation (Track 8)**, **Shared-Weight 2-Block SPD Saddle-Point Schur Preconditioner & Variable-Metric PDHG (Track 9)**, and **Metriplectic `(L, M, e_sgs)` Wave-Packet SGS Closure with WKB `k_wave` alignment (Track 10)**.
 6. **Unified Radiative, Subsurface & Acoustic Transport + Optical Clumping (Tracks 16, 18, 19, 20, 23 in `0003`)**: Adds canonical `EDGE_RADIATIVE_ANISO = 7` (anisotropic Variable Eddington Factor volumetric RC-DSA, curved-mesh SSS, and Grade-1 polar $P_1$/VEF RHD flux blocks) and `EDGE_ACOUSTIC_FLUX = 8` (coupled multi-room acoustic energy diffusion across doors/apertures), expanding `GEODE_EDGE_SCALARS` to `17` while preserving exact improper $O(3)$ invariance/equivariance; extends the Metriplectic SGS head to 4 channels (`GEODE_SGS_OUT_CHANNELS = 4`) to emit bounded non-exponential Gamma clumping $\beta \in [0, 2]$ with exact Beer–Lambert laminar limit ($e_{\text{sgs}} = 0 \Rightarrow \beta = 0$).
 
-## Model Family
+## Model Family of `0004`
 
 | Tier | Config `(H_node, H_edge, d_mem, Adaptive RG)` | Parameters | FP16 Size | `.kmdl` Storage Buffers |
 |---|---|---:|---:|---:|
