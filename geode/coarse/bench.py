@@ -26,7 +26,7 @@ from geode.coarse.classical import block_stiffness, classical_energy, plain_part
 from geode.coarse.elements import BoxMesh, Energy
 from geode.coarse.gauge import Gauge
 from geode.coarse.maker import COARSE_GENERATION, CoarseConfig, CoarseMaker
-from geode.coarse.measure import apart, clock, coarse_energies, settle, solve_dtype, spread, statics, steps_for
+from geode.coarse.measure import DENSE_UP_TO, apart, clock, coarse_energies, settle, solve_dtype, spread, statics, steps_for
 from geode.coarse.solve import CycleSteps, DenseSteps, Nested, equilibrium, factor_of
 from geode.coarse.train import TrainConfig, learn
 from geode.coarse.truth import FAMILIES, Bodies, FineBody, all_turns, gather_bodies, held_by_one_face, march, simulate
@@ -47,42 +47,47 @@ def _timed(work: Callable, device: torch.device, budget: float = 2.0) -> tuple[o
     return out, sorted(times)[len(times) // 2]
 
 
-def seconds_at(rows: list[tuple[float, float]], error: float) -> Optional[float]:
-    """How long the best of the others, `(seconds, error)` each, take to come to `error`: straight lines between them on
-    a log scale. None if none of them gets there."""
-    best = []
-    for seconds, e in sorted(rows):
+def seconds_at(ladder: list[tuple[float, float]], others: list[tuple[float, float]], error: float) -> Optional[float]:
+    """The least time, of `(seconds, error)` pairs, in which `error` can be had. The `ladder` is one way on finer and finer
+    meshes: any mesh between two of them could be taken, so a straight line on a log scale joins them. The `others` are
+    taken as they are. None if nothing gets there."""
+    there, best = [s for s, e in others if e <= error], []
+    for seconds, e in sorted(ladder):
         if not best or e < best[-1][1]:
-            best.append((seconds, max(e, 1e-6)))
+            best.append((seconds, max(e, 1e-3)))
     for k, (seconds, e) in enumerate(best):
         if e <= error:
-            if k == 0:
-                return seconds
-            before, was = best[k - 1]
-            part = math.log(was / max(error, 1e-6)) / math.log(was / e)
-            return math.exp(math.log(before) + part * math.log(seconds / before))
-    return None
+            before, was = best[max(0, k - 1)]
+            part = math.log(was / error) / math.log(was / e) if k else 1.0
+            there.append(math.exp(math.log(before) + part * math.log(seconds / before)))
+            break
+    return min(there, default=None)
 
 
 def worth(maker: CoarseMaker, bodies: Bodies, fine: FineBody) -> dict:
-    """`theory/k` is theory with k fine cells to each of its own along every axis, `fine, n steps` the fine mesh left after n
-    of Newton's steps; `solve` is one answer, `once` what each body costs before its first."""
+    """`theory/k` is theory with k fine cells to each of its own along every axis. `fine, n steps` starts the fine mesh at
+    theory's coarse answer and leaves it after n of Newton's steps. Each is solved in the quicker of the ways there are.
+    `solve` is one answer, `once` what a body costs before its first, both in seconds a body."""
     at, mesh, count = fine.nested, fine.nested.fine, len(bodies)
     device, mean = bodies.young.device, bodies.mean.flatten(1)
-    young, poisson = bodies.young.double(), bodies.poisson.double()
+    young, poisson, inner = bodies.young.double(), bodies.poisson.double(), solve_dtype(device)
     rows: dict = {}
 
-    def add(name: str, on: Nested | None, energy: Energy, once: float, most: int = 50) -> None:
-        if on is None:
-            grid, solve = mesh, lambda: equilibrium(mesh, energy, fine.load, fine.free, whole, tol=1e-4, most=most)
-        else:
-            grid, free, load = on.coarse, _free(on.coarse, count), on.restrict(fine.load)
-            steps = steps_for(grid, free)
-            solve = lambda: equilibrium(grid, energy, load, free, steps, tol=1e-4)  # noqa: E731
-        found, seconds = _timed(solve, device)
-        error = apart(at.read(found.u if on is None else on.prolong(found.u)), mean)
-        rows[name] = spread(torch.where(found.ok | (most < 50), error, torch.ones_like(error)))
-        rows[name] |= {"cells": grid.cells, "solve": seconds / count, "once": once / count}
+    def note(name: str, u: Tensor, ok: Tensor, cells: int, solve: float, once: float) -> None:
+        error = apart(at.read(u), mean)
+        rows[name] = spread(torch.where(ok, error, torch.ones_like(error))) | {"cells": cells, "solve": solve / count, "once": once / count}
+
+    def coarse(name: str, on: Nested, energy: Energy, once: float) -> tuple[Tensor, float]:
+        grid, free, load, tried = on.coarse, _free(on.coarse, count), on.restrict(fine.load), []
+        ways = [DenseSteps(grid, free, inner)] if grid.dofs <= DENSE_UP_TO else []
+        if all(n % 2 == 0 for n in grid.shape):
+            ways.append(CycleSteps(Nested(grid, 2), free, inner))
+        for way in ways or [steps_for(grid, free)]:
+            tried.append(_timed(lambda: equilibrium(grid, energy, load, free, way, tol=1e-4), device))  # noqa: B023
+        found, seconds = min(tried, key=lambda t: (-int(t[0].ok.sum()), t[1]))
+        u = on.prolong(found.u)
+        note(name, u, found.ok, grid.cells, seconds, once)
+        return u, seconds
 
     def theory(on: Nested) -> tuple[Tensor, Tensor, Energy]:
         stiffness = block_stiffness(young, poisson, on)
@@ -93,21 +98,27 @@ def worth(maker: CoarseMaker, bodies: Bodies, fine: FineBody) -> dict:
         with torch.no_grad():
             return maker(bodies.young, bodies.poisson, *theory(at)[:2])
 
-    whole = CycleSteps(at, fine.free, solve_dtype(device))
-    add("geode", at, *_timed(read, device))
-    size = at.block
+    coarse("geode", at, *_timed(read, device))
+    (_, _, energy), once = _timed(lambda: theory(at), device)
+    start, began = coarse(f"theory/{at.block}", at, energy, once)
+    ladder, size = [f"theory/{at.block}", "fine"], at.block // 2
     while size >= 2:
         on = Nested(mesh, size)
-        (_, _, energy), once = _timed(lambda: theory(on), device)  # noqa: B023
-        add(f"theory/{size}", on, energy, once)
+        (_, _, energy), more = _timed(lambda: theory(on), device)  # noqa: B023
+        coarse(f"theory/{size}", on, energy, more)
+        ladder.append(f"theory/{size}")
         size //= 2
-    for most in (1, 2, 50):
-        add({1: "fine, 1 step", 2: "fine, 2 steps"}.get(most, "fine"), None, fine.energy, 0.0, most)
-    own, others = rows["geode"], {k: v for k, v in rows.items() if k != "geode"}
+    way = CycleSteps(at, fine.free, inner)
+    for name, most in (("fine, 1 step", 1), ("fine, 2 steps", 2), ("fine", 50)):
+        go = lambda: equilibrium(mesh, fine.energy, fine.load, fine.free, way, start=start, tol=1e-4, most=most)  # noqa: B023, E731
+        found, seconds = _timed(go, device)
+        note(name, found.u, found.ok | (most < 50), mesh.cells, began + seconds, once)
     out = {"rows": rows}
     for name, cost in (("sooner", lambda r: r["solve"]), ("sooner_with_once", lambda r: r["solve"] + r["once"])):
-        there = seconds_at([(cost(r), r["median"]) for r in others.values()], own["median"])
-        out[name] = None if there is None else there / cost(own)
+        pairs = {k: (cost(r), r["median"]) for k, r in rows.items()}
+        own, error = pairs.pop("geode")
+        there = seconds_at([pairs[k] for k in ladder], [pairs[k] for k in pairs if k not in ladder], error)
+        out[name] = None if there is None else there / own
     return out
 
 

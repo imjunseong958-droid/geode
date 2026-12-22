@@ -326,9 +326,10 @@ def test_the_range_of_a_median_narrows_with_more_bodies():
 
 
 def test_speed_is_compared_at_equal_error_with_the_best_of_the_others():
-    others = [(1.0, 0.1), (100.0, 0.001), (5.0, 0.5)]  # the last is slower than the first and worse, so of no account
-    assert seconds_at(others, 0.01) == pytest.approx(10.0)
-    assert seconds_at(others, 0.2) == 1.0 and seconds_at(others, 0.0001) is None
+    ladder = [(1.0, 0.1), (100.0, 0.001), (5.0, 0.5)]  # the last is slower than the first and worse, so of no account
+    assert seconds_at(ladder, [], 0.01) == pytest.approx(10.0) and seconds_at(ladder, [], 0.2) == pytest.approx(1.0)
+    assert seconds_at(ladder, [(3.0, 0.009), (2.0, 0.02)], 0.01) == 3.0
+    assert seconds_at(ladder[:1], [(2.0, 0.02)], 0.01) is None
 
 
 @pytest.fixture(scope="module")
@@ -350,7 +351,7 @@ def test_the_whole_bench_runs_and_reads_as_a_table(report):
     rows = bench["worth"]["rows"]
     assert {"geode", "theory/4", "theory/2", "fine, 1 step", "fine, 2 steps", "fine"} == set(rows)
     assert rows["fine"]["median"] < 1e-3 < rows["theory/2"]["median"] < rows["theory/4"]["median"]
-    assert rows["fine"]["median"] < rows["fine, 1 step"]["median"]
+    assert rows["fine"]["median"] <= rows["fine, 2 steps"]["median"] < rows["fine, 1 step"]["median"]
     for name in ("motion", "aim", "slopes"):
         assert 0 < bench[name]["theory"]["median"] < 1
     assert bench["slopes"]["theory"]["aligned"] > 0.9
