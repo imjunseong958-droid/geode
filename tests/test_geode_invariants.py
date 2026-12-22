@@ -2597,10 +2597,8 @@ def test_supergraph_split_3dof_rigid_whitening_and_scene_cache_invalidation():
     assert bool((lm_after > 0.5).all().item()), "Stale _node_idx_cache after in-place free_mask mutation"
 
 
-def test_all_presets_kmdl_export_and_kaggle_notebook_contract(tmp_path: Path):
-    """Verify Nano/SPD-Core/Core/Pro .kmdl FP16 capsules and Kaggle suite notebook syntax & Pro hyper contract."""
-    import ast
-    import json
+def test_all_presets_kmdl_export(tmp_path: Path):
+    """Verify Nano/SPD-Core/Core/Pro .kmdl FP16 capsules and their hyper contract."""
     from geode.spec import GEODE_MODEL_VERSION
 
     for model_id, cfg in (
@@ -2628,17 +2626,6 @@ def test_all_presets_kmdl_export_and_kaggle_notebook_contract(tmp_path: Path):
             float(cfg.num_levels),
         ]
         assert tensors["geode_hyper"][:4].tolist() == expected_h4
-
-    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "geode_kaggle_suite.ipynb"
-    if nb_path.exists():
-        nb = json.loads(nb_path.read_text(encoding="utf-8"))
-        code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
-        assert len(code_cells) >= 6
-        for cell in code_cells:
-            src = "".join(cell.get("source", []))
-            ast.parse(src)
-        export_src = "".join(code_cells[-1].get("source", []))
-        assert "[96.0, 32.0, 16.0, 3.0]" not in export_src, "Stale GeodeConfig.pro() num_levels=3.0 in Cell 6"
 
 
 def test_safe_optimizer_step_and_kmdl_corruption_guards(tmp_path: Path):
@@ -2692,12 +2679,8 @@ def test_kaggle_t4_fast_jacobi_sync_free_rollout_and_signature_batching():
        planes, spheres, rigid-rigid stacks, and fluid-rigid scenes.
     3. Signature-stratified pool sampling fuses multi-domain batches into fewer Super-Graph buckets
        and caches `hierarchy_batch_signature` on `AmgHierarchy`.
-    4. `notebooks/geode_kaggle_suite.ipynb` defaults `USE_COMPILE` off on Kaggle T4 x2 (opt-in via
-       `GEODE_COMPILE=1`) so dual-GPU Inductor compilation never stalls GPUs at 0%.
     """
-    import json
     import random
-    from pathlib import Path
 
     from geode.physics import (
         make_coupled_multiphysics_scene,
@@ -2760,15 +2743,6 @@ def test_kaggle_t4_fast_jacobi_sync_free_rollout_and_signature_batching():
     assert sum(strat_buckets) < sum(rand_buckets)
     for entry in pool:
         assert entry.hierarchy._cached_batch_signature is not None
-
-    # 4. Kaggle notebook defaults USE_COMPILE off unless GEODE_COMPILE=1
-    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "geode_kaggle_suite.ipynb"
-    if nb_path.exists():
-        nb = json.loads(nb_path.read_text(encoding="utf-8"))
-        code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
-        cell3_src = "".join(code_cells[2].get("source", []))
-        assert "USE_COMPILE = DEVICE == 'cuda'" not in cell3_src
-        assert "GEODE_COMPILE" in cell3_src
 
 
 def test_fused_bilinear_operator_ebe_hessian_and_diagonal_eigh_parity():

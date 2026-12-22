@@ -10,7 +10,7 @@ import copy
 import itertools
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from torch import Tensor
@@ -119,6 +119,19 @@ def factor_of(a: Tensor, tries: int = 14) -> Tensor:
     return factor
 
 
+def solve_with(factor: Tensor, asked: Tensor) -> Tensor:
+    """Solve with the matrix whose lower Cholesky factor is given, (body, dofs, forces) at a time.
+
+    By two triangular solves, not `torch.cholesky_solve` or `cholesky_inverse`: for a batch those go to MAGMA, which the
+    builds on Kaggle hold no kernels of for a T4 ("no kernel image is available"). Triangular ones go to cuBLAS, but for
+    more than eight matrices of over 512, hence the slices.
+    """
+    if factor.shape[0] > 8 and factor.shape[-1] > 512:
+        return torch.cat([solve_with(f, a) for f, a in zip(factor.split(8), asked.expand(factor.shape[0], -1, -1).split(8))])
+    half = torch.linalg.solve_triangular(factor, asked, upper=False)
+    return torch.linalg.solve_triangular(factor.transpose(-1, -2), half, upper=True)
+
+
 class DenseSteps:
     """Newton steps by factorising the whole matrix."""
 
@@ -138,7 +151,7 @@ class DenseSteps:
     def __call__(self, cells: Tensor, over: Tensor, tol: float) -> tuple[Tensor, int]:
         size = over.norm(dim=1, keepdim=True).clamp_min(1e-300)
         factor = factor_of(self.matrix(cells.to(self.dtype)))
-        return torch.cholesky_solve((over / size).to(self.dtype)[:, :, None], factor)[:, :, 0].to(over.dtype) * size, 0
+        return solve_with(factor, (over / size).to(self.dtype)[:, :, None])[:, :, 0].to(over.dtype) * size, 0
 
 
 class CycleSteps:
@@ -157,7 +170,11 @@ class CycleSteps:
         return some
 
     def __call__(self, cells: Tensor, over: Tensor, tol: float) -> tuple[Tensor, int]:
-        mesh, d, dtype = self.nested.fine, self.nested.fine.dim, self.dtype
+        """`over` is one force a body, (body, dofs), or many at once, (body, dofs, forces)."""
+        if over.dim() == 2:
+            step, count = self(cells, over[:, :, None], tol)
+            return step[:, :, 0], count
+        mesh, d, dtype, many = self.nested.fine, self.nested.fine.dim, self.dtype, over.shape[2]
         cells, free = cells.to(dtype), self.free
         keep = free[:, mesh.cell_dofs]
         cells = cells * keep[..., :, None] * keep[..., None, :]
@@ -165,7 +182,7 @@ class CycleSteps:
         b = (over / size).to(dtype)
 
         def apply(v: Tensor) -> Tensor:
-            return mesh.scatter((cells @ v[:, mesh.cell_dofs][..., None])[..., 0])
+            return mesh.scatter(cells @ v[:, mesh.cell_dofs])
 
         corner = cells.reshape(cells.shape[:2] + (mesh.corners, d, mesh.corners, d)).diagonal(dim1=2, dim2=4)  # (b, c, d, d, corner)
         diag = torch.zeros(b.shape[0], mesh.nodes, d, d, dtype=dtype, device=b.device)
@@ -174,13 +191,17 @@ class CycleSteps:
         factor, bad = torch.linalg.cholesky_ex(diag)
         eye = torch.eye(d, dtype=dtype, device=b.device)
         size_of = diag.abs().sum((2, 3))[..., None, None]  # stands in where a node alone would rather move
-        inverse = torch.where(bad[..., None, None] > 0, eye / size_of, torch.cholesky_inverse(torch.where(bad[..., None, None] > 0, eye, factor)))
+        half = torch.linalg.solve_triangular(torch.where(bad[..., None, None] > 0, eye, factor), eye, upper=False)
+        inverse = torch.where(bad[..., None, None] > 0, eye / size_of, half.transpose(-1, -2) @ half)
 
         def scale(v: Tensor) -> Tensor:
-            return (inverse @ v.reshape(v.shape[0], -1, d, 1)).reshape(v.shape)
+            return (inverse @ v.reshape(v.shape[0], -1, d, v.shape[2])).reshape(v.shape)
 
-        v = torch.sin(torch.arange(b.shape[1], dtype=dtype, device=b.device) * 1.7 + 0.3)[None] * free
-        top = torch.ones(b.shape[0], 1, dtype=dtype, device=b.device)
+        def on_nodes(v: Tensor) -> Tensor:
+            return v.reshape(v.shape[0], -1, d * many)
+
+        v = (torch.sin(torch.arange(b.shape[1], dtype=dtype, device=b.device) * 1.7 + 0.3) * free)[:, :, None]
+        top = torch.ones(b.shape[0], 1, 1, dtype=dtype, device=b.device)
         for _ in range(10):
             w = scale(apply(v))
             top = w.norm(dim=1, keepdim=True) / v.norm(dim=1, keepdim=True).clamp_min(1e-30)
@@ -198,12 +219,13 @@ class CycleSteps:
             return z
 
         factor = factor_of(self.coarse.matrix(self.nested.gather(cells)))
-        coarse_free = self.coarse.free.to(dtype)
+        coarse_free, free = self.coarse.free.to(dtype)[:, :, None], free[:, :, None]
 
         def cycle(r: Tensor) -> Tensor:
             z = smooth(r)
-            low = torch.cholesky_solve((self.nested.restrict(r - apply(z)) * coarse_free)[:, :, None], factor)[:, :, 0]
-            z = z + self.nested.prolong(low * coarse_free) * free
+            low = self.nested.restrict(on_nodes(r - apply(z))).reshape(b.shape[0], -1, many)
+            low = solve_with(factor, low * coarse_free) * coarse_free
+            z = z + self.nested.prolong(on_nodes(low)).reshape(z.shape) * free
             return z + smooth(r - apply(z))
 
         x, r = torch.zeros_like(b), b
@@ -306,6 +328,19 @@ def equilibrium(
         stuck = stuck | ~done
 
 
+def _solver(matrix: Tensor, dtype: torch.dtype) -> tuple[Callable[[Tensor], Tensor], Tensor]:
+    """A way to solve with a positive `matrix`, (body, dofs, forces) at a time, and for which bodies it is positive."""
+    factor, bad = torch.linalg.cholesky_ex(matrix.to(dtype))
+
+    def solve(asked: Tensor) -> Tensor:
+        found = solve_with(factor, asked.to(dtype)).to(asked.dtype)
+        for _ in range(0 if dtype == torch.float64 else 3):  # what single precision lost
+            found = found + solve_with(factor, (asked - matrix @ found).to(dtype)).to(asked.dtype)
+        return found
+
+    return solve, bad == 0
+
+
 def pull_back(
     mesh: BoxMesh, energy: Energy, solved: Solved, free: Tensor, loss_slope: Tensor, dtype: torch.dtype = torch.float64
 ) -> Tensor:
@@ -315,19 +350,33 @@ def pull_back(
     method ended on; there is no need to go back through the iterations. Bodies that were not solved give nothing.
     """
     keep = free.to(loss_slope.dtype)
-    dense = DenseSteps(mesh, free)
     _, cells = mesh.force_and_stiffness(solved.u, energy.detach())
     eye = torch.eye(mesh.dofs, dtype=loss_slope.dtype, device=loss_slope.device)
-    matrix = torch.where(solved.ok[:, None, None], dense.matrix(cells), eye)
     # A shape settled at the bottom of its energy has a positive matrix; one balanced on a crest is no answer to learn from.
-    factor, bad = torch.linalg.cholesky_ex(matrix.to(dtype))
-    asked = -(loss_slope * keep)[:, :, None]
-    push = torch.cholesky_solve(asked.to(dtype), factor).to(asked.dtype)
-    for _ in range(0 if dtype == torch.float64 else 3):  # what single precision lost
-        push = push + torch.cholesky_solve((asked - matrix @ push).to(dtype), factor).to(asked.dtype)
-    push = push[:, :, 0]
-    fine = solved.ok & (bad == 0) & torch.isfinite(push).all(1)
+    solve, good = _solver(torch.where(solved.ok[:, None, None], DenseSteps(mesh, free).matrix(cells), eye), dtype)
+    push = solve(-(loss_slope * keep)[:, :, None])[:, :, 0]
+    fine = solved.ok & good & torch.isfinite(push).all(1)
     push = torch.where(fine[:, None], push, torch.zeros_like(push)).detach()
     u = solved.u.detach().requires_grad_(True)
     force = torch.autograd.grad(mesh.energy(u, energy).sum(), u, create_graph=True)[0]
     return (force * push).sum()
+
+
+def nudge(
+    mesh: BoxMesh, energy: Energy, u: Tensor, free: Tensor, pushes: Tensor, dtype: torch.dtype = torch.float64
+) -> tuple[Tensor, Tensor, Callable[[Tensor], Tensor]]:
+    """How bodies in shape `u` move under small forces, both (body, dofs, forces), for which bodies that can be said, and
+    the way back: given a loss's slope in those motions, a number whose gradient in `energy` is that of the loss."""
+    _, cells = mesh.force_and_stiffness(u, energy)
+    keep = free.to(pushes.dtype)[:, :, None]
+    solve, good = _solver(DenseSteps(mesh, free).matrix(cells.detach()), dtype)
+    moves = solve(pushes * keep)
+    good = good & torch.isfinite(moves).all(2).all(1)
+    moves = torch.where(good[:, None, None], moves, torch.zeros_like(moves)).detach()
+
+    def back(slope: Tensor) -> Tensor:
+        push = solve(-slope * keep)
+        push = torch.where(good[:, None, None], push, torch.zeros_like(push))
+        return (cells * (push[:, mesh.cell_dofs] @ moves[:, mesh.cell_dofs].transpose(-1, -2)).detach()).sum()
+
+    return moves, good, back

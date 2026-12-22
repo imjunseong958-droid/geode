@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import tempfile
 from dataclasses import fields, replace
 from pathlib import Path
 
@@ -27,7 +28,7 @@ def main() -> None:
     parser.add_argument("--test-bodies", type=int, default=64)
     parser.add_argument("--teach-only", action="store_true", help="leave the tests of what it learned for later")
     for f in fields(TrainConfig):
-        name, instead = f.name.replace("_", "-"), f"in place of the edition's own (research: {f.default})"
+        name, instead = f.name.replace("_", "-"), f"in place of the edition's own (research: {getattr(TrainConfig.of('research'), f.name)})"
         parser.add_argument(f"--{name}", type=type(f.default), default=None, help=instead)
     args = parser.parse_args()
     cfg = getattr(CoarseConfig, args.edition)(args.dim, args.block)
@@ -47,7 +48,8 @@ def main() -> None:
     speed = run_speed(maker, some, fine, train)
     del some, fine
     if torch.cuda.device_count() > 1:
-        speed["scaling"] = scaling(cfg, train, args.out)
+        with tempfile.TemporaryDirectory() as aside:  # makers taught for the clock alone are not to be kept
+            speed["scaling"] = scaling(cfg, train, Path(aside))
     report = {"bench": bench, "training": notes, "speed": speed, "gpu_training": used, "gpu_testing": gauge.report()}
     (args.out / f"{name}.json").write_text(json.dumps(report, indent=1))
     page = "\n\n".join([bench_table(bench), "#### Speed", speed_table(speed), "#### The GPUs while teaching", gauge_table(used),

@@ -27,7 +27,7 @@ from geode.coarse.elements import BoxMesh, Energy
 from geode.coarse.gauge import Gauge
 from geode.coarse.maker import COARSE_GENERATION, CoarseConfig, CoarseMaker
 from geode.coarse.measure import DENSE_UP_TO, apart, clock, coarse_energies, settle, solve_dtype, spread, statics, steps_for
-from geode.coarse.solve import CycleSteps, DenseSteps, Nested, equilibrium, factor_of
+from geode.coarse.solve import CycleSteps, DenseSteps, Nested, equilibrium, factor_of, solve_with
 from geode.coarse.train import TrainConfig, learn
 from geode.coarse.truth import FAMILIES, Bodies, FineBody, all_turns, gather_bodies, held_by_one_face, march, simulate
 
@@ -96,7 +96,7 @@ def worth(maker: CoarseMaker, bodies: Bodies, fine: FineBody) -> dict:
 
     def read() -> Energy:
         with torch.no_grad():
-            return maker(bodies.young, bodies.poisson, *theory(at)[:2])
+            return maker(bodies.young, bodies.poisson, *theory(at)[:2], bodies.free)
 
     coarse("geode", at, *_timed(read, device))
     (_, _, energy), once = _timed(lambda: theory(at), device)
@@ -182,7 +182,7 @@ def slopes(maker: CoarseMaker, bodies: Bodies, fine: FineBody) -> dict:
         u = equilibrium(coarse, energy, load, dense.free.bool(), dense, tol=1e-8).u
         start = clock(device)
         _, cells = coarse.force_and_stiffness(u, energy)
-        moves = torch.cholesky_solve(nested.restrict(kinds.T).T[None] * dense.free[:, :, None], factor_of(dense.matrix(cells)))
+        moves = solve_with(factor_of(dense.matrix(cells)), nested.restrict(kinds.T).T[None] * dense.free[:, :, None])
         seconds, moves = clock(device) - start, see @ moves
         own = (moves * (u @ see.T)[:, :, None]).sum(1)
         aligned = (own * pull).sum(1) / (own.norm(dim=1) * pull.norm(dim=1))
@@ -224,11 +224,11 @@ def aim(maker: CoarseMaker, bodies: Bodies, fine: FineBody, rng: torch.Generator
             if last is not None:  # a step that did not help is halved and tried again
                 stride = torch.where(better[:, None], stride, 0.5 * stride)
             _, cells = coarse.force_and_stiffness(found.u, energy)
-            moves = torch.cholesky_solve(small[None] * unit[:, None, None] * free[:, :, None], factor_of(dense.matrix(cells)))
+            moves = solve_with(factor_of(dense.matrix(cells)), small[None] * unit[:, None, None] * free[:, :, None])
             seen = see @ moves
             normal = seen.transpose(1, 2) @ seen
             damp = 1e-9 * normal.diagonal(dim1=1, dim2=2).mean(1)[:, None, None] * eye
-            newton = torch.cholesky_solve(seen.transpose(1, 2) @ off[:, :, None], factor_of(normal + damp))[:, :, 0]
+            newton = solve_with(factor_of(normal + damp), seen.transpose(1, 2) @ off[:, :, None])[:, :, 0]
             base = force if last is None else torch.where(better[:, None], force, last)
             stride = torch.where(better[:, None], newton, stride)
             last, best, u = base, torch.minimum(best, error), found.u

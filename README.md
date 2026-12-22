@@ -20,10 +20,10 @@ There are two editions, alike in everything but size and the amount they learn f
 
 | Edition | For | Parameters (3D) | Taught on |
 |---|---|---:|---:|
-| **Research** | trying ideas and drawing benchmarks, small and quick | `56,808` | 1,024 bodies |
-| **Scaled** | the same thing grown, to be used | `3,944,968` | 16,384 bodies |
+| **Research** | trying ideas and drawing benchmarks, small and quick | `317,040` | 1,024 bodies, and 4,096 more under small forces alone |
+| **Scaled** | the same thing grown, to be used | `3,948,424` | 16,384 bodies, and as many under small forces alone |
 
-First figures of **Research** in 3D, taught on 608 bodies for 1,500 steps on one CPU core (21 minutes, after some 25 on four cores to simulate the bodies). `theory` is classical homogenisation on the same 64 cells; the truth has 4,096. Errors are medians over bodies never seen, in % of the true motion.
+First figures of **Research** in 3D, from before it grew to this size and learned from small forces (56,808 parameters), taught on 608 bodies for 1,500 steps on one CPU core (21 minutes, after some 25 on four cores to simulate the bodies). `theory` is classical homogenisation on the same 64 cells; the truth has 4,096. Errors are medians over bodies never seen, in % of the true motion.
 
 | | theory | Research |
 |---|---:|---:|
@@ -44,13 +44,13 @@ python -m geode.coarse --edition research            # simulate, teach, test and
 python -m geode.coarse --edition research --dim 2    # the same in the plane, much quicker
 ```
 
-Every run writes its weights, a report (`.json`, `.md`) and two pages of charts:
+Every run writes its weights (`.kmdl`, version `0005`; Industrial Kerf turns that version away until it can solve with it), a report (`.json`, `.md`) and two pages of charts:
 
 - **What comes out right**: the settled shape on six kinds of body with 95% ranges, the worst point, the outer surface, the work done, long and short waves; motion step by step; derivatives by the forces; aiming at a shape; the same body turned.
 - **Speed at equal error**, against the best of theory on finer meshes and the fine mesh itself.
 - **What it asks of a GPU**: waits (50, 90 and 99 of 100), throughput up to the memory's limit, joules a body, load second by second with clock and heat, the kernels a step goes to, and what a second GPU adds.
 
-On Kaggle, [notebooks/geode0005_kaggle.ipynb](notebooks/geode0005_kaggle.ipynb) runs both editions on `GPU T4 x2`, draws them side by side, and measures how the error falls with size and with data.
+On Kaggle, [notebooks/geode0005_research_kaggle.ipynb](notebooks/geode0005_research_kaggle.ipynb) runs Research on `GPU T4 x2`: it simulates, teaches, tests and draws the charts.
 
 `0005` stands beside `0004`, which is still what Industrial Kerf reads; `GEODE_MODEL_GENERATION` moves when `0005` replaces it.
 
@@ -73,11 +73,9 @@ On Kaggle, [notebooks/geode0005_kaggle.ipynb](notebooks/geode0005_kaggle.ipynb) 
 
 ## Quick Start
 
-### 1. Kaggle Notebook (Recommended — Optimized for Free `GPU T4 x2`)
+### 1. Kaggle Notebook
 
-- **GEODE 0004 Nano Research Lab (`GPU T4 x2`)** ([notebooks/geode_kaggle_suite.ipynb](notebooks/geode_kaggle_suite.ipynb)) — fast-iteration research harness focused on **`GEODE 0004 Nano`** (`3,111` params, `6.08 KB` FP16; `Core` and `Pro` presets remain available in `geode` for later scaling). Drives both T4 GPUs jointly via **2-GPU Synchronous NCCL DDP** (`launch_ddp_training`, `B=48`/GPU × `2` GPUs × `K=12` Multi-RHS probes, `pool_size=512`, `accum_steps=2`, `defer_pool_refresh=True`, `saddle_batch_size=12`, `sgs_batch_size=32`, memory-capped CUDA EBE block-diagonal cuBLAS `bmm` HVPs up to `3N <= 1350` / `<= 640 MB`, sync-free branchless GPU aggregation, Head-1 EMA `0.985`, and rank-sharded FP64 validation) with live 2 Hz `nvidia-smi` dual-GPU telemetry; runs 2-GPU sharded **Classical Baselines vs `Nano(Init)` vs `Nano(Trained)`** benchmarks (`launch_sharded_benchmark_suite`) with learned deltas and quality gates (plus optional 2-GPU sharded 14-variant Nano ablations); and exports verified `geode_nano.kmdl` (`version='0003'`, `dtype='f16'`) + `geode_nano_manifest.json`.
-
-Import `notebooks/geode_kaggle_suite.ipynb` into Kaggle, enable **Session options → Accelerator: `GPU T4 x2`** and **Internet: `ON`**, and add a read-only GitHub PAT as **`GITHUB_TOKEN`** in **Add-ons → Secrets** (for private repo cloning and headless **Save & Run All** runs). Override `GEODE_BRANCH` or `GEODE_*` knobs (`GEODE_TOTAL_STEPS`, `GEODE_BATCH_SIZE`, `GEODE_PCG_NUM_PROBES`, `GEODE_RUN_ABLATION`, etc.) to customize runs.
+Import [notebooks/geode0005_research_kaggle.ipynb](notebooks/geode0005_research_kaggle.ipynb) into Kaggle, set **Session options → Accelerator: `GPU T4 x2`** and **Internet: `ON`**, and add a read-only GitHub PAT as **`GITHUB_TOKEN`** in **Add-ons → Secrets**.
 
 ### 2. Local Verification
 

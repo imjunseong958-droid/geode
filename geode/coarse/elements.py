@@ -170,9 +170,10 @@ class BoxMesh:
         return force, (half @ flat).reshape(u.shape[0], self.cells, size, size)
 
     def scatter(self, cell_values: Tensor) -> Tensor:
-        """Add up what each cell says of its dofs."""
-        out = torch.zeros(cell_values.shape[0], self.dofs, dtype=cell_values.dtype, device=cell_values.device)
-        return out.index_add_(1, self._at, cell_values.reshape(cell_values.shape[0], -1))
+        """Add up what each cell says of its dofs, (body, cell, dofs of a cell) and any one axis more."""
+        body, tail = cell_values.shape[0], cell_values.shape[3:]
+        out = torch.zeros((body, self.dofs) + tail, dtype=cell_values.dtype, device=cell_values.device)
+        return out.index_add_(1, self._at, cell_values.reshape((body, -1) + tail))
 
     def assemble(self, cell_matrices: Tensor) -> Tensor:
         """The whole matrix, dense: for coarse meshes only."""

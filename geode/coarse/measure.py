@@ -79,7 +79,7 @@ def aspects(found: Tensor, true: Tensor, load: Tensor) -> dict[str, Tensor]:
 
 def coarse_energies(maker: CoarseMaker, bodies: Bodies) -> dict[str, Energy]:
     with torch.no_grad():
-        made = maker(bodies.young, bodies.poisson, *bodies.by_cell())
+        made = maker(*bodies.known())
     return {"theory": classical_energy(*bodies.by_cell(), bodies.dim), "geode": made}
 
 
