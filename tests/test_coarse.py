@@ -16,7 +16,7 @@ from geode.coarse.classical import block_stiffness, classical_energy, plain_part
 from geode.coarse.elements import BoxMesh, Energy, isotropic, strain_pairs
 from geode.coarse.gauge import Gauge, gauge_table, merge_reports, read_line
 from geode.coarse.maker import CoarseConfig, CoarseMaker, load_maker, save_maker
-from geode.coarse.solve import CycleSteps, DenseSteps, Nested, equilibrium, pull_back
+from geode.coarse.solve import CycleSteps, DenseSteps, Inertia, Nested, equilibrium, pull_back
 from geode.coarse.train import TrainConfig, fit_to_hours, learn, run
 from geode.coarse.truth import FAMILIES, Bodies, all_turns, gather_bodies, held_by_one_face, simulate
 
@@ -79,6 +79,25 @@ def test_the_cycle_and_the_factorisation_find_the_same_shape(cells):
         cycle = equilibrium(mesh, e, load, free, CycleSteps(Nested(mesh, 4), free, dtype), tol=1e-9)
         assert bool(cycle.ok.all())
         assert torch.allclose(cycle.u, dense.u, atol=1e-7 * float(dense.u.abs().max()))
+
+
+def test_bodies_settle_together_as_they_would_alone():
+    mesh = BoxMesh((8, 8), 0.125)
+    nested, young = Nested(mesh, 2), torch.ones(4, 8, 8, dtype=torch.float64)
+    young[:, ::2] = torch.tensor([1.0, 3.0, 30.0, 300.0], dtype=torch.float64)[:, None, None]
+    e, free = isotropic(young, torch.full_like(young, 0.3)), _held(mesh, 4)
+    size = torch.tensor([1e-3, 0.02, 0.05, 0.1], dtype=torch.float64)  # the first is done soonest
+    load = size[:, None] * mesh.shares().expand(4, -1)
+    guess = 0.05 * load / mesh.shares()
+    for inertia in (None, Inertia(mesh.mass.expand(4, mesh.cells, -1, -1), guess, 0.3)):
+        for solver in (DenseSteps(mesh, free), CycleSteps(nested, free)):
+            all_at_once = equilibrium(mesh, e, load, free, solver, inertia=inertia, tol=1e-9)
+            assert bool(all_at_once.ok.all())
+            for i in range(4):
+                one = slice(i, i + 1)
+                own = None if inertia is None else Inertia(inertia.cell_mass[one], guess[one], 0.3)
+                alone = equilibrium(mesh, e.map(lambda t: t[one]), load[one], free[one], solver.only(one), inertia=own, tol=1e-9)
+                assert torch.allclose(alone.u, all_at_once.u[one], atol=1e-7 * float(alone.u.abs().max()))
 
 
 def test_a_nested_mesh_carries_motion_force_and_stiffness_alike():

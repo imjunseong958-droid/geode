@@ -6,10 +6,11 @@ under a two-level cycle, for fine ones. Either way the engine itself measures wh
 
 from __future__ import annotations
 
+import copy
 import itertools
 import math
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Optional
 
 import torch
 from torch import Tensor
@@ -124,6 +125,12 @@ class DenseSteps:
     def __init__(self, mesh: BoxMesh, free: Tensor, dtype: torch.dtype = torch.float64):
         self.mesh, self.free, self.dtype = mesh, free.double(), dtype
 
+    def only(self, at: Tensor) -> "DenseSteps":
+        """The same for some of the bodies."""
+        some = copy.copy(self)
+        some.free = self.free[at]
+        return some
+
     def matrix(self, cells: Tensor) -> Tensor:
         keep = self.free.to(cells.dtype)
         return self.mesh.assemble(cells) * keep[:, :, None] * keep[:, None, :] + torch.diag_embed(1 - keep)
@@ -143,6 +150,11 @@ class CycleSteps:
         d = nested.fine.dim
         coarse_free = free.reshape((-1,) + nested.fine.node_shape + (d,))[(slice(None),) + (slice(None, None, nested.block),) * d]
         self.coarse = DenseSteps(nested.coarse, coarse_free.reshape(free.shape[0], -1))
+
+    def only(self, at: Tensor) -> "CycleSteps":
+        some = copy.copy(self)
+        some.free, some.coarse = self.free[at], self.coarse.only(at)
+        return some
 
     def __call__(self, cells: Tensor, over: Tensor, tol: float) -> tuple[Tensor, int]:
         mesh, d, dtype = self.nested.fine, self.nested.fine.dim, self.dtype
@@ -221,7 +233,7 @@ def equilibrium(
     energy: Energy,
     load: Tensor,
     free: Tensor,
-    steps: Callable[[Tensor, Tensor, float], tuple[Tensor, int]],
+    steps: DenseSteps | CycleSteps,
     start: Optional[Tensor] = None,
     inertia: Optional[Inertia] = None,
     tol: float = 1e-7,
@@ -231,18 +243,19 @@ def equilibrium(
     energy, keep = energy.detach(), free.to(load.dtype)
     u = torch.zeros_like(load) if start is None else start * keep
     mass = None if inertia is None else mesh.spread(inertia.cell_mass / inertia.dt**2)
+    guess = None if inertia is None else inertia.guess
 
     def height(u: Tensor) -> Tensor:
         value = mesh.energy(u, energy) - (load * u).sum(1)
         if mass is not None:
-            off = (u - inertia.guess)[:, mesh.cell_dofs]
+            off = (u - guess)[:, mesh.cell_dofs]
             value = value + 0.5 * (off * (mass @ off[..., None])[..., 0]).sum((1, 2))
         return torch.where(torch.isfinite(value), value, torch.full_like(value, math.inf))
 
     def slope(u: Tensor, stiffness: bool) -> tuple[Tensor, Optional[Tensor]]:
         force, cells = mesh.force_and_stiffness(u, energy, stiffness)
         if mass is not None:
-            off = (u - inertia.guess)[:, mesh.cell_dofs]
+            off = (u - guess)[:, mesh.cell_dofs]
             force = force + mesh.scatter((mass @ off[..., None])[..., 0])
             cells = None if cells is None else cells + mass
         return (load - force) * keep, cells
@@ -258,23 +271,34 @@ def equilibrium(
     size = size.clamp_min(1e-300)
     count = inner = 0
     stuck = torch.zeros_like(lost)
+    # Bodies already settled leave the batch once they are half of it, so that a few slow ones do not hold up the rest.
+    who, all_u, all_left = torch.arange(u.shape[0], device=u.device), u.clone(), torch.zeros_like(at)
     while True:
         over, cells = slope(u, True)
         left = over.norm(dim=1) / size
         live = (left > tol) & ~stuck
-        if count >= most or not bool(live.any()):
-            return Solved(u, left, left <= tol, count, inner)
+        going = int(live.sum())
+        if count >= most or 2 * going <= len(who):
+            all_u[who], all_left[who] = u, left
+            if count >= most or going == 0:
+                return Solved(all_u, all_left, all_left <= tol, count, inner)
+            who, u, at, size, load, keep, stuck = (t[live] for t in (who, u, at, size, load, keep, stuck))
+            energy, steps, over, cells, left = energy.map(lambda t: t[live]), steps.only(live), over[live], cells[live], left[live]
+            mass, guess = (None, None) if mass is None else (mass[live], guess[live])
+            live = torch.ones_like(stuck)
         # A step need be no better solved than the force left over is small.
         step, used = steps(cells, over, float(left[live].max().sqrt().clamp(1e-6, 0.1)))
         count, inner = count + 1, inner + used
         down = (step * over).sum(1)
         good = live & torch.isfinite(down) & (down > 0)
+        # Under a weak load the energy is a small difference of large terms, and cannot tell gains below their rounding.
+        blur = 2 * torch.finfo(at.dtype).eps * mesh.dim * mesh.weight * energy.mu.sum((1, 2))
         stuck = stuck | (live & ~good)
         a, done = torch.ones_like(at), ~good
         for _ in range(30):
             to = u + a[:, None] * torch.where(good[:, None], step, torch.zeros_like(step))
             new = height(to)
-            took = ~done & (new <= at - 1e-4 * a * down + 1e-12 * at.abs())
+            took = ~done & (new <= at - 1e-4 * a * down + 1e-12 * at.abs() + blur)
             u, at, done = torch.where(took[:, None], to, u), torch.where(took, new, at), done | took
             if bool(done.all()):
                 break
