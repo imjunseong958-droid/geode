@@ -19,6 +19,7 @@ from geode.baselines import (
     VanillaNedoBaseline,
     benchmark_adaptive_rg_scaling,
     benchmark_linear_pcg,
+    benchmark_linear_pcg_fp64,
     benchmark_saddle_minres,
     solve_block_jacobi_vbd,
     solve_geode,
@@ -374,7 +375,9 @@ def run_benchmark_suite(
     pcg_cases = _build_pcg_cases(device=device, scale=scale)
     pcg_table: dict[str, dict] = {}
     for pname, (psc, pst) in pcg_cases:
-        pcg_table[pname] = benchmark_linear_pcg(geode_solver, psc, pst, max_iters=pcg_max, tol=pcg_tol)
+        pcg_table[pname] = benchmark_linear_pcg(
+            geode_solver, psc, pst, max_iters=pcg_max, tol=pcg_tol, baseline_max_iters=4 * pcg_max
+        )
 
     # Track 9/20: Monolithic Added-Mass FSI + RHD P1/VEF Saddle-Point MINRES Table
     sad_n = 6 if scale == "paper" else 4
@@ -385,18 +388,25 @@ def run_benchmark_suite(
         prob = make_monolithic_fsi_saddle_scene(
             nx=sad_n, ny=sad_n, nz=sad_n, plate_n=3, rho_fluid=ratio, rho_solid=1.0, device=device
         )
-        saddle_table[label] = benchmark_saddle_minres(geode_solver, prob, max_iters=sad_max, tol=sad_tol)
+        saddle_table[label] = benchmark_saddle_minres(
+            geode_solver, prob, max_iters=sad_max, tol=sad_tol, baseline_max_iters=4 * sad_max
+        )
     rhd_prob = make_rhd_p1_vef_saddle_scene(
         nx=sad_n, ny=sad_n, nz=sad_n, optical_contrast=1.0e4, albedo=0.99, device=device
     )
     saddle_table["Saddle_RHD_P1_VEF_1e4"] = benchmark_saddle_minres(
-        geode_solver, rhd_prob, max_iters=sad_max, tol=sad_tol
+        geode_solver, rhd_prob, max_iters=sad_max, tol=sad_tol, baseline_max_iters=4 * sad_max
     )
 
     # Track 8: Adaptive-RG O(N) Multiscale Depth Scaling Table
     rg_grids = (8, 16, 24) if scale == "paper" else (6, 10, 14)
     rg_scaling = benchmark_adaptive_rg_scaling(
-        geode_solver, grid_sizes=rg_grids, device=device, max_iters=pcg_max, tol=pcg_tol
+        geode_solver,
+        grid_sizes=rg_grids,
+        device=device,
+        max_iters=pcg_max,
+        tol=pcg_tol,
+        baseline_max_iters=4 * pcg_max,
     )
 
     # Bench 7: Differentiability / IFT Adjoint Backward-Pass Acceleration
@@ -488,7 +498,7 @@ def _build_pcg_cases(
     device: str | torch.device = "cpu",
     scale: str = "fast",
 ) -> list[tuple[str, tuple]]:
-    """Construct the 12 canonical Linear SPD-PCG acceptance scenes (mechanics + radiative VEF + SSS + acoustic)."""
+    """Construct the 15 canonical Linear SPD-PCG acceptance scenes (mechanics + radiative VEF + SSS + acoustic)."""
     sc_het, st_het = make_cloth_scene(
         grid_n=16 if scale == "paper" else 8,
         stiffness_mu=1.0e3,
@@ -656,6 +666,19 @@ def _build_pcg_cases(
     ]
 
 
+def _gmean(values: list[float]) -> float:
+    """Geometric mean, 0.0 of nothing."""
+    return math.exp(sum(math.log(max(v, 1e-6)) for v in values) / len(values)) if values else 0.0
+
+
+def _pcg64_gmean_ratio(pcg64_table: dict[str, dict], tier: str, baseline: str) -> Optional[float]:
+    """How many times fewer FP64 iterations `tier` takes than `baseline`; None where it did not run."""
+    if not pcg64_table or any(v[baseline] is None for v in pcg64_table.values()):
+        return None
+    ratios = [v[baseline]["iters"] / max(v["models"][tier]["iters"], 1) for v in pcg64_table.values()]
+    return round(_gmean(ratios), 2)
+
+
 def _compute_multi_model_summary(
     tier_names: list[str],
     model_info: dict[str, dict],
@@ -664,8 +687,12 @@ def _compute_multi_model_summary(
     saddle_table: dict[str, dict],
     ift_report: dict,
     sgs_report: dict,
+    pcg64_table: dict[str, dict],
 ) -> tuple[dict[str, dict], dict[str, Any], dict[str, Any]]:
-    """Compute per-model aggregate metrics, Init-vs-Trained learned deltas, and automated quality gates."""
+    """Compute per-model aggregate metrics, Init-vs-Trained learned deltas, and automated quality gates.
+
+    A gate is a bool. The other entries of the gates are measurements, which nothing passes or fails.
+    """
     summary: dict[str, dict] = {}
     for t in tier_names:
         pcg_its = [max(int(v["models"][t]["geode_iters"]), 1) for v in pcg_table.values()]
@@ -681,6 +708,16 @@ def _compute_multi_model_summary(
             "pcg_gmean_vs_jacobi": (
                 round(math.exp(sum(math.log(x) for x in pcg_sp) / len(pcg_sp)), 2) if pcg_sp else 0.0
             ),
+            "pcg_gmean_time_vs_jacobi": round(
+                _gmean([float(v["models"][t]["time_speedup_vs_jacobi"]) for v in pcg_table.values()]), 3
+            ),
+            "pcg_unconverged": [p for p, v in pcg_table.items() if not v["models"][t]["geode_converged"]],
+            "pcg64_gmean_iters": round(
+                _gmean([max(v["models"][t]["iters"], 1) for v in pcg64_table.values()]), 2
+            ),
+            "pcg64_gmean_vs_jacobi": _pcg64_gmean_ratio(pcg64_table, t, "jacobi"),
+            "pcg64_gmean_vs_sa_jacobi": _pcg64_gmean_ratio(pcg64_table, t, "sa_jacobi"),
+            "pcg64_gmean_vs_sa_gs": _pcg64_gmean_ratio(pcg64_table, t, "sa_gs"),
             "saddle_gmean_iters": (
                 round(math.exp(sum(math.log(x) for x in sad_its) / len(sad_its)), 2) if sad_its else 0.0
             ),
@@ -700,6 +737,16 @@ def _compute_multi_model_summary(
             learned_deltas["pcg_gmean_reduction_pct"] = round(
                 100.0 * (s_ref["pcg_gmean_iters"] - s_new["pcg_gmean_iters"]) / s_ref["pcg_gmean_iters"], 2
             )
+        if s_ref["pcg64_gmean_iters"] > 0.0:
+            learned_deltas["pcg64_gmean_reduction_pct"] = round(
+                100.0 * (1.0 - s_new["pcg64_gmean_iters"] / s_ref["pcg64_gmean_iters"]), 2
+            )
+        grad_ref, grad_new = (
+            {r["benchmark"]: float(r["whitened_grad_norm"]) for r in rows if r["method"] == f"{t}(P-LBFGS)"}
+            for t in (t_ref, t_new)
+        )
+        learned_deltas["plbfgs_scenes_better"] = sum(g < grad_ref[name] for name, g in grad_new.items())
+        learned_deltas["plbfgs_scenes"] = len(grad_new)
         if s_ref["saddle_gmean_iters"] > 0.0:
             learned_deltas["saddle_gmean_reduction_pct"] = round(
                 100.0 * (s_ref["saddle_gmean_iters"] - s_new["saddle_gmean_iters"]) / s_ref["saddle_gmean_iters"], 2
@@ -721,6 +768,9 @@ def _compute_multi_model_summary(
         (float(v["models"][target_t].get("geode_rel_res", 0.0)) for v in pcg_table.values()),
         default=0.0,
     )
+    max_pcg_true = max(
+        (float(v["models"][target_t]["geode_true_rel_res"]) for v in pcg_table.values()), default=0.0
+    )
     max_sad_rel = max(
         (float(v["models"][target_t].get("geode_rel_res", 0.0)) for v in saddle_table.values()),
         default=0.0,
@@ -728,7 +778,10 @@ def _compute_multi_model_summary(
     quality_gates = {
         "target_tier": target_t,
         "zero_penetrations": summary[target_t]["plbfgs_total_penetrations"] == 0,
+        "pcg_all_converged": not summary[target_t]["pcg_unconverged"],
+        "pcg64_all_converged": all(v["models"][target_t]["converged"] for v in pcg64_table.values()),
         "max_pcg_rel_res": float(f"{max_pcg_rel:.3e}"),
+        "max_pcg_true_rel_res": float(f"{max_pcg_true:.3e}"),
         "max_saddle_rel_res": float(f"{max_sad_rel:.3e}"),
         "all_saddle_rel_res_le_1e4": max_sad_rel <= 1e-4,
         "ift_cosine_ge_099": (
@@ -812,9 +865,11 @@ def run_multi_model_benchmark_suite(
     # 2. Linear SPD-PCG Table (CG, Block-Jacobi, and cached_hvp computed ONCE per scene)
     pcg_tol = 1e-6 if scale == "fast" else 1e-8
     pcg_max = 120 if scale == "fast" else 250
+    base_max = 4 * pcg_max
     pcg_cases = _build_pcg_cases(device=device, scale=scale)
     pcg_order = [pname for pname, _ in pcg_cases]
     pcg_table: dict[str, dict] = {}
+    pcg64_table: dict[str, dict] = {}
     for p_idx, (pname, (psc, pst)) in enumerate(pcg_cases):
         if num_shards > 1 and (p_idx % num_shards != shard_idx):
             continue
@@ -830,29 +885,23 @@ def run_multi_model_benchmark_suite(
                 tol=pcg_tol,
                 precomputed_baselines=base_res,
                 cached_hvp=cached_hvp,
+                baseline_max_iters=base_max,
             )
             if base_res is None:
                 base_res = res
             per_tier[t] = {
-                "geode_iters": res["geode_iters"],
-                "geode_levels": res["geode_levels"],
-                "geode_build_ms": res["geode_build_ms"],
-                "geode_solve_ms": res["geode_solve_ms"],
-                "geode_res": res["geode_res"],
-                "geode_rel_res": res["geode_rel_res"],
-                "speedup_vs_jacobi": res["speedup_vs_jacobi"],
-                "speedup_vs_cg": res["speedup_vs_cg"],
+                k: v for k, v in res.items() if k.startswith(("geode_", "speedup_", "time_speedup_"))
             }
         assert base_res is not None
         pcg_table[pname] = {
-            "rhs_norm": base_res["rhs_norm"],
-            "cg_iters": base_res["cg_iters"],
-            "cg_ms": base_res["cg_ms"],
-            "cg_rel_res": base_res["cg_rel_res"],
-            "jacobi_iters": base_res["jacobi_iters"],
-            "jacobi_ms": base_res["jacobi_ms"],
-            "jacobi_rel_res": base_res["jacobi_rel_res"],
+            **{k: v for k, v in base_res.items() if k.startswith(("rhs_", "cg_", "jacobi_"))},
             "models": per_tier,
+        }
+        fp64 = benchmark_linear_pcg_fp64(models, psc, pst, tol=pcg_tol)
+        pcg64_table[pname] = {
+            "dofs": fp64["dofs"],
+            **{k: v for k, v in fp64["iters"].items() if k not in models},
+            "models": {t: fp64["iters"][t] for t in tier_names},
         }
 
     # 3. Track 9/20 Saddle-Point MINRES Table (assigned to shard 0)
@@ -893,28 +942,18 @@ def run_multi_model_benchmark_suite(
                     tol=sad_tol,
                     precomputed_baselines=base_s,
                     cached_matvec=cached_mv,
+                    baseline_max_iters=4 * sad_max,
                 )
                 if base_s is None:
                     base_s = res
-                per_tier_s[t] = {
-                    "geode_iters": res["geode_iters"],
-                    "geode_build_ms": res["geode_build_ms"],
-                    "geode_solve_ms": res["geode_solve_ms"],
-                    "geode_res": res["geode_res"],
-                    "geode_rel_res": res["geode_rel_res"],
-                    "speedup_vs_jacobi": res["speedup_vs_jacobi"],
-                    "speedup_vs_minres": res["speedup_vs_minres"],
-                }
+                per_tier_s[t] = {k: v for k, v in res.items() if k.startswith(("geode_", "speedup_"))}
             assert base_s is not None
             saddle_table[label] = {
-                "density_ratio": base_s["density_ratio"],
-                "rhs_norm": base_s["rhs_norm"],
-                "minres_iters": base_s["minres_iters"],
-                "minres_ms": base_s["minres_ms"],
-                "minres_rel_res": base_s["minres_rel_res"],
-                "jacobi_iters": base_s["jacobi_iters"],
-                "jacobi_ms": base_s["jacobi_ms"],
-                "jacobi_rel_res": base_s["jacobi_rel_res"],
+                **{
+                    k: v
+                    for k, v in base_s.items()
+                    if k.startswith(("density_", "rhs_", "minres_", "jacobi_"))
+                },
                 "models": per_tier_s,
             }
 
@@ -932,6 +971,7 @@ def run_multi_model_benchmark_suite(
                 max_iters=pcg_max,
                 tol=pcg_tol,
                 precomputed_baselines=rg_base_map,
+                baseline_max_iters=base_max,
             )
             if rg_base_map is None:
                 rg_base_map = {int(r["grid_n"]): r for r in rg_rows}
@@ -944,11 +984,13 @@ def run_multi_model_benchmark_suite(
                         "num_nodes": r["num_nodes"],
                         "rg_levels": r["rg_levels"],
                         "jacobi_iters": r["jacobi_iters"],
+                        "jacobi_converged": r["jacobi_converged"],
                         "models": {},
                     },
                 )
                 entry["models"][t] = {
                     "geode_iters": r["geode_iters"],
+                    "geode_converged": r["geode_converged"],
                     "speedup_vs_jacobi": r["speedup_vs_jacobi"],
                     "geode_solve_ms": r["geode_solve_ms"],
                 }
@@ -1048,7 +1090,7 @@ def run_multi_model_benchmark_suite(
 
     row_dicts = [asdict(r) for r in rows]
     summary, learned_deltas, quality_gates = _compute_multi_model_summary(
-        tier_names, model_info, row_dicts, pcg_table, saddle_table, ift_report, sgs_report
+        tier_names, model_info, row_dicts, pcg_table, saddle_table, ift_report, sgs_report, pcg64_table
     )
 
     payload = {
@@ -1061,6 +1103,7 @@ def run_multi_model_benchmark_suite(
         "quality_gates": quality_gates,
         "rows": row_dicts,
         "Linear_PCG_Table": pcg_table,
+        "Linear_PCG_FP64_Table": pcg64_table,
         "Saddle_MINRES_Table": saddle_table,
         "Adaptive_RG_Scaling": rg_scaling,
         "B7_IFT_Adjoint": ift_report,
@@ -1110,16 +1153,15 @@ def merge_sharded_benchmark_payloads(
         if bname not in seen_b:
             ordered_rows.extend(rlist)
 
-    pcg_raw: dict[str, dict] = {}
-    for sh in shards:
-        pcg_raw.update(sh.get("Linear_PCG_Table", {}))
-    pcg_table: dict[str, dict] = {}
-    for pname in pcg_order:
-        if pname in pcg_raw:
-            pcg_table[pname] = pcg_raw[pname]
-    for pname, val in pcg_raw.items():
-        if pname not in pcg_table:
-            pcg_table[pname] = val
+    def _merged_in_order(table: str) -> dict[str, dict]:
+        raw: dict[str, dict] = {}
+        for sh in shards:
+            raw.update(sh.get(table, {}))
+        ordered = [p for p in pcg_order if p in raw]
+        return {p: raw[p] for p in ordered + [p for p in raw if p not in ordered]}
+
+    pcg_table = _merged_in_order("Linear_PCG_Table")
+    pcg64_table = _merged_in_order("Linear_PCG_FP64_Table")
 
     saddle_table: dict[str, dict] = {}
     rg_scaling: list[dict] = []
@@ -1136,7 +1178,7 @@ def merge_sharded_benchmark_payloads(
             sgs_report = dict(sh["Track10_Metriplectic_SGS"])
 
     summary, learned_deltas, quality_gates = _compute_multi_model_summary(
-        tier_names, model_info, ordered_rows, pcg_table, saddle_table, ift_report, sgs_report
+        tier_names, model_info, ordered_rows, pcg_table, saddle_table, ift_report, sgs_report, pcg64_table
     )
     merged = {
         "scale": ref["scale"],
@@ -1148,6 +1190,7 @@ def merge_sharded_benchmark_payloads(
         "quality_gates": quality_gates,
         "rows": ordered_rows,
         "Linear_PCG_Table": pcg_table,
+        "Linear_PCG_FP64_Table": pcg64_table,
         "Saddle_MINRES_Table": saddle_table,
         "Adaptive_RG_Scaling": rg_scaling,
         "B7_IFT_Adjoint": ift_report,
@@ -1248,6 +1291,29 @@ def launch_sharded_benchmark_suite(
             pass
 
 
+def _iters_cell(row: dict, tier: str) -> str:
+    """`iterations (times fewer than Jacobi)`: `!` where the solve stopped short of `tol`, `>=` where
+    Jacobi did, which makes the ratio a lower bound."""
+    m = row["models"][tier]
+    short = "" if m["geode_converged"] else "!"
+    bound = "" if row["jacobi_converged"] else ">="
+    return f"{m['geode_iters']}{short} ({bound}{m['speedup_vs_jacobi']:.2f}x)"
+
+
+def _baseline_cell(row: dict, name: str) -> str:
+    """A baseline's iterations, `>` where it stopped short of `tol`."""
+    return f"{'' if row[f'{name}_converged'] else '>'}{row[f'{name}_iters']}"
+
+
+def _fp64_cell(entry: Optional[dict]) -> str:
+    """FP64 iterations: `-` where the baseline did not run, `!` where it stopped short of `tol`."""
+    return "-" if entry is None else f"{entry['iters']}{'' if entry['converged'] else '!'}"
+
+
+def _ratio_cell(value: Optional[float]) -> str:
+    return "-" if value is None else f"{value:.2f}x"
+
+
 def format_multi_model_markdown(payload: dict) -> str:
     """Format multi-model GEODE 0004 benchmark payload (Nano Init vs Trained or Nano/Core/Pro) as Markdown."""
     tiers: list[str] = payload["tiers"]
@@ -1270,27 +1336,60 @@ def format_multi_model_markdown(payload: dict) -> str:
         lines.append("")
         lines.append(
             f"**Learned Delta (`{deltas['ref_tier']}` -> `{deltas['target_tier']}`)**: "
-            f"PCG GMean `{deltas.get('pcg_gmean_reduction_pct', 0.0):+.2f}%` | "
+            f"PCG GMean `{deltas.get('pcg_gmean_reduction_pct', 0.0):+.2f}%` "
+            f"(FP64 `{deltas.get('pcg64_gmean_reduction_pct', 0.0):+.2f}%`) | "
+            f"P-LBFGS ends at a lower gradient in "
+            f"`{deltas.get('plbfgs_scenes_better', 0)}/{deltas.get('plbfgs_scenes', 0)}` scenes | "
             f"Saddle GMean `{deltas.get('saddle_gmean_reduction_pct', 0.0):+.2f}%` | "
             f"SGS Flux Err `{deltas.get('sgs_flux_err_reduction_pct', 0.0):+.2f}%` | "
             f"SGS Clumping Err `{deltas.get('sgs_clumping_err_reduction_pct', 0.0):+.2f}%`"
         )
 
-    tier_hdr = " | ".join(f"{t} (vsJac)" for t in tiers)
+    tier_hdr = " | ".join(f"{t} (x fewer than Jacobi)" for t in tiers)
     tier_sep = " | ".join("---:" for _ in tiers)
     lines.extend(
         [
             "",
-            "### Linear SPD-PCG Comparison (CG vs Block-Jacobi vs GEODE 0004)",
-            f"| Problem | CG | Jacobi | {tier_hdr} |",
-            f"|---|---:|---:| {tier_sep} |",
+            "### Linear SPD-PCG Iterations in FP32 (CG vs Block-Jacobi vs GEODE 0004)",
+            "`!`: stopped short of the tolerance. `>` and `>=`: the baseline did, so its count and the ratio are lower bounds. "
+            f"The last two columns are `{tiers[-1]}`: Jacobi's wall time over its own, setup included in both, and `||b - Ax|| / ||b||`.",
+            "",
+            f"| Problem | CG | Jacobi | {tier_hdr} | Time vs Jacobi | True Rel Res |",
+            f"|---|---:|---:| {tier_sep} |---:|---:|",
         ]
     )
     for pname, m in payload["Linear_PCG_Table"].items():
-        cols = " | ".join(
-            f"**{m['models'][t]['geode_iters']}** ({m['models'][t]['speedup_vs_jacobi']:.2f}x)" for t in tiers
+        cols = " | ".join(_iters_cell(m, t) for t in tiers)
+        last = m["models"][tiers[-1]]
+        lines.append(
+            f"| {pname} | {_baseline_cell(m, 'cg')} | {_baseline_cell(m, 'jacobi')} | {cols} | "
+            f"{last['time_speedup_vs_jacobi']:.2f}x | `{last['geode_true_rel_res']:.1e}` |"
         )
-        lines.append(f"| {pname} | {m['cg_iters']} | {m['jacobi_iters']} | {cols} |")
+
+    lines.extend(
+        [
+            "",
+            "### Linear SPD-PCG Iterations in FP64 (GEODE 0004 vs untuned smoothed-aggregation AMG)",
+            "One matrix for all, free of FP32 rounding. `SA` needs `pyamg`, and reads the assembled matrix, which GEODE does not.",
+            "",
+            f"| Problem | DOFs | Jacobi | SA (Jacobi) | SA (Gauss-Seidel) | {' | '.join(tiers)} |",
+            f"|---|---:|---:|---:|---:| {tier_sep} |",
+        ]
+    )
+    for pname, m in payload["Linear_PCG_FP64_Table"].items():
+        base_cols = " | ".join(_fp64_cell(m[b]) for b in ("jacobi", "sa_jacobi", "sa_gs"))
+        cols = " | ".join(_fp64_cell(m["models"][t]) for t in tiers)
+        lines.append(f"| {pname} | {m['dofs']} | {base_cols} | {cols} |")
+    for t in tiers:
+        s = payload["summary"][t]
+        lines.append("")
+        lines.append(
+            f"**{t}** takes `{s['pcg64_gmean_iters']:.2f}` FP64 iterations (GMean). Jacobi takes "
+            f"{_ratio_cell(s['pcg64_gmean_vs_jacobi'])} as many, SA (Jacobi) "
+            f"{_ratio_cell(s['pcg64_gmean_vs_sa_jacobi'])}, SA (Gauss-Seidel) "
+            f"{_ratio_cell(s['pcg64_gmean_vs_sa_gs'])}. Its FP32 speed in wall time, setup included, is "
+            f"{s['pcg_gmean_time_vs_jacobi']:.2f}x Jacobi's."
+        )
 
     lines.extend(
         [
@@ -1301,12 +1400,11 @@ def format_multi_model_markdown(payload: dict) -> str:
         ]
     )
     for sname, m in payload["Saddle_MINRES_Table"].items():
-        cols = " | ".join(
-            f"**{m['models'][t]['geode_iters']}** ({m['models'][t]['speedup_vs_jacobi']:.2f}x)" for t in tiers
-        )
+        cols = " | ".join(_iters_cell(m, t) for t in tiers)
         rel_r = m["models"][tiers[-1]].get("geode_rel_res", m["models"][tiers[-1]]["geode_res"])
         lines.append(
-            f"| {sname} | {m['density_ratio']:.0f}x | {m['minres_iters']} | {m['jacobi_iters']} | {cols} | `{rel_r:.2e}` |"
+            f"| {sname} | {m['density_ratio']:.0f}x | {_baseline_cell(m, 'minres')} | "
+            f"{_baseline_cell(m, 'jacobi')} | {cols} | `{rel_r:.2e}` |"
         )
 
     lines.extend(
@@ -1318,11 +1416,10 @@ def format_multi_model_markdown(payload: dict) -> str:
         ]
     )
     for rg in payload["Adaptive_RG_Scaling"]:
-        cols = " | ".join(
-            f"**{rg['models'][t]['geode_iters']}** ({rg['models'][t]['speedup_vs_jacobi']:.2f}x)" for t in tiers
-        )
+        cols = " | ".join(_iters_cell(rg, t) for t in tiers)
         lines.append(
-            f"| {rg['grid_n']}x{rg['grid_n']} | {rg['num_nodes']} | {rg['rg_levels']} | {rg['jacobi_iters']} | {cols} |"
+            f"| {rg['grid_n']}x{rg['grid_n']} | {rg['num_nodes']} | {rg['rg_levels']} | "
+            f"{_baseline_cell(rg, 'jacobi')} | {cols} |"
         )
 
     by_bench: dict[str, dict[str, dict]] = {}
@@ -1371,7 +1468,8 @@ def format_multi_model_markdown(payload: dict) -> str:
         lines.append(
             f"**Quality Gates (`{gates.get('target_tier', tiers[-1])}`)**: "
             f"0-pen=`{gates.get('zero_penetrations')}` | "
-            f"max_pcg_rel=`{gates.get('max_pcg_rel_res')}` | "
+            f"pcg_converged=`{gates.get('pcg_all_converged')}` (fp64=`{gates.get('pcg64_all_converged')}`) | "
+            f"max_pcg_rel=`{gates.get('max_pcg_rel_res')}` (true=`{gates.get('max_pcg_true_rel_res')}`) | "
             f"max_sad_rel=`{gates.get('max_saddle_rel_res')}` | "
             f"ift_cos>=0.99=`{gates.get('ift_cosine_ge_099')}` | "
             f"sgs_passive=`{gates.get('sgs_energy_passive')}`"
@@ -1397,22 +1495,27 @@ def format_multi_model_ascii(payload: dict) -> str:
         )
     lines.append("")
     hdr_t = " | ".join(f"{t:>14s}" for t in tiers)
-    lines.append(f"{'Linear PCG Problem':32s} | {'CG':>4s} | {'Jac':>4s} | {hdr_t}")
-    lines.append("-" * (46 + 17 * len(tiers)))
+    lines.append(f"{'Linear PCG Iterations (FP32)':32s} | {'CG':>5s} | {'Jac':>5s} | {hdr_t}")
+    lines.append("-" * (48 + 17 * len(tiers)))
     for pname, m in payload["Linear_PCG_Table"].items():
-        cols = " | ".join(
-            f"{m['models'][t]['geode_iters']:4d} ({m['models'][t]['speedup_vs_jacobi']:5.1f}x)" for t in tiers
-        )
-        lines.append(f"{pname:32s} | {m['cg_iters']:4d} | {m['jacobi_iters']:4d} | {cols}")
+        cols = " | ".join(f"{_iters_cell(m, t):>14s}" for t in tiers)
+        lines.append(f"{pname:32s} | {_baseline_cell(m, 'cg'):>5s} | {_baseline_cell(m, 'jacobi'):>5s} | {cols}")
     lines.append("")
-    lines.append(f"{'Track 9/20 Saddle MINRES':32s} | {'Unp':>4s} | {'Jac':>4s} | {hdr_t} | {'RelRes':>9s}")
-    lines.append("-" * (58 + 17 * len(tiers)))
+    lines.append(
+        f"{'Linear PCG Iterations (FP64)':32s} | {'Jac':>5s} | {'SA-J':>5s} | {'SA-GS':>5s} | {hdr_t}"
+    )
+    lines.append("-" * (56 + 17 * len(tiers)))
+    for pname, m in payload["Linear_PCG_FP64_Table"].items():
+        base_cols = " | ".join(f"{_fp64_cell(m[b]):>5s}" for b in ("jacobi", "sa_jacobi", "sa_gs"))
+        cols = " | ".join(f"{_fp64_cell(m['models'][t]):>14s}" for t in tiers)
+        lines.append(f"{pname:32s} | {base_cols} | {cols}")
+    lines.append("")
+    lines.append(f"{'Track 9/20 Saddle MINRES':32s} | {'Unp':>5s} | {'Jac':>5s} | {hdr_t} | {'RelRes':>9s}")
+    lines.append("-" * (60 + 17 * len(tiers)))
     for sname, m in payload["Saddle_MINRES_Table"].items():
-        cols = " | ".join(
-            f"{m['models'][t]['geode_iters']:4d} ({m['models'][t]['speedup_vs_jacobi']:5.1f}x)" for t in tiers
-        )
+        cols = " | ".join(f"{_iters_cell(m, t):>14s}" for t in tiers)
         rel_r = m["models"][tiers[-1]].get("geode_rel_res", m["models"][tiers[-1]]["geode_res"])
-        lines.append(f"{sname:32s} | {m['minres_iters']:4d} | {m['jacobi_iters']:4d} | {cols} | {rel_r:9.2e}")
+        lines.append(f"{sname:32s} | {_baseline_cell(m, 'minres'):>5s} | {_baseline_cell(m, 'jacobi'):>5s} | {cols} | {rel_r:9.2e}")
     return "\n".join(lines)
 
 
@@ -1560,7 +1663,7 @@ def format_markdown_table(payload: dict) -> str:
         )
         for pname, m in payload["Linear_PCG_Table"].items():
             lines.append(
-                f"| {pname} | {m['cg_iters']} | {m['jacobi_iters']} | **{m['geode_iters']}** | "
+                f"| {pname} | {_baseline_cell(m, 'cg')} | {_baseline_cell(m, 'jacobi')} | **{m['geode_iters']}** | "
                 f"{m.get('geode_levels', 3)} | **{m['speedup_vs_jacobi']:.2f}x** | {m['speedup_vs_cg']:.2f}x | "
                 f"{m['geode_build_ms']:.2f} | {m['geode_solve_ms']:.2f} |"
             )
@@ -1576,7 +1679,7 @@ def format_markdown_table(payload: dict) -> str:
         )
         for sname, m in payload["Saddle_MINRES_Table"].items():
             lines.append(
-                f"| {sname} | {m['density_ratio']:.0f}x | {m['minres_iters']} | {m['jacobi_iters']} | "
+                f"| {sname} | {m['density_ratio']:.0f}x | {_baseline_cell(m, 'minres')} | {_baseline_cell(m, 'jacobi')} | "
                 f"**{m['geode_iters']}** | **{m['speedup_vs_jacobi']:.2f}x** | {m['speedup_vs_minres']:.2f}x |"
             )
 
@@ -1592,7 +1695,7 @@ def format_markdown_table(payload: dict) -> str:
         for rg in payload["Adaptive_RG_Scaling"]:
             lines.append(
                 f"| {rg['grid_n']}x{rg['grid_n']} | {rg['num_nodes']} | {rg['rg_levels']} | "
-                f"{rg['jacobi_iters']} | **{rg['geode_iters']}** | **{rg['speedup_vs_jacobi']:.2f}x** |"
+                f"{_baseline_cell(rg, 'jacobi')} | **{rg['geode_iters']}** | **{rg['speedup_vs_jacobi']:.2f}x** |"
             )
 
     ift = payload["B7_IFT_Adjoint"]
