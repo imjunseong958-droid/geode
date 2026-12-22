@@ -3212,6 +3212,8 @@ def test_nano_research_t4_saturation_plbfgs_and_ddp_invariants():
     sh1 = run_multi_model_benchmark_suite(models, device="cpu", scale="fast", iters=3, shard_idx=1, num_shards=2)
     merged = merge_sharded_benchmark_payloads([sh0, sh1])
     assert len(merged["Linear_PCG_Table"]) == 15
+    assert list(merged["Linear_PCG_FP64_Table"]) == list(merged["Linear_PCG_Table"])
+    assert merged["quality_gates"]["pcg64_all_converged"] is True
     assert len(merged["Saddle_MINRES_Table"]) == 3
     assert merged["learned_deltas"]["ref_tier"] == "Nano(Init)"
     assert merged["learned_deltas"]["target_tier"] == "Nano(Trained)"
@@ -3372,3 +3374,71 @@ def test_a_fine_smooth_mesh_is_coarsened_all_the_way_down():
     hier = build_amg_hierarchy(scene.build_sheaf_graph(state), num_levels=3, adaptive_levels=True)
     sizes = [lvl.num_nodes for lvl in hier.levels]
     assert sizes[0] == 192 * 96 and sizes[-1] < 200, sizes
+
+
+def test_pcg_iterations_do_not_depend_on_the_units_of_the_system():
+    """`p^T A p` and `r^T z` carry the units of the problem. Measured against fixed floors, a system
+    in small units used to stop at once, far from solved."""
+    from geode.baselines import _pcg_solve
+
+    n = 80
+    a = torch.diag(torch.linspace(2.1, 40.0, n, dtype=torch.float64))
+    a = a - torch.diag(torch.ones(n - 1, dtype=torch.float64), 1) - torch.diag(torch.ones(n - 1, dtype=torch.float64), -1)
+    b = torch.sin(torch.arange(1, n + 1, dtype=torch.float64)).unsqueeze(-1)
+    free = torch.ones(n, dtype=torch.bool)
+    counts = set()
+    for unit in (1.0, 1e-18, 1e18):
+        x, iters, _ = _pcg_solve(lambda v: unit * (a @ v), unit * b, lambda r: r / unit, free, max_iters=400, tol=1e-10)
+        counts.add(iters)
+        assert torch.linalg.norm(a @ x - b) <= 1e-9 * torch.linalg.norm(b)
+    assert len(counts) == 1, counts
+
+
+def test_linear_benchmark_reports_what_was_and_was_not_solved():
+    """A solve that hits its cap says so, its ratio is shown as a bound, and GEODE's setup is timed."""
+    from geode.baselines import benchmark_linear_pcg
+    from geode.benchmarks import _baseline_cell, _iters_cell
+
+    solver = GeodeSolver(GeodeConfig.nano()).eval()
+    scene, state = make_cloth_scene(grid_n=6, stiffness_contrast=1.0e3, with_sphere=False)
+    solved = benchmark_linear_pcg(solver, scene, state, max_iters=200, tol=1e-5)
+    assert solved["geode_converged"] and solved["jacobi_converged"]
+    for name in ("jacobi", "geode"):
+        # FP32 cannot reach the residual the recurrence reports, but on this scene it comes close.
+        assert solved[f"{name}_rel_res"] <= 1e-5 and solved[f"{name}_true_rel_res"] <= 1e-2
+    assert solved["geode_total_ms"] == pytest.approx(solved["geode_build_ms"] + solved["geode_solve_ms"], abs=0.02)
+    jacobi_ms = solved["jacobi_setup_ms"] + solved["jacobi_ms"]
+    assert solved["time_speedup_vs_jacobi"] == pytest.approx(jacobi_ms / solved["geode_total_ms"], rel=0.05)
+
+    capped = benchmark_linear_pcg(solver, scene, state, max_iters=200, tol=1e-5, baseline_max_iters=3)
+    assert capped["jacobi_iters"] == 3 and not capped["jacobi_converged"]
+    assert capped["geode_converged"] and capped["geode_iters"] == solved["geode_iters"]
+    row = {**capped, "models": {"Nano": capped}}
+    assert _baseline_cell(row, "jacobi") == ">3" and "(>=" in _iters_cell(row, "Nano")
+
+    reused = benchmark_linear_pcg(solver, scene, state, max_iters=200, tol=1e-5, precomputed_baselines=capped)
+    assert all(reused[k] == v for k, v in capped.items() if k.startswith(("cg_", "jacobi_")))
+
+
+def test_fp64_benchmark_compares_every_preconditioner_on_one_matrix(monkeypatch):
+    """GEODE, Jacobi and classical AMG all reach the true tolerance, and the weights stay FP32."""
+    import importlib.util
+    import sys
+
+    from geode.baselines import CLASSICAL_AMG_SMOOTHERS, benchmark_linear_pcg_fp64
+
+    solver = GeodeSolver(GeodeConfig.nano()).eval()
+    scene, state = make_cloth_scene(grid_n=6, stiffness_contrast=1.0e3, with_sphere=False)
+    out = benchmark_linear_pcg_fp64({"Nano": solver}, scene, state, tol=1e-9)
+    assert out["dofs"] == int(scene.lane_mask(torch.float32).sum())
+    assert all(p.dtype == torch.float32 for p in solver.parameters()) and state.x.dtype == torch.float32
+    ran = {name: r for name, r in out["iters"].items() if r is not None}
+    assert {"jacobi", "Nano"} <= set(ran)
+    assert set(CLASSICAL_AMG_SMOOTHERS) <= set(ran) or importlib.util.find_spec("pyamg") is None
+    assert all(r["converged"] and r["true_rel_res"] <= 1e-8 for r in ran.values()), out
+    assert ran["Nano"]["iters"] < ran["jacobi"]["iters"]
+
+    monkeypatch.setitem(sys.modules, "pyamg", None)
+    without = benchmark_linear_pcg_fp64({"Nano": solver}, scene, state, tol=1e-9)
+    assert all(without["iters"][name] is None for name in CLASSICAL_AMG_SMOOTHERS)
+    assert without["iters"]["Nano"] == out["iters"]["Nano"]

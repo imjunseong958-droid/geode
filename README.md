@@ -35,7 +35,7 @@ Import `notebooks/geode_kaggle_suite.ipynb` into Kaggle, enable **Session option
 ### 2. Local Verification
 
 ```bash
-pip install -e ".[dev]"
+pip install -e ".[dev,bench]"  # bench: pyamg, the classical AMG baseline
 pytest -v
 python -c "from geode import GeodeConfig, GeodeSolver; s = GeodeSolver(GeodeConfig.core()); print(s.num_parameters(), 'params,', round(s.footprint_bytes_fp16()/1024, 2), 'KB FP16')"
 ```

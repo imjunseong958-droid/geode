@@ -15,11 +15,13 @@ Implements apples-to-apples solvers on the exact same UnifiedScene testbed:
 
 from __future__ import annotations
 
+import copy
 import math
 import time
-from dataclasses import dataclass, field
-from typing import Callable, Optional
+from dataclasses import dataclass, field, fields, is_dataclass
+from typing import Any, Callable, Optional
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -87,12 +89,18 @@ def _pcg_solve(
     tol: float = 1e-6,
     lane_mask: Optional[Tensor] = None,
 ) -> tuple[Tensor, int, float]:
-    """Matrix-free Preconditioned Conjugate Gradient on active free Graded Sheaf DOFs."""
+    """Matrix-free Preconditioned Conjugate Gradient on active free Graded Sheaf DOFs.
+
+    Stops short of `tol` only where the recurrence itself breaks down (`p^T A p <= 0` or
+    `r^T z <= 0`). Neither test may compare against a fixed number: both products carry the units of
+    the problem, so a fixed floor stops a well-posed solve of a small-scale system early.
+    The returned norm is the recurrence's own residual; in FP32 `b - A x` can be far larger.
+    """
     mask = lane_mask if lane_mask is not None else free_mask.unsqueeze(-1).to(rhs.dtype)
     b = rhs * mask
     b_norm = torch.linalg.norm(b).item()
     x = torch.zeros_like(b)
-    if b_norm <= 1e-15:
+    if b_norm == 0.0:
         return x, 0, 0.0
 
     r = b.clone()
@@ -107,7 +115,7 @@ def _pcg_solve(
             break
         ap = matvec(p) * mask
         pap = (p * ap).sum()
-        if pap <= 1e-24 or not torch.isfinite(pap):
+        if pap <= 0.0 or not torch.isfinite(pap):
             break
         alpha = rz / pap
         x = x + alpha * p
@@ -118,12 +126,29 @@ def _pcg_solve(
             break
         z = precond(r) * mask
         rz_new = (r * z).sum()
-        if rz <= 1e-30 or rz_new <= 0.0:
+        if rz <= 0.0 or rz_new <= 0.0:
             break
         beta = rz_new / rz
         p = z + beta * p
         rz = rz_new
     return x, iters, r_norm
+
+
+def _sync_device(device: torch.device) -> None:
+    """Wait for queued GPU work, so that a wall time covers the work it is the time of."""
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def _linear_system_rhs(scene: UnifiedScene, graph: SheafGraph, g0: Tensor, lane: Tensor) -> Tensor:
+    """Newton right-hand side `-g0` on the active lanes, free of the closed-domain constant mode."""
+    rhs = -g0.detach() * lane
+    if graph.nullspace_zero_mean is not None and graph.nullspace_zero_mean.any():
+        zm = graph.nullspace_zero_mean & graph.free_mask
+        if zm.any():
+            rhs = rhs.clone()
+            rhs[zm, 0] = rhs[zm, 0] - rhs[zm, 0].mean()
+    return rhs
 
 
 def solve_geode(
@@ -524,18 +549,26 @@ def benchmark_linear_pcg(
     tikhonov: float = 1e-6,
     precomputed_baselines: Optional[dict[str, float | int]] = None,
     cached_hvp: Optional[Callable[[Tensor], Tensor]] = None,
-) -> dict[str, float | int]:
-    """Compare Unpreconditioned CG vs Block-Jacobi PCG vs GEODE 3.0 SPD-PCG to `tol` residual."""
+    baseline_max_iters: Optional[int] = None,
+) -> dict[str, float | int | bool]:
+    """Compare Unpreconditioned CG vs Block-Jacobi PCG vs GEODE SPD-PCG to `tol` residual.
+
+    For each solver `X`:
+      - `X_rel_res` is the recurrence's residual, the one `tol` is tested against,
+      - `X_true_rel_res` is `||b - A x|| / ||b||`, measured in the scene's own precision,
+      - `X_converged` is False where the solve hit its cap or broke down before `tol`. Its iteration
+        count is then only a lower bound, and so is any ratio taken of it.
+
+    `speedup_vs_jacobi` and `speedup_vs_cg` are ratios of iterations. `time_speedup_vs_jacobi` is the
+    ratio of wall time with what each preconditioner costs to set up counted in.
+    `baseline_max_iters` (default `max_iters`) caps CG and Jacobi apart from GEODE.
+    """
+    device = state.x.device
+    base_max = max_iters if baseline_max_iters is None else baseline_max_iters
     _, g0 = scene.energy_and_grad(state)
     graph = scene.build_sheaf_graph(state)
-    _, D_inv_sqrt, _, R6_inv_sqrt = graph.whiten_blocks()
     lane = scene.lane_mask(state.x.dtype)
-    rhs = -g0.detach() * lane
-    if graph.nullspace_zero_mean is not None and graph.nullspace_zero_mean.any():
-        zm = graph.nullspace_zero_mean & graph.free_mask
-        if zm.any():
-            rhs = rhs.clone()
-            rhs[zm, 0] = rhs[zm, 0] - rhs[zm, 0].mean()
+    rhs = _linear_system_rhs(scene, graph, g0, lane)
 
     b_norm = float(torch.linalg.norm(rhs).item())
     b_denom = max(b_norm, 1e-30)
@@ -544,69 +577,218 @@ def benchmark_linear_pcg(
     def matvec(v: Tensor) -> Tensor:
         return hvp_fn(v) + tikhonov * v * lane
 
+    def solve(name: str, precond: Callable[[Tensor], Tensor], cap: int) -> dict[str, float | int | bool]:
+        _sync_device(device)
+        t0 = time.perf_counter()
+        x, iters, res = _pcg_solve(
+            matvec, rhs, precond, scene.free_mask, max_iters=cap, tol=tol, lane_mask=lane
+        )
+        _sync_device(device)
+        ms = (time.perf_counter() - t0) * 1e3
+        true_res = float(torch.linalg.norm(rhs - matvec(x) * lane).item())
+        return {
+            f"{name}_iters": iters,
+            f"{name}_ms": round(ms, 2),
+            f"{name}_res": float(f"{res:.3e}"),
+            f"{name}_rel_res": float(f"{res / b_denom:.3e}"),
+            f"{name}_true_rel_res": float(f"{true_res / b_denom:.3e}"),
+            f"{name}_converged": res <= tol * b_norm,
+        }
+
+    base: dict[str, float | int | bool] = {}
     if precomputed_baselines is not None:
-        it_cg = int(precomputed_baselines["cg_iters"])
-        ms_cg = float(precomputed_baselines["cg_ms"])
-        res_cg = float(precomputed_baselines["cg_res"])
-        it_jac = int(precomputed_baselines["jacobi_iters"])
-        ms_jac = float(precomputed_baselines["jacobi_ms"])
-        res_jac = float(precomputed_baselines["jacobi_res"])
+        base = {k: v for k, v in precomputed_baselines.items() if k.startswith(("cg_", "jacobi_"))}
     else:
         # 1. Unpreconditioned CG
-        t0 = time.perf_counter()
-        _, it_cg, res_cg = _pcg_solve(
-            matvec, rhs, lambda r: r, scene.free_mask, max_iters=max_iters, tol=tol, lane_mask=lane
-        )
-        ms_cg = (time.perf_counter() - t0) * 1e3
+        base.update(solve("cg", lambda r: r, base_max))
 
         # 2. Block-Jacobi PCG
+        _sync_device(device)
+        t_setup = time.perf_counter()
+        _, D_inv_sqrt, _, R6_inv_sqrt = graph.whiten_blocks()
+        _sync_device(device)
+        base["jacobi_setup_ms"] = round((time.perf_counter() - t_setup) * 1e3, 2)
+
         def precond_jac(r: Tensor) -> Tensor:
             with torch.no_grad():
                 rt = graph.whiten_grad(r, D_inv_sqrt, R6_inv_sqrt)
                 return graph.unwhiten_disp(rt, D_inv_sqrt, R6_inv_sqrt)
 
-        t1 = time.perf_counter()
-        _, it_jac, res_jac = _pcg_solve(
-            matvec, rhs, precond_jac, scene.free_mask, max_iters=max_iters, tol=tol, lane_mask=lane
-        )
-        ms_jac = (time.perf_counter() - t1) * 1e3
+        base.update(solve("jacobi", precond_jac, base_max))
 
-    # 3. GEODE 3.0 SPD-PCG (build P_theta ONCE, apply per CG iter)
+    # 3. GEODE SPD-PCG (build P_theta ONCE, apply per CG iter)
+    _sync_device(device)
     t_build0 = time.perf_counter()
     hier = _build_solver_hierarchy(solver, graph)
     with torch.no_grad():
         op, _, _ = solver.build_operator(graph, hier, g0.detach(), iteration=0)
+    _sync_device(device)
     ms_build = (time.perf_counter() - t_build0) * 1e3
 
     def precond_geo(r: Tensor) -> Tensor:
         with torch.no_grad():
             return op.apply_physical(r)
 
-    t2 = time.perf_counter()
-    _, it_geo, res_geo = _pcg_solve(
-        matvec, rhs, precond_geo, scene.free_mask, max_iters=max_iters, tol=tol, lane_mask=lane
-    )
-    ms_geo = (time.perf_counter() - t2) * 1e3
+    geo = solve("geode", precond_geo, max_iters)
+    ms_geo = float(geo.pop("geode_ms"))
+    ms_total = ms_build + ms_geo
+    it_geo = max(int(geo["geode_iters"]), 1)
 
     return {
         "rhs_norm": float(f"{b_norm:.3e}"),
-        "cg_iters": it_cg,
-        "cg_ms": round(ms_cg, 2),
-        "cg_res": float(f"{res_cg:.3e}"),
-        "cg_rel_res": float(f"{res_cg / b_denom:.3e}"),
-        "jacobi_iters": it_jac,
-        "jacobi_ms": round(ms_jac, 2),
-        "jacobi_res": float(f"{res_jac:.3e}"),
-        "jacobi_rel_res": float(f"{res_jac / b_denom:.3e}"),
-        "geode_iters": it_geo,
+        **base,
+        **geo,
         "geode_levels": hier.num_levels,
         "geode_build_ms": round(ms_build, 2),
         "geode_solve_ms": round(ms_geo, 2),
-        "geode_res": float(f"{res_geo:.3e}"),
-        "geode_rel_res": float(f"{res_geo / b_denom:.3e}"),
-        "speedup_vs_jacobi": round(it_jac / max(it_geo, 1), 2),
-        "speedup_vs_cg": round(it_cg / max(it_geo, 1), 2),
+        "geode_total_ms": round(ms_total, 2),
+        "speedup_vs_jacobi": round(int(base["jacobi_iters"]) / it_geo, 2),
+        "speedup_vs_cg": round(int(base["cg_iters"]) / it_geo, 2),
+        "time_speedup_vs_jacobi": round(
+            (float(base["jacobi_setup_ms"]) + float(base["jacobi_ms"])) / max(ms_total, 1e-9), 3
+        ),
     }
+
+
+def _to_fp64(obj: Any) -> Any:
+    """Copy a scene, state or any of their parts with every floating-point tensor in FP64."""
+    if isinstance(obj, Tensor):
+        return obj.to(torch.float64) if obj.is_floating_point() else obj.clone()
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_to_fp64(o) for o in obj)
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return type(obj)(**{f.name: _to_fp64(getattr(obj, f.name)) for f in fields(obj) if f.init})
+    return obj
+
+
+def _smoothed_aggregation_preconditioner(
+    H: Tensor, lane_of_dof: Tensor, smoother: tuple[str, dict[str, Any]]
+) -> Optional[Callable[[Tensor], Tensor]]:
+    """Untuned classical smoothed-aggregation AMG V(1,1) cycle on the assembled matrix `H` (pyamg).
+
+    Built on the diagonally scaled matrix with one constant per lane as its near-nullspace. Returns
+    None where the optional `pyamg` (`pip install geode-solver[bench]`) is not installed.
+    """
+    try:
+        import pyamg
+        import scipy.sparse as sp
+    except ImportError:
+        return None
+    A = H.cpu().numpy().copy()
+    A[abs(A) < 1e-14 * abs(A).max()] = 0.0
+    d = A.diagonal() ** -0.5
+    lanes = lane_of_dof.cpu().numpy()
+    B = np.stack([(lanes == k) / d for k in range(3) if (lanes == k).any()], axis=1)
+    # pyamg starts its spectral-radius estimates from numpy's global generator.
+    rng_state = np.random.get_state()
+    np.random.seed(0)
+    try:
+        ml = pyamg.smoothed_aggregation_solver(
+            sp.csr_matrix(A * d[:, None] * d[None, :]),
+            B=B,
+            max_coarse=12,
+            symmetry="symmetric",
+            presmoother=smoother,
+            postsmoother=smoother,
+        )
+    finally:
+        np.random.set_state(rng_state)
+    cycle = ml.aspreconditioner(cycle="V")
+
+    def precond(r: Tensor) -> Tensor:
+        z = d * (cycle @ (d * r.squeeze(-1).cpu().numpy()))
+        return torch.from_numpy(z).to(r.device).unsqueeze(-1)
+
+    return precond
+
+
+CLASSICAL_AMG_SMOOTHERS: dict[str, tuple[str, dict[str, Any]]] = {
+    "sa_jacobi": ("jacobi", {"omega": 4.0 / 3.0, "iterations": 1}),
+    "sa_gs": ("block_gauss_seidel", {"sweep": "symmetric"}),
+}
+
+
+def benchmark_linear_pcg_fp64(
+    solvers: dict[str, GeodeSolver],
+    scene: UnifiedScene,
+    state: UnifiedState,
+    max_iters: int = 2000,
+    tol: float = 1e-8,
+    tikhonov: float = 1e-6,
+) -> dict[str, Any]:
+    """Iterations of Block-Jacobi, smoothed-aggregation AMG and GEODE on one FP64 matrix.
+
+    FP32 rounding alone moves the counts of the stiffest scenes by more than training does, and its
+    residuals stop short of `tol` there. Here the scene, the weights and the assembled Hessian are
+    all FP64, so a count says how good the preconditioner is and nothing else. Meant for the small
+    acceptance scenes: `H` is dense.
+
+    `iters` maps `jacobi`, `sa_jacobi`, `sa_gs` (None without `pyamg`) and each name in `solvers` to
+    `{"iters", "true_rel_res", "converged"}`, `converged` by the true residual within `10 tol`.
+    """
+    sc, st = _to_fp64(scene), _to_fp64(state)
+    _, g0 = sc.energy_and_grad(st)
+    g0 = g0.detach()
+    graph = sc.build_sheaf_graph(st)
+    lane = sc.lane_mask(torch.float64)
+    act = torch.nonzero(lane.reshape(-1) > 0.5).squeeze(-1)
+    n, n_all = int(act.numel()), int(lane.numel())
+    rhs = _linear_system_rhs(sc, graph, g0, lane)
+
+    hvp = sc.build_cached_hvp(st)
+    H = torch.empty((n, n), dtype=torch.float64, device=act.device)
+    for start in range(0, n, 64):
+        cols = act[start : start + 64]
+        k = int(cols.numel())
+        basis = torch.zeros((n_all, k), dtype=torch.float64, device=act.device)
+        basis[cols, torch.arange(k, device=act.device)] = 1.0
+        H[:, start : start + k] = hvp(basis.reshape(-1, 3, k)).detach().reshape(n_all, k)[act]
+    H = 0.5 * (H + H.T)
+    H.diagonal().add_(tikhonov)
+
+    b = rhs.reshape(-1)[act].unsqueeze(-1)
+    b_norm = max(float(torch.linalg.norm(b).item()), 1e-300)
+    all_free = torch.ones(n, dtype=torch.bool, device=act.device)
+
+    def on_nodes(apply: Callable[[Tensor], Tensor]) -> Callable[[Tensor], Tensor]:
+        def precond(r: Tensor) -> Tensor:
+            full = torch.zeros(n_all, dtype=torch.float64, device=act.device)
+            full[act] = r.squeeze(-1)
+            with torch.no_grad():
+                return apply(full.reshape(-1, 3)).reshape(-1)[act].unsqueeze(-1)
+
+        return precond
+
+    def solve(precond: Optional[Callable[[Tensor], Tensor]]) -> Optional[dict[str, float | int | bool]]:
+        if precond is None:
+            return None
+        x, iters, _ = _pcg_solve(lambda v: H @ v, b, precond, all_free, max_iters=max_iters, tol=tol)
+        true_rel = float(torch.linalg.norm(b - H @ x).item()) / b_norm
+        return {
+            "iters": iters,
+            "true_rel_res": float(f"{true_rel:.3e}"),
+            "converged": iters < max_iters and true_rel <= 10.0 * tol,
+        }
+
+    _, D_inv_sqrt, _, R6_inv_sqrt = graph.whiten_blocks()
+    iters: dict[str, Optional[dict[str, float | int | bool]]] = {
+        "jacobi": solve(
+            on_nodes(
+                lambda r: graph.unwhiten_disp(
+                    graph.whiten_grad(r, D_inv_sqrt, R6_inv_sqrt), D_inv_sqrt, R6_inv_sqrt
+                )
+            )
+        )
+    }
+    for name, smoother in CLASSICAL_AMG_SMOOTHERS.items():
+        iters[name] = solve(_smoothed_aggregation_preconditioner(H, act % 3, smoother))
+    for name, solver in solvers.items():
+        m64 = copy.deepcopy(solver).double()
+        hier = _build_solver_hierarchy(m64, graph)
+        with torch.no_grad():
+            op, _, _ = m64.build_operator(graph, hier, g0, iteration=0)
+        iters[name] = solve(on_nodes(op.apply_physical))
+    return {"dofs": n, "iters": iters}
 
 
 def _minres_solve(
@@ -626,7 +808,7 @@ def _minres_solve(
     x_p = torch.zeros_like(rhs_p)
 
     b_norm = math.sqrt(float((rhs_u * rhs_u).sum().item() + (rhs_p * rhs_p).sum().item()))
-    if b_norm <= 1e-15:
+    if b_norm == 0.0:
         return x_u, x_p, 0, 0.0
 
     v_prev_u = torch.zeros_like(rhs_u)
@@ -635,7 +817,7 @@ def _minres_solve(
     v_raw_p = rhs_p.clone()
     z_raw_u, z_raw_p = precond(v_raw_u, v_raw_p)
     vz0 = float((v_raw_u * z_raw_u).sum().item() + (v_raw_p * z_raw_p).sum().item())
-    if vz0 <= 1e-30 or not math.isfinite(vz0):
+    if vz0 <= 0.0 or not math.isfinite(vz0):
         return x_u, x_p, 0, b_norm
     beta1 = math.sqrt(vz0)
 
@@ -720,10 +902,17 @@ def benchmark_saddle_minres(
     problem: SaddlePointProblem,
     max_iters: int = 200,
     tol: float = 1e-6,
-    precomputed_baselines: Optional[dict[str, float | int]] = None,
+    precomputed_baselines: Optional[dict[str, float | int | bool]] = None,
     cached_matvec: Optional[Callable[[Tensor, Tensor], tuple[Tensor, Tensor]]] = None,
-) -> dict[str, float | int]:
-    """Track 9 Benchmark: Compare Unpreconditioned vs Block-Jacobi vs GEODE 3.0 Schur MINRES."""
+    baseline_max_iters: Optional[int] = None,
+) -> dict[str, float | int | bool]:
+    """Track 9 Benchmark: Compare Unpreconditioned vs Block-Jacobi vs GEODE 3.0 Schur MINRES.
+
+    Every residual here is the true one. `X_converged` and the ratios read as in
+    `benchmark_linear_pcg`.
+    """
+    device = problem.f_rhs.device
+    base_max = max_iters if baseline_max_iters is None else baseline_max_iters
     lane_u = problem.lane_u()
     lane_p = problem.lane_p()
     rhs_u = problem.f_rhs * lane_u
@@ -747,9 +936,10 @@ def benchmark_saddle_minres(
             rhs_u,
             rhs_p,
             lambda ru, rp: (ru * lane_u, rp * lane_p),
-            max_iters=max_iters,
+            max_iters=base_max,
             tol=tol,
         )
+        _sync_device(device)
         ms_unp = (time.perf_counter() - t0) * 1e3
 
         # 2. Block-Jacobi MINRES: diag(D_A^{-1}, D_S^{-1})
@@ -766,8 +956,9 @@ def benchmark_saddle_minres(
 
         t1 = time.perf_counter()
         _, _, it_jac, res_jac = _minres_solve(
-            matvec_fn, rhs_u, rhs_p, precond_jac, max_iters=max_iters, tol=tol
+            matvec_fn, rhs_u, rhs_p, precond_jac, max_iters=base_max, tol=tol
         )
+        _sync_device(device)
         ms_jac = (time.perf_counter() - t1) * 1e3
 
     # 3. GEODE 3.0 Shared-Weight 2-Block SPD Schur Preconditioner MINRES
@@ -783,6 +974,7 @@ def benchmark_saddle_minres(
             dual_hier,
             -rhs_p,
         )
+    _sync_device(device)
     ms_build = (time.perf_counter() - t_b0) * 1e3
 
     def precond_geo(ru: Tensor, rp: Tensor) -> tuple[Tensor, Tensor]:
@@ -794,6 +986,7 @@ def benchmark_saddle_minres(
     _, _, it_geo, res_geo = _minres_solve(
         matvec_fn, rhs_u, rhs_p, precond_geo, max_iters=max_iters, tol=tol
     )
+    _sync_device(device)
     ms_geo = (time.perf_counter() - t2) * 1e3
 
     return {
@@ -803,15 +996,18 @@ def benchmark_saddle_minres(
         "minres_ms": round(ms_unp, 2),
         "minres_res": float(f"{res_unp:.3e}"),
         "minres_rel_res": float(f"{res_unp / b_denom:.3e}"),
+        "minres_converged": res_unp <= tol * b_norm,
         "jacobi_iters": it_jac,
         "jacobi_ms": round(ms_jac, 2),
         "jacobi_res": float(f"{res_jac:.3e}"),
         "jacobi_rel_res": float(f"{res_jac / b_denom:.3e}"),
+        "jacobi_converged": res_jac <= tol * b_norm,
         "geode_iters": it_geo,
         "geode_build_ms": round(ms_build, 2),
         "geode_solve_ms": round(ms_geo, 2),
         "geode_res": float(f"{res_geo:.3e}"),
         "geode_rel_res": float(f"{res_geo / b_denom:.3e}"),
+        "geode_converged": res_geo <= tol * b_norm,
         "speedup_vs_jacobi": round(it_jac / max(it_geo, 1), 2),
         "speedup_vs_minres": round(it_unp / max(it_geo, 1), 2),
     }
@@ -935,10 +1131,14 @@ def benchmark_adaptive_rg_scaling(
     device: str | torch.device = "cpu",
     max_iters: int = 250,
     tol: float = 1e-6,
-    precomputed_baselines: Optional[dict[int, dict[str, float | int]]] = None,
-) -> list[dict[str, float | int]]:
-    """Track 8 Benchmark: Verify Adaptive-RG Depth L(N) = ceil(log_4(N / N_min)) + O(1) PCG scaling."""
-    rows: list[dict[str, float | int]] = []
+    precomputed_baselines: Optional[dict[int, dict[str, float | int | bool]]] = None,
+    baseline_max_iters: Optional[int] = None,
+) -> list[dict[str, float | int | bool]]:
+    """Track 8 Benchmark: PCG iterations against mesh size, with Adaptive-RG depth L(N) ~ log_4(N / N_min).
+
+    Each row is a `benchmark_linear_pcg` report with `grid_n`, `num_nodes` and `rg_levels` added.
+    """
+    rows: list[dict[str, float | int | bool]] = []
     for gn in grid_sizes:
         sc, st = make_cloth_scene(
             grid_n=gn,
@@ -959,22 +1159,10 @@ def benchmark_adaptive_rg_scaling(
             precomputed_baselines=(
                 precomputed_baselines.get(gn) if precomputed_baselines is not None else None
             ),
+            baseline_max_iters=baseline_max_iters,
         )
         rows.append(
-            {
-                "grid_n": gn,
-                "num_nodes": sc.num_nodes,
-                "rg_levels": int(m["geode_levels"]),
-                "cg_iters": int(m["cg_iters"]),
-                "cg_ms": float(m["cg_ms"]),
-                "cg_res": float(m["cg_res"]),
-                "jacobi_iters": int(m["jacobi_iters"]),
-                "jacobi_ms": float(m["jacobi_ms"]),
-                "jacobi_res": float(m["jacobi_res"]),
-                "geode_iters": int(m["geode_iters"]),
-                "geode_solve_ms": float(m["geode_solve_ms"]),
-                "speedup_vs_jacobi": float(m["speedup_vs_jacobi"]),
-            }
+            {"grid_n": gn, "num_nodes": sc.num_nodes, "rg_levels": int(m["geode_levels"]), **m}
         )
     return rows
 
