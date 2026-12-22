@@ -2,6 +2,7 @@
 
     elements   box meshes in the plane and in space, and the energy their cells can carry
     solve      the settled shape of a batch of bodies, and gradients through it
+    shrink     the exact small system for any physics, not only blocks of solid (docs/geode0005_theory.md)
     classical  what theory alone gives a coarse cell
     maker      the model, in its two editions: `research` and `scaled`
     truth      bodies and their fine simulations, which are all it learns from

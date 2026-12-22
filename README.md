@@ -52,6 +52,8 @@ Every run writes its weights (`.kmdl`, version `0005`; Industrial Kerf turns tha
 
 On Kaggle, [notebooks/geode0005_research_kaggle.ipynb](notebooks/geode0005_research_kaggle.ipynb) runs Research on `GPU T4 x2`: it simulates, teaches, tests and draws the charts.
 
+**Beyond solids.** The maker above knows blocks of solid only. The rule that takes `0005` to everything `0004` covers (cloth, rods, rigid bodies, fluids, plastic flow, sound, light) is derived in [docs/geode0005_theory.md](docs/geode0005_theory.md) and holds on all its benchmark scenes; `geode/coarse/shrink.py` is that rule, and teaching on it comes next.
+
 `0005` stands beside `0004`, which is still what Industrial Kerf reads; `GEODE_MODEL_GENERATION` moves when `0005` replaces it.
 
 ## Core Design of `0004` (Tracks 1–23)
