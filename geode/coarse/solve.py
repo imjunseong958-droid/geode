@@ -107,7 +107,7 @@ class Nested:
         return torch.einsum("pab,mcpaj->mcbj", into, small @ into)
 
 
-def _cholesky(a: Tensor, tries: int = 14) -> Tensor:
+def factor_of(a: Tensor, tries: int = 14) -> Tensor:
     """A factor of `a`, with as much of its diagonal added as makes it positive."""
     lift, mean = torch.zeros(a.shape[0], dtype=a.dtype, device=a.device), a.diagonal(dim1=1, dim2=2).mean(1)
     eye = torch.eye(a.shape[1], dtype=a.dtype, device=a.device)
@@ -137,7 +137,7 @@ class DenseSteps:
 
     def __call__(self, cells: Tensor, over: Tensor, tol: float) -> tuple[Tensor, int]:
         size = over.norm(dim=1, keepdim=True).clamp_min(1e-300)
-        factor = _cholesky(self.matrix(cells.to(self.dtype)))
+        factor = factor_of(self.matrix(cells.to(self.dtype)))
         return torch.cholesky_solve((over / size).to(self.dtype)[:, :, None], factor)[:, :, 0].to(over.dtype) * size, 0
 
 
@@ -197,7 +197,7 @@ class CycleSteps:
                 z, rho = z + step, nxt
             return z
 
-        factor = _cholesky(self.coarse.matrix(self.nested.gather(cells)))
+        factor = factor_of(self.coarse.matrix(self.nested.gather(cells)))
         coarse_free = self.coarse.free.to(dtype)
 
         def cycle(r: Tensor) -> Tensor:
@@ -319,13 +319,14 @@ def pull_back(
     _, cells = mesh.force_and_stiffness(solved.u, energy.detach())
     eye = torch.eye(mesh.dofs, dtype=loss_slope.dtype, device=loss_slope.device)
     matrix = torch.where(solved.ok[:, None, None], dense.matrix(cells), eye)
-    factor, pivots, _ = torch.linalg.lu_factor_ex(matrix.to(dtype))
+    # A shape settled at the bottom of its energy has a positive matrix; one balanced on a crest is no answer to learn from.
+    factor, bad = torch.linalg.cholesky_ex(matrix.to(dtype))
     asked = -(loss_slope * keep)[:, :, None]
-    push = torch.linalg.lu_solve(factor, pivots, asked.to(dtype)).to(asked.dtype)
+    push = torch.cholesky_solve(asked.to(dtype), factor).to(asked.dtype)
     for _ in range(0 if dtype == torch.float64 else 3):  # what single precision lost
-        push = push + torch.linalg.lu_solve(factor, pivots, (asked - matrix @ push).to(dtype)).to(asked.dtype)
+        push = push + torch.cholesky_solve((asked - matrix @ push).to(dtype), factor).to(asked.dtype)
     push = push[:, :, 0]
-    fine = solved.ok & torch.isfinite(push).all(1)
+    fine = solved.ok & (bad == 0) & torch.isfinite(push).all(1)
     push = torch.where(fine[:, None], push, torch.zeros_like(push)).detach()
     u = solved.u.detach().requires_grad_(True)
     force = torch.autograd.grad(mesh.energy(u, energy).sum(), u, create_graph=True)[0]

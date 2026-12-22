@@ -24,6 +24,7 @@ from geode.coarse.classical import split_stiffness
 from geode.coarse.elements import Energy, strain_pairs
 
 COARSE_GENERATION = "0005"
+FAR = 3.0  # the furthest any output goes; a modulus is within e^FAR, some twenty times, of what theory says
 SOFT = 4.0  # how far below zero the strengths of the ridges start: an untaught maker says what theory says
 
 
@@ -95,6 +96,7 @@ class CoarseMaker(nn.Module):
         for layer in self.near:
             h = h + nnf.silu(layer(h))
         out = self.out(h)[(slice(None), slice(None)) + (slice(1, -1),) * cfg.dim]
+        out = out / torch.sqrt(1 + (out / FAR).square())  # without an end to it, one odd body can run off and never settle again
         out = out.flatten(2).transpose(1, 2).double().reshape(out.shape[0], -1, self.points, sum(self.sizes))
         iso, diag, off, amp, ridge = out.split(self.sizes, -1)
 

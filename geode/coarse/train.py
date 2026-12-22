@@ -8,6 +8,7 @@ import os
 import random
 import time
 from dataclasses import asdict, dataclass, replace
+from datetime import timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -67,16 +68,16 @@ class Learner:
         rate = t.rate * min(1.0, (self.done + 1) / 60) * 0.5 * (1 + math.cos(math.pi * self.done / t.steps)) + 1e-6
         for group in self.optimizer.param_groups:
             group["lr"] = rate
-        with self.gauge.phase("read"):
+        with self.gauge.piece("read"):
             at = torch.tensor([rng.randrange(len(self.bodies)) for _ in range(t.batch)], device=device)
             batch = self.bodies[at].turned(*rng.choice(self.turns))
             shift = torch.tensor([rng.uniform(-1.5, 1.5) for _ in range(t.batch)], device=device)
             energy = self.maker(batch.young, batch.poisson, *batch.by_cell(), shift.reshape((-1,) + (1,) * batch.dim))
             load, mean, free = batch.by_dof()
-        with self.gauge.phase("settle"):
+        with self.gauge.piece("settle"):
             mesh = nested.coarse
             found = equilibrium(mesh, energy, load, free, DenseSteps(mesh, free, self.dtype), nested.unread(mean), tol=1e-4, most=12)
-        with self.gauge.phase("learn"):
+        with self.gauge.piece("learn"):
             u = found.u.detach().requires_grad_(True)
             miss = (nested.read(nested.prolong(u)) - mean).square().sum(1) / mean.square().sum(1)
             loss = torch.where(found.ok, torch.sqrt(miss + 1e-6), torch.zeros_like(miss)).sum() / t.batch
@@ -105,16 +106,18 @@ def learn(
     """A maker taught on `bodies`, this process's share of them, and how its error fell."""
     torch.manual_seed(train.seed)  # every process starts from the same maker
     learner = Learner(CoarseMaker(cfg).to(bodies.young.device), bodies, train, world, gauge)
-    rng, errors, history, start = random.Random(1000 * train.seed + rank), [], [], time.perf_counter()
-    for step in range(1, train.steps + 1):
-        error, settled = learner.step(rng)
-        errors.append(error)
-        if step % 100 == 0 or step == train.steps:
-            recent = sorted(errors[-100:])
-            history.append({"step": step, "seconds": time.perf_counter() - start, "error": recent[len(recent) // 2], "settled": settled})
-            if rank == 0:
-                say(f"[GEODE 0005 {cfg.edition} {cfg.dim}D] step {step}/{train.steps}  error {100 * history[-1]['error']:.2f}%  "
-                    f"settled {settled}/{train.batch}  {history[-1]['seconds']:.0f}s")  # fmt: skip
+    rng, errors, held, history, start = random.Random(1000 * train.seed + rank), [], [], [], time.perf_counter()
+    with learner.gauge.phase("teach"):
+        for step in range(1, train.steps + 1):
+            error, settled = learner.step(rng)
+            errors.append(error)
+            held.append(settled / train.batch)
+            if step % 100 == 0 or step == train.steps:
+                recent, share = sorted(errors[-100:]), sum(held[-100:]) / len(held[-100:])
+                history.append({"step": step, "seconds": time.perf_counter() - start, "error": recent[len(recent) // 2], "settled": share})
+                if rank == 0:
+                    say(f"[GEODE 0005 {cfg.edition} {cfg.dim}D] step {step}/{train.steps}  error {100 * history[-1]['error']:.2f}%  "
+                        f"settled {100 * share:.1f}%  {history[-1]['seconds']:.0f}s")  # fmt: skip
     learner.maker.load_state_dict(learner.kept)
     return learner.maker.eval(), history
 
@@ -127,7 +130,8 @@ def _work(rank: int, world: int, cfg: CoarseConfig, train: TrainConfig, out: str
         torch.backends.cudnn.benchmark = True
     if world > 1:
         os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-        dist.init_process_group("nccl" if cuda else "gloo", rank=rank, world_size=world)
+        # One share of the bodies can take far longer to simulate than another, and the first done waits for it.
+        dist.init_process_group("nccl" if cuda else "gloo", rank=rank, world_size=world, timeout=timedelta(hours=24))
     place = Path(out)
     with Gauge([rank] if cuda else []) as gauge:
         share = train.bodies // world

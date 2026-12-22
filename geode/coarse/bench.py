@@ -22,7 +22,7 @@ from geode.coarse.classical import block_stiffness, classical_energy, plain_part
 from geode.coarse.elements import BoxMesh, Energy
 from geode.coarse.gauge import Gauge
 from geode.coarse.maker import COARSE_GENERATION, CoarseConfig, CoarseMaker
-from geode.coarse.solve import CycleSteps, DenseSteps, Nested, equilibrium
+from geode.coarse.solve import CycleSteps, DenseSteps, Nested, equilibrium, factor_of
 from geode.coarse.train import TrainConfig, learn, solve_dtype
 from geode.coarse.truth import FAMILIES, Bodies, FineBody, gather_bodies, held_by_one_face, march, simulate
 
@@ -178,11 +178,11 @@ def aim(maker: CoarseMaker, bodies: Bodies, fine: FineBody, rng: torch.Generator
             if last is not None:  # a step that did not help is halved and tried again
                 stride = torch.where(better[:, None], stride, 0.5 * stride)
             _, cells = coarse.force_and_stiffness(found.u, energy)
-            moves = torch.linalg.solve_ex(dense.matrix(cells), small[None] * unit[:, None, None] * free[:, :, None])[0]
+            moves = torch.cholesky_solve(small[None] * unit[:, None, None] * free[:, :, None], factor_of(dense.matrix(cells)))
             seen = see @ moves
             normal = seen.transpose(1, 2) @ seen
             damp = 1e-9 * normal.diagonal(dim1=1, dim2=2).mean(1)[:, None, None] * eye
-            newton = torch.linalg.solve(normal + damp, seen.transpose(1, 2) @ off[:, :, None])[:, :, 0]
+            newton = torch.cholesky_solve(seen.transpose(1, 2) @ off[:, :, None], factor_of(normal + damp))[:, :, 0]
             base = force if last is None else torch.where(better[:, None], force, last)
             stride = torch.where(better[:, None], newton, stride)
             last, best, u = base, torch.minimum(best, error), found.u

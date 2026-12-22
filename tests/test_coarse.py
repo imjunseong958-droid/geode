@@ -173,6 +173,24 @@ def test_the_gradient_through_a_settled_shape_is_true(flat_bodies):
         assert slope == pytest.approx((ends[0] - ends[1]) / 2e-5, rel=1e-4)
 
 
+def test_the_gradient_does_not_hang_on_how_many_threads_there_are():
+    mesh, threads = BoxMesh((4, 4, 4), 0.25), torch.get_num_threads()
+    young, free = 1 + 9 * torch.rand(8, 4, 4, 4, dtype=torch.float64), _held(mesh, 8)
+    load, found = 0.05 * mesh.shares().expand(8, -1), []
+    try:
+        for count in (1, 2):
+            torch.set_num_threads(count)
+            scale = torch.ones(8, dtype=torch.float64, requires_grad=True)
+            energy = isotropic(young * scale[:, None, None, None], torch.full_like(young, 0.3))
+            solved = equilibrium(mesh, energy, load, free, DenseSteps(mesh, free))
+            pull_back(mesh, energy, solved, free, 2 * solved.u).backward()
+            found.append(scale.grad)
+    finally:
+        torch.set_num_threads(threads)
+    assert bool((found[0] < 0).all())  # stiffer moves less
+    assert torch.allclose(found[0], found[1], rtol=1e-9)
+
+
 def test_there_are_two_editions_and_only_size_sets_them_apart():
     small, large = asdict(CoarseConfig.research()), asdict(CoarseConfig.scaled())
     assert {small["edition"], large["edition"]} == {"research", "scaled"}
@@ -203,6 +221,16 @@ def test_whatever_it_is_taught_its_cells_are_stable_and_know_no_units(dim):
     assert torch.allclose(made(1000.0), 1000 * one, rtol=1e-4, atol=1e-4 * float(values.max()))
 
 
+def test_however_far_its_weights_run_off_its_bodies_still_settle(flat_bodies):
+    maker, mesh = CoarseMaker(CoarseConfig.research(2, 4)), BoxMesh((4, 4), 0.25)
+    torch.nn.init.normal_(maker.out.weight, std=1e6)
+    with torch.no_grad():
+        energy = maker(flat_bodies.young, flat_bodies.poisson, *flat_bodies.by_cell())
+    assert all(bool(torch.isfinite(t).all()) for t in energy.tensors())
+    load, _, free = flat_bodies.by_dof()
+    assert bool(equilibrium(mesh, energy, load, free, DenseSteps(mesh, free)).ok.all())
+
+
 def test_untaught_it_says_what_theory_says_and_a_little_teaching_beats_theory():
     cfg, train = CoarseConfig.research(2, 4), TrainConfig(steps=80, batch=8)
     seen, unseen = (gather_bodies(seed, FAMILIES["same"], count, 2, 4, 6)[0] for seed, count in ((5, 24), (6, 40)))
@@ -219,7 +247,7 @@ def test_two_processes_teach_one_maker(tmp_path):
     train = TrainConfig(bodies=8, cells=2, steps=3, batch=2, simulate_at_once=4)
     maker, notes, used = run(CoarseConfig.research(2, 2), train, tmp_path, world=2)
     assert notes["train"]["bodies"] == 8 and notes["history"][-1]["step"] == 3
-    assert {"simulate", "read", "settle", "learn", "all"} <= set(used["seconds"])
+    assert {"simulate", "teach", "all"} <= set(used["seconds"]) and set(used["pieces"]) == {"read", "settle", "learn"}
     assert len(list(tmp_path.glob("bodies_*of2.pt"))) == 2
     assert float(maker.out.weight.abs().max()) > 0
 
@@ -247,9 +275,10 @@ def test_the_gauge_puts_each_reading_down_to_what_was_being_done():
     assert (first["busy"], first["idle_share"], first["memory_peak"]) == (45, 50, 4100)
     assert first["phases"]["settle"]["busy"] == 90 and first["phases"]["other"]["idle_share"] == 100
     assert report["gpus"]["1"]["phases"]["settle"]["idle_share"] == 100
-    table = gauge_table(merge_reports([report, {"seconds": {"settle": 7.0}, "gpus": {}}]))
+    table = gauge_table(merge_reports([report, {"seconds": {"settle": 7.0}, "pieces": {"read": 2.0}, "gpus": {}}]))
     assert "| 0 | settle | 7.0 | 90% | 0% | 86% |" in table
-    assert "No GPU was read" in gauge_table({"seconds": {"all": 1.0}, "gpus": {}})
+    assert table.endswith("Of which read 2.0 s.")
+    assert "No GPU was read" in gauge_table({"seconds": {"all": 1.0}, "pieces": {}, "gpus": {}})
 
 
 def test_the_gauge_reads_nvidia_smi_beside_the_work(tmp_path, monkeypatch):

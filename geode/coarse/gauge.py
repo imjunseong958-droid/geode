@@ -41,7 +41,7 @@ class Gauge:
 
     def __init__(self, gpus: Optional[list[int]] = None, every: float = 0.5):
         self.gpus = list(range(torch.cuda.device_count())) if gpus is None else gpus
-        self.every, self.readings, self.seconds = every, [], defaultdict(float)
+        self.every, self.readings, self.seconds, self.pieces = every, [], defaultdict(float), defaultdict(float)
         self._now, self._stop, self._thread, self._start = "other", threading.Event(), None, 0.0
 
     def __enter__(self) -> "Gauge":
@@ -75,14 +75,32 @@ class Gauge:
             self._stop.set()
             self._thread.join(timeout=15)
 
+    def _settle(self) -> None:
+        """Wait for what the GPUs were asked, so that time is put down to the work that took it."""
+        if torch.cuda.is_available():
+            for g in self.gpus:
+                torch.cuda.synchronize(g)
+
     @contextmanager
     def phase(self, name: str) -> Iterator[None]:
+        """Work of seconds or more: the GPUs' readings meanwhile are put down to it."""
         before, self._now, start = self._now, name, time.perf_counter()
         try:
             yield
         finally:
+            self._settle()
             self._now = before
             self.seconds[name] += time.perf_counter() - start
+
+    @contextmanager
+    def piece(self, name: str) -> Iterator[None]:
+        """A short part of a phase, only timed: a GPU's own figure for its load looks back up to a second."""
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            self._settle()
+            self.pieces[name] += time.perf_counter() - start
 
     def report(self) -> dict:
         """Seconds of each phase, and for each GPU, over all and by phase, how busy it was."""
@@ -106,16 +124,17 @@ class Gauge:
             gpus[g] = sum_up(rows) | {"phases": phases}
             if g in self.gpus and torch.cuda.is_available():
                 gpus[g]["torch_peak"] = torch.cuda.max_memory_allocated(g) / 2**20
-        return {"seconds": dict(self.seconds), "gpus": gpus}
+        return {"seconds": dict(self.seconds), "pieces": dict(self.pieces), "gpus": gpus}
 
 
 def merge_reports(reports: list[dict]) -> dict:
     """One report from those of several processes, each of which watched its own GPU."""
-    seconds: dict = {}
+    longest: dict = {"seconds": {}, "pieces": {}}
     for r in reports:
-        for k, v in r["seconds"].items():
-            seconds[k] = max(seconds.get(k, 0.0), v)
-    return {"seconds": seconds, "gpus": {g: v for r in reports for g, v in r["gpus"].items()}}
+        for kind, kept in longest.items():
+            for k, v in r[kind].items():
+                kept[k] = max(kept.get(k, 0.0), v)
+    return longest | {"gpus": {g: v for r in reports for g, v in r["gpus"].items()}}
 
 
 def gauge_table(report: dict) -> str:
@@ -129,4 +148,6 @@ def gauge_table(report: dict) -> str:
     if not report["gpus"]:
         lines = ["No GPU was read.", "", "| phase | seconds |", "|---|---:|"]
         lines += [f"| {k} | {v:.1f} |" for k, v in sorted(seconds.items(), key=lambda p: -p[1])]
+    if report["pieces"]:
+        lines += ["", "Of which " + ", ".join(f"{k} {v:.1f} s" for k, v in report["pieces"].items()) + "."]
     return "\n".join(lines)
