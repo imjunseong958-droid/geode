@@ -1,6 +1,6 @@
-"""Pure-Python (zero-torch) GEODE 0003 architectural specification — Single Source of Truth.
+"""Pure-Python (zero-torch) GEODE 0004 architectural specification — Single Source of Truth.
 
-Versioning policy: GEODE uses 4-digit zero-padded sequential revisions (`0001`, `0002`, `0003`, ...),
+Versioning policy: GEODE uses 4-digit zero-padded sequential revisions (`0001`, `0002`, `0003`, `0004`, ...),
 incremented by `+1` on every model/architecture update and mirrored to Industrial Kerf via
 `python3 -m geode.export_rust_mirror`.
 
@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 GEODE_MODEL_FAMILY = "geode"
-GEODE_MODEL_GENERATION = 3  # Bump by +1 on every GEODE update (0001 -> 0002 -> 0003 -> ...)
+GEODE_MODEL_GENERATION = 4  # Bump by +1 on every GEODE update (0001 -> 0002 -> 0003 -> ...)
 GEODE_MODEL_VERSION = f"{GEODE_MODEL_GENERATION:04d}"
 GEODE_NONCOMMERCIAL_LICENSE = "PolyForm-Noncommercial-1.0.0"
 
@@ -29,7 +29,7 @@ GEODE_COARSEST_REG_FLOOR = 1.0e-7  # eps_L = floor + span * sigmoid(logit) in [1
 GEODE_COARSEST_REG_SPAN = 1.0e-5
 GEODE_SGS_CLUMPING_MAX = 2.0  # beta_clump in [0, 2.0], exact 0.0 when e_sgs == 0 (Beer-Lambert limit)
 
-# Exact parity-graded O(3)-invariant scalar feature dimensions for GEODE 0003.
+# Exact parity-graded O(3)-invariant scalar feature dimensions for GEODE 0004.
 # Head-1 SPD Preconditioner (`node_enc`, `edge_mlp`, `rg_gain_mlp`) is strictly residual-free (Track 13)!
 GEODE_NODE_SCALARS = 15
 GEODE_EDGE_SCALARS = 17  # 8 geometric/spectral invariants + 9 canonical edge kinds (incl. Radiative Aniso & Acoustic Flux)
@@ -37,13 +37,13 @@ GEODE_MOM_SCALARS = 18  # Stage-1 nonlinear step / momentum / DAT r_trunc head (
 GEODE_RG_GAIN_SCALARS = 4
 GEODE_SGS_SCALARS = 8  # Track 10 + optional ZeroModel WKB wavevector anisotropy alignment
 
-# Output head widths for GEODE 0003 (single active revision).
+# Output head widths for GEODE 0004 (single active revision).
 GEODE_EDGE_OUT_CHANNELS = 4  # (w_par, w_perp, w_rot, w_prol)
 GEODE_SPD_OUT_CHANNELS = 5  # (omega_pol, omega_rot, omega_mass, scale_pol, scale_rot)
 GEODE_MOM_OUT_CHANNELS = 3  # (b1, b2, b3)
 GEODE_SGS_OUT_CHANNELS = 4  # (nu_diss, theta_rev, backscatter_gate, clumping_beta_raw) — Track 19
 GEODE_RG_GAIN_HIDDEN = 8
-GEODE_HYPER_LEN = 32  # Fixed packed hyperparameter vector length in .kmdl (GEODE 0003)
+GEODE_HYPER_LEN = 32  # Fixed packed hyperparameter vector length in .kmdl (GEODE 0004)
 
 # Canonical physical stalk kinds (0-cells).
 FIBER_DEFORMABLE = 0

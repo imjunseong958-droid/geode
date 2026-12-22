@@ -1359,99 +1359,6 @@ def _parallel_heavy_edge_aggregate(
     return cluster_id
 
 
-def _strength_of_connection_aggregate(
-    num_nodes: int,
-    edges: SheafEdgeBatch,
-    D_trace: Tensor,
-    fiber_kind: Tensor,
-    free_mask: Tensor,
-    max_cluster_size: int = 6,
-    parallel: bool = False,
-    D_inv_sqrt: Optional[Tensor] = None,
-    edge_W_tilde: Optional[Tensor] = None,
-    use_true_sheaf: bool = True,
-) -> Tensor:
-    """Fast deterministic, O(3)-tie-stable Strength-of-Connection AMG aggregation.
-
-    Groups strongly coupled free nodes of identical stalk kind into coarse supernodes
-    using energy-aware quantized affinity buckets. Supports both exact greedy CPU matching
-    and 100% GPU-vectorized parallel heavy-edge matching (`parallel=True`).
-    """
-    if parallel or (D_trace.is_cuda and num_nodes > 16):
-        return _parallel_heavy_edge_aggregate(
-            num_nodes,
-            edges,
-            D_trace,
-            fiber_kind,
-            free_mask,
-            max_cluster_size=max_cluster_size,
-            D_inv_sqrt=D_inv_sqrt,
-            edge_W_tilde=edge_W_tilde,
-            use_true_sheaf=use_true_sheaf,
-        )
-
-    device = D_trace.device
-    if edges.num_edges == 0 or num_nodes <= 1:
-        return torch.arange(num_nodes, dtype=torch.long, device=device)
-
-    aff_t = _compute_edge_affinity(
-        edges,
-        D_trace,
-        D_inv_sqrt=D_inv_sqrt,
-        edge_W_tilde=edge_W_tilde,
-        use_true_sheaf=use_true_sheaf,
-        fiber_kind=fiber_kind,
-        free_mask=free_mask,
-    )
-    src_cpu = edges.src.detach().cpu().tolist()
-    dst_cpu = edges.dst.detach().cpu().tolist()
-    aff_cpu = aff_t.detach().cpu().tolist()
-    kind_cpu = fiber_kind.detach().cpu().tolist()
-    free_cpu = free_mask.detach().cpu().tolist()
-
-    raw_scored: list[tuple[float, int, int]] = []
-    max_aff = 0.0
-    for u, v, aff in zip(src_cpu, dst_cpu, aff_cpu):
-        if u == v or not (free_cpu[u] and free_cpu[v]):
-            continue
-        if kind_cpu[u] != kind_cpu[v]:
-            continue
-        if aff > 0.0:
-            a, b = (u, v) if u < v else (v, u)
-            raw_scored.append((aff, a, b))
-            if aff > max_aff:
-                max_aff = aff
-
-    inv_bucket = 1.0e4 / max(max_aff, 1e-30)
-    scored = [(-int(round(aff * inv_bucket)), a, b) for aff, a, b in raw_scored]
-    scored.sort()
-
-    cluster_id = [-1] * num_nodes
-    cluster_size: list[int] = []
-
-    for _neg_b, u, v in scored:
-        cu, cv = cluster_id[u], cluster_id[v]
-        if cu == -1 and cv == -1:
-            cid = len(cluster_size)
-            cluster_id[u] = cid
-            cluster_id[v] = cid
-            cluster_size.append(2)
-        elif cu != -1 and cv == -1 and cluster_size[cu] < max_cluster_size:
-            cluster_id[v] = cu
-            cluster_size[cu] += 1
-        elif cv != -1 and cu == -1 and cluster_size[cv] < max_cluster_size:
-            cluster_id[u] = cv
-            cluster_size[cv] += 1
-
-    for i in range(num_nodes):
-        if cluster_id[i] == -1:
-            cid = len(cluster_size)
-            cluster_id[i] = cid
-            cluster_size.append(1)
-
-    return torch.tensor(cluster_id, dtype=torch.long, device=device)
-
-
 def _combine_nodal_metric(
     D_mass: Optional[Tensor], D_ext: Optional[Tensor]
 ) -> Optional[Tensor]:
@@ -2709,7 +2616,6 @@ def build_amg_hierarchy(
     use_native_6dof_gauge: bool = True,
     adaptive_levels: bool = True,
     max_levels: int = 8,
-    parallel_agg: bool = False,
     use_aniso_tensor_sheaf: bool = True,
     use_galerkin_coarse: bool = True,
 ) -> AmgHierarchy:
@@ -2867,14 +2773,13 @@ def build_amg_hierarchy(
             break
 
         D_trace = torch.diagonal(prev.D_phys, dim1=-2, dim2=-1).sum(dim=-1)
-        f2c = _strength_of_connection_aggregate(
+        f2c = _parallel_heavy_edge_aggregate(
             prev.num_nodes,
             prev.edges,
             D_trace,
             prev.fiber_kind,
             prev.free_mask,
             max_cluster_size=max_cluster_size,
-            parallel=parallel_agg,
             D_inv_sqrt=prev.D_inv_sqrt if use_aniso_tensor_sheaf else None,
             edge_W_tilde=prev.edge_W_tilde if use_aniso_tensor_sheaf else None,
             use_true_sheaf=use_true_sheaf,
