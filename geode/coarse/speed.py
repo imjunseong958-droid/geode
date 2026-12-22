@@ -55,7 +55,7 @@ class Answers:
     def read(self) -> Energy:
         """From what a body is made of to the energy of its coarse cells: once a body."""
         stiffness = block_stiffness(self.bodies.young.double(), self.bodies.poisson.double(), self.nested)
-        return self.maker(self.bodies.young, self.bodies.poisson, stiffness, plain_part(stiffness, self.bodies.dim))
+        return self.maker(self.bodies.young, self.bodies.poisson, stiffness, plain_part(stiffness, self.bodies.dim), self.bodies.free)
 
     def settle(self, energy: Energy):
         """From a force to a shape: once an answer."""
@@ -138,7 +138,7 @@ def reading(maker: CoarseMaker, bodies: Bodies, count: int) -> dict:
         a @ a
         best = max(best, 2 * n**3 / (clock(device) - start))
     b = bodies[torch.arange(count, device=device) % len(bodies)]
-    ask = (b.young, b.poisson, *b.by_cell())
+    ask = b.known()
     with torch.no_grad(), FlopCounterMode(display=False) as counter:
         maker(*ask)
     took = []

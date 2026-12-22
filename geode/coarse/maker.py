@@ -36,7 +36,7 @@ class CoarseConfig:
     edition: str = "research"
     dim: int = 3
     block: int = 4  # fine cells along each axis of a coarse one, a power of two
-    width: int = 16
+    width: int = 40
     depth: int = 2  # rounds of looking at the coarse cells next door
     ridges: int = 6
 
@@ -72,7 +72,7 @@ class CoarseMaker(nn.Module):
         pairs, w = strain_pairs(cfg.dim), cfg.width
         self.points, self.strains = 2**cfg.dim, len(pairs)
         self.sizes = [2, self.strains, self.strains * (self.strains - 1) // 2, cfg.ridges, cfg.ridges * self.strains]
-        self.stem = conv(3, w, 3, padding=1)
+        self.stem = conv(4, w, 3, padding=1)
         self.down = nn.ModuleList(conv(w, w, 4, stride=2, padding=1) for _ in range(int(math.log2(cfg.block))))
         self.near = nn.ModuleList(conv(w, w, 3, padding=1) for _ in range(cfg.depth))
         self.out = conv(w, self.points * sum(self.sizes), 1)
@@ -84,8 +84,20 @@ class CoarseMaker(nn.Module):
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
-    def forward(self, young: Tensor, poisson: Tensor, stiffness: Tensor, plain: Tensor, shift: Tensor | float = 0.0) -> Energy:
-        """`young`, `poisson` (body, *fine cells); `stiffness` and its `plain` part, what theory says of each coarse cell.
+    def walls(self, free: Tensor) -> Tensor:
+        """How much of each fine cell's corners is held, (body, *fine cells and `block` more on every side)."""
+        cfg, dtype = self.cfg, self.stem.weight.dtype
+        held = 1 - free.to(dtype)[:, None]
+        fine = tuple((n - 1) * cfg.block + 1 for n in free.shape[1:])
+        between = nnf.interpolate(held, size=fine, mode={2: "bilinear", 3: "trilinear"}[cfg.dim], align_corners=True)
+        every = nnf.pad((between > 0.999).to(dtype), (cfg.block,) * (2 * cfg.dim))  # held where all coarse nodes round it are
+        return {2: nnf.avg_pool2d, 3: nnf.avg_pool3d}[cfg.dim](every, 2, stride=1)[:, 0]
+
+    def forward(
+        self, young: Tensor, poisson: Tensor, stiffness: Tensor, plain: Tensor, free: Tensor, shift: Tensor | float = 0.0
+    ) -> Energy:
+        """`young`, `poisson` (body, *fine cells); `stiffness` and its `plain` part, what theory says of each coarse cell;
+        `free` (body, *coarse nodes), which of them may move: next to a wall a body gives less, next to nothing it gives more.
 
         `shift` moves the scale stiffness is read on, body by body; training uses it so that nothing hangs on it.
         """
@@ -93,7 +105,8 @@ class CoarseMaker(nn.Module):
         log = torch.log(young).to(dtype)
         read = (log - log.flatten(1).mean(1).reshape((-1,) + (1,) * cfg.dim) + shift) / math.log(10.0)
         x = torch.stack([torch.ones_like(read), read, 5 * (poisson.to(dtype) - 0.3)], 1)
-        h = nnf.silu(self.stem(nnf.pad(x, (cfg.block,) * (2 * cfg.dim))))  # nothing at all lies beyond the body
+        x = nnf.pad(x, (cfg.block,) * (2 * cfg.dim))  # nothing at all lies beyond the body, save where it is held
+        h = nnf.silu(self.stem(torch.cat([x, self.walls(free)[:, None]], 1)))
         for layer in self.down:
             h = nnf.silu(layer(h))
         for layer in self.near:

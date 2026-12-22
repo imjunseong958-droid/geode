@@ -96,7 +96,7 @@ def worth(maker: CoarseMaker, bodies: Bodies, fine: FineBody) -> dict:
 
     def read() -> Energy:
         with torch.no_grad():
-            return maker(bodies.young, bodies.poisson, *theory(at)[:2])
+            return maker(bodies.young, bodies.poisson, *theory(at)[:2], bodies.free)
 
     coarse("geode", at, *_timed(read, device))
     (_, _, energy), once = _timed(lambda: theory(at), device)

@@ -28,7 +28,7 @@ def main() -> None:
     parser.add_argument("--test-bodies", type=int, default=64)
     parser.add_argument("--teach-only", action="store_true", help="leave the tests of what it learned for later")
     for f in fields(TrainConfig):
-        name, instead = f.name.replace("_", "-"), f"in place of the edition's own (research: {f.default})"
+        name, instead = f.name.replace("_", "-"), f"in place of the edition's own (research: {getattr(TrainConfig.of('research'), f.name)})"
         parser.add_argument(f"--{name}", type=type(f.default), default=None, help=instead)
     args = parser.parse_args()
     cfg = getattr(CoarseConfig, args.edition)(args.dim, args.block)

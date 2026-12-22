@@ -20,10 +20,10 @@ There are two editions, alike in everything but size and the amount they learn f
 
 | Edition | For | Parameters (3D) | Taught on |
 |---|---|---:|---:|
-| **Research** | trying ideas and drawing benchmarks, small and quick | `56,808` | 1,024 bodies |
-| **Scaled** | the same thing grown, to be used | `3,944,968` | 16,384 bodies |
+| **Research** | trying ideas and drawing benchmarks, small and quick | `317,040` | 1,024 bodies, and 4,096 more under small forces alone |
+| **Scaled** | the same thing grown, to be used | `3,948,424` | 16,384 bodies, and as many under small forces alone |
 
-First figures of **Research** in 3D, taught on 608 bodies for 1,500 steps on one CPU core (21 minutes, after some 25 on four cores to simulate the bodies). `theory` is classical homogenisation on the same 64 cells; the truth has 4,096. Errors are medians over bodies never seen, in % of the true motion.
+First figures of **Research** in 3D, from before it grew to this size and learned from small forces (56,808 parameters), taught on 608 bodies for 1,500 steps on one CPU core (21 minutes, after some 25 on four cores to simulate the bodies). `theory` is classical homogenisation on the same 64 cells; the truth has 4,096. Errors are medians over bodies never seen, in % of the true motion.
 
 | | theory | Research |
 |---|---:|---:|

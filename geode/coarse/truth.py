@@ -56,6 +56,11 @@ class Bodies:
     load: Tensor  # (body, *coarse nodes, dim)
     mean: Tensor  # the true mean motion round each coarse node, alike
     free: Tensor  # (body, *coarse nodes)
+    # Small forces, and the mean motion each gives rise to: at rest, and from the shape the load has settled the body in.
+    # They need no search, only one more solve with a matrix that is there already, and teach far more than one shape does.
+    pushes: Tensor  # (body, *coarse nodes, forces, dim)
+    moves: Tensor  # alike
+    moves_there: Tensor
 
     def __len__(self) -> int:
         return self.young.shape[0]
@@ -80,6 +85,10 @@ class Bodies:
     def by_cell(self) -> tuple[Tensor, Tensor]:
         return self.stiffness.flatten(1, self.dim), self.plain.flatten(1)
 
+    def known(self) -> tuple[Tensor, ...]:
+        """What the maker is given of them."""
+        return self.young, self.poisson, *self.by_cell(), self.free
+
     def by_dof(self) -> tuple[Tensor, Tensor, Tensor]:
         """Load, mean motion and freedom."""
         free = self.free[..., None].expand(self.load.shape)
@@ -103,7 +112,8 @@ class Bodies:
         was = [pairs.index(tuple(sorted((axes[a], axes[b])))) for a, b in pairs]
         s = torch.stack([sign[a] * sign[b] for a, b in pairs])
         stiffness = scalar(self.stiffness)[..., was, :][..., was] * s[:, None] * s
-        return Bodies(scalar(self.young), scalar(self.poisson), stiffness, scalar(self.plain), vector(self.load), vector(self.mean), scalar(self.free))
+        return Bodies(scalar(self.young), scalar(self.poisson), stiffness, scalar(self.plain), vector(self.load), vector(self.mean), scalar(self.free),
+                      vector(self.pushes), vector(self.moves), vector(self.moves_there))  # fmt: skip
 
 
 def all_turns(dim: int) -> list[tuple[tuple[int, ...], tuple[bool, ...]]]:
@@ -165,10 +175,34 @@ class FineBody:
     u: Tensor
 
 
+def small_moves(nested: Nested, steps: CycleSteps, energy: Energy, u: Tensor, pushes: Tensor) -> Tensor:
+    """How fine bodies in shape `u` move under small forces, both (body, dofs, forces), to a part in a thousand."""
+    mesh, free = nested.fine, steps.free.double()[:, :, None]
+    _, cells = mesh.force_and_stiffness(u, energy)
+    asked = pushes * free
+    found, over, size = torch.zeros_like(asked), asked, asked.norm(dim=1)
+    for _ in range(5):  # single precision may not get there in one go
+        found = found + steps(cells, over, 5e-4)[0]
+        over = asked - mesh.scatter(cells @ found[:, mesh.cell_dofs]) * free
+        if bool((over.norm(dim=1) <= 1e-3 * size).all()):
+            break
+    return found
+
+
+def _seen(nested: Nested, change, v: Tensor) -> Tensor:
+    """Many fine forces or motions, (body, dofs, forces), as `change` gives them to the coarse mesh: (body, *coarse nodes, forces, dim)."""
+    fine, c = nested.fine, nested.coarse
+    out = change(v.reshape(v.shape[0], fine.nodes, -1))
+    return out.reshape((v.shape[0],) + c.node_shape + (fine.dim, -1)).transpose(-1, -2).float()
+
+
 def simulate(
-    rng: torch.Generator, family: Family, count: int, dim: int, block: int, cells: int, inner: Optional[torch.dtype] = None
-) -> tuple[Bodies, FineBody]:
-    """Draw bodies and find their true shapes, to a part in a million of the force on them.
+    rng: torch.Generator, family: Family, count: int, dim: int, block: int, cells: int, inner: Optional[torch.dtype] = None,
+    pushes: int = 0, only_small: bool = False,
+) -> tuple[Bodies, FineBody]:  # fmt: skip
+    """Draw bodies and find their true shapes, to a part in a million of the force on them, and how `pushes` small forces
+    move each. With `only_small` the search for the shape is left out, and with it nine tenths of the work: load and mean
+    motion are then nought.
 
     Those not settled in `MOST_STEPS` are left out: in them some soft cell is crushed to a few hundredths of itself, where
     a mesh this fine is no truth either, and one of them would hold up its whole batch.
@@ -179,38 +213,48 @@ def simulate(
     fine = BoxMesh(shape, 1.0 / shape[0], device)
     nested = Nested(fine, block)
     young, poisson = draw_materials(rng, family, count, shape, block)
-    energy, load = isotropic(young, poisson), draw_force(rng, count, fine)
+    energy = isotropic(young, poisson)
     free_nodes = held_by_one_face(fine, count)
     free = free_nodes[..., None].expand(free_nodes.shape + (dim,)).reshape(count, -1)
     steps = CycleSteps(nested, free, inner)
-    _, rest = fine.force_and_stiffness(torch.zeros_like(load), energy)
-    first, _ = steps(rest, load * free, 1e-3)
-    size = first.reshape(count, -1, dim).square().sum(2).mean(1).sqrt()
-    load = load * (_uniform(rng, family.push, count) / size)[:, None]
-    half = equilibrium(fine, energy, 0.5 * load, free, steps, tol=1e-2, most=MOST_STEPS)
-    full = equilibrium(fine, energy, load, free, steps, start=half.u, tol=1e-6, most=MOST_STEPS)
+    rest = torch.zeros((count, fine.dofs), dtype=torch.float64, device=device)
+    load, u, good = rest, rest, torch.ones(count, dtype=torch.bool, device=device)
+    if not only_small:
+        load = draw_force(rng, count, fine)
+        first, _ = steps(fine.force_and_stiffness(rest, energy)[1], load * free, 1e-3)
+        size = first.reshape(count, -1, dim).square().sum(2).mean(1).sqrt()
+        load = load * (_uniform(rng, family.push, count) / size)[:, None]
+        half = equilibrium(fine, energy, 0.5 * load, free, steps, tol=1e-2, most=MOST_STEPS)
+        full = equilibrium(fine, energy, load, free, steps, start=half.u, tol=1e-6, most=MOST_STEPS)
+        u, good = torch.where(full.ok[:, None], full.u, rest), full.ok
 
-    c, good = nested.coarse, full.ok
+    c = nested.coarse
     nodes = (count,) + c.node_shape
     stiffness = block_stiffness(young, poisson, nested)
+    small = [torch.zeros(nodes + (pushes, dim), device=device)] * 3
+    if pushes:
+        push = draw_force(rng, count * pushes, fine).reshape(count, pushes, -1).transpose(1, 2)
+        small[:2] = [_seen(nested, nested.restrict, push), _seen(nested, nested.read, small_moves(nested, steps, energy, rest, push))]
+        small[2] = small[2][..., :0, :] if only_small else _seen(nested, nested.read, small_moves(nested, steps, energy, u, push))
     bodies = Bodies(
         young.float(), poisson.float(),
         stiffness.reshape((count,) + c.shape + stiffness.shape[-2:]),
         plain_part(stiffness, dim).reshape((count,) + c.shape),
-        nested.restrict(load).reshape(nodes + (dim,)), nested.read(full.u).reshape(nodes + (dim,)), held_by_one_face(c, count),
+        nested.restrict(load).reshape(nodes + (dim,)), nested.read(u).reshape(nodes + (dim,)), held_by_one_face(c, count), *small,
     )  # fmt: skip
-    kept = FineBody(nested, energy.map(lambda t: t[good]), load[good], free[good], full.u[good])
+    kept = FineBody(nested, energy.map(lambda t: t[good]), load[good], free[good], u[good])
     return bodies[good], kept
 
 
 def gather_bodies(
-    seed: int, family: Family, count: int, dim: int, block: int, cells: int, device: torch.device | str = "cpu", batch: int = 16
-) -> tuple[Bodies, float]:
+    seed: int, family: Family, count: int, dim: int, block: int, cells: int, device: torch.device | str = "cpu", batch: int = 16,
+    pushes: int = 0, only_small: bool = False,
+) -> tuple[Bodies, float]:  # fmt: skip
     """`count` bodies, and what share of those drawn settled; the same seed gives the same ones."""
     rng = torch.Generator(device).manual_seed(seed)
     parts, have, drawn = [], 0, 0
     while have < count:
-        parts.append(simulate(rng, family, batch, dim, block, cells)[0])
+        parts.append(simulate(rng, family, batch, dim, block, cells, pushes=pushes, only_small=only_small)[0])
         have, drawn = have + len(parts[-1]), drawn + batch
         if drawn >= 20 * count + 100:
             raise RuntimeError(f"only {have} of {drawn} bodies settled")
