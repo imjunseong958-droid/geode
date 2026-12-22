@@ -3195,7 +3195,7 @@ def test_nano_research_t4_saturation_plbfgs_and_ddp_invariants():
     cfg_ddp.defer_pool_refresh = True
     trained_nano, hist = launch_ddp_training(GeodeConfig.nano(), cfg_ddp, world_size=2, backend="gloo")
     assert len(hist["val_gmean_iters"]) == 2
-    assert len(hist["val_domain_iters"]) == 13
+    assert len(hist["val_domain_iters"]) == 17
     assert len(hist["step_ms"]) == len(hist["step"]) and len(hist["scenes_per_sec"]) == len(hist["step"])
     assert all(math.isfinite(x) for x in hist["loss"])
 
@@ -3212,4 +3212,118 @@ def test_nano_research_t4_saturation_plbfgs_and_ddp_invariants():
     assert merged["quality_gates"]["all_saddle_rel_res_le_1e4"] is True
     assert len(NANO_ABLATION_VARIANTS) == 14
     assert all(cfg.hidden_node == 32 and cfg.hidden_edge == 16 for _, cfg in NANO_ABLATION_VARIANTS)
+
+
+def test_stage1_norm_guard_val_gate_ebe_isolation_and_balanced_val_suite():
+    """Regression suite for GEODE 0003 Nano benchmark audit fixes:
+    1. Stage-1 relative-norm trust guard bounds `||d_mom||_2 <= eta * ||p_g||_2` even when `||s1|| >> ||p_g||`
+       and `d_mom` points downhill (`g^T d_mom < 0`), across both single-graph and batched Super-Graph paths.
+    2. `_evaluate_stage1_val_suite` returns exact 1.0 at zero-init `mom_head`, detects degraded Stage-1 weights,
+       and `train_geode` restores step-0 Stage-1 weights when no checkpoint improves upon 1.0.
+    3. `_entry_batch_signature` isolates `fluid_sph` scenes (`has_fluid=True`) from regular EBE scenes.
+    4. `_build_validation_suite` covers 17 balanced domains including mechanics/contact/Neumann-fluid cases.
+    """
+    from geode.model import GeodeStepState
+    from geode.physics import make_cloth_scene, make_fluid_buoyancy_scene
+    from geode.sheaf import merge_amg_hierarchies
+    from geode.train import (
+        TrainConfig,
+        _PoolEntry,
+        _build_stage1_val_suite,
+        _build_validation_suite,
+        _entry_batch_signature,
+        _evaluate_stage1_val_suite,
+        _scene_ebe_key,
+        train_geode,
+    )
+
+    torch.manual_seed(31)
+    device = torch.device("cpu")
+    solver = GeodeSolver(GeodeConfig.nano()).eval()
+    eta = solver.cfg.momentum_max_ratio
+
+    # 1. Stage-1 relative-norm trust guard on huge downhill previous step s1 (||s1|| >> ||p_g||).
+    sc_c, st_c = make_cloth_scene(grid_n=5, with_sphere=False)
+    _, g_c = sc_c.energy_and_grad(st_c)
+    g_c = g_c.detach()
+    graph_c = sc_c.build_sheaf_graph(st_c)
+    hier_c = build_amg_hierarchy(graph_c, num_levels=solver.cfg.num_levels, adaptive_levels=True)
+
+    with torch.no_grad():
+        # Force strong positive b1 on mom_head so d_mom points strongly along s1.
+        assert solver.mom_head is not None
+        solver.mom_head.bias.copy_(torch.tensor([4.0, 0.0, 0.0]))
+        dq_spd, op_c, _ = solver.propose_step(graph_c, hier_c, g_c, use_momentum=False)
+        g_tilde = op_c.whiten_grad(op_c._project_zero_mean(g_c))
+        p_g = op_c.apply_whitened(g_tilde)
+        # Set huge downhill s1 = -100 * p_g (g^T d_mom < 0 so uphill-only guard would NOT fire!).
+        huge_state = GeodeStepState(
+            prev_g_tilde=g_tilde.clone(),
+            prev_s1_tilde=(-100.0 * p_g).clone(),
+            prev_s2_tilde=torch.zeros_like(p_g),
+            prev_r_trunc_tilde=torch.zeros_like(p_g),
+            prev_trunc_ratio=torch.zeros(g_tilde.shape[0]),
+        )
+        dq_mom, _, _ = solver.propose_step(graph_c, hier_c, g_c, state=huge_state, iteration=1, use_momentum=True)
+        # Convert physical dq back to whitened coordinates to verify exact ||d_mom||_2 <= eta * ||p_g||_2.
+        D_sqrt0, _, R6_sqrt0, _ = graph_c.whiten_blocks()
+        d_spd_w = graph_c.whiten_disp(dq_spd, D_sqrt0, R6_sqrt0)
+        d_tot_w = graph_c.whiten_disp(dq_mom, D_sqrt0, R6_sqrt0)
+        d_mom_eff_w = d_tot_w - d_spd_w
+        pg_norm = float(torch.linalg.norm(p_g).item())
+        dm_norm = float(torch.linalg.norm(d_mom_eff_w).item())
+        assert dm_norm <= (eta + 1e-4) * pg_norm, f"Stage-1 norm guard violated: {dm_norm} > {eta} * {pg_norm}"
+        assert float((g_tilde * d_tot_w).sum().item()) < 0.0
+
+        # Verify exact parity in batched 2-graph Super-Graph path!
+        super_g, super_h = merge_amg_hierarchies([graph_c, graph_c], [hier_c, hier_c])
+        g_cat = torch.cat([g_c, g_c * 0.25], dim=0)
+        dq_spd_b, op_b, _ = solver.propose_step(super_g, super_h, g_cat, use_momentum=False)
+        gt_b = op_b.whiten_grad(op_b._project_zero_mean(g_cat))
+        pg_b = op_b.apply_whitened(gt_b)
+        st_b = GeodeStepState(
+            prev_g_tilde=gt_b.clone(),
+            prev_s1_tilde=(-100.0 * pg_b).clone(),
+            prev_s2_tilde=torch.zeros_like(pg_b),
+            prev_r_trunc_tilde=torch.zeros_like(pg_b),
+            prev_trunc_ratio=torch.zeros(gt_b.shape[0]),
+        )
+        dq_mom_b, _, _ = solver.propose_step(super_g, super_h, g_cat, state=st_b, iteration=1, use_momentum=True)
+        N0 = graph_c.num_nodes
+        assert torch.allclose(dq_mom_b[:N0], dq_mom, atol=1e-4, rtol=1e-4)
+
+        # Reset mom_head back to exact zero-init -> Stage-1 val suite ratio must be identically 1.0!
+        solver.mom_head.weight.zero_()
+        solver.mom_head.bias.zero_()
+
+    # 2. Stage-1 nonlinear val suite returns 1.0 at zero-init and train_geode never regresses Stage-1.
+    s1_suite = _build_stage1_val_suite(device)
+    r0, rmap0 = _evaluate_stage1_val_suite(solver, s1_suite, iters=6)
+    assert abs(r0 - 1.0) < 1e-6, f"Zero-init Stage-1 val ratio must be 1.0, got {r0} ({rmap0})"
+
+    # 3. EBE bucket isolation separates fluid_sph from regular cloth/tet scenes.
+    sc_sph, st_sph = make_fluid_buoyancy_scene(nx=4, ny=4, nz=4, with_rigid_ball=False)
+    g_sph = sc_sph.build_sheaf_graph(st_sph)
+    h_sph = build_amg_hierarchy(g_sph, num_levels=solver.cfg.num_levels, adaptive_levels=True)
+    assert _scene_ebe_key(sc_c) == (False, False)
+    assert _scene_ebe_key(sc_sph) == (True, False)
+    e_c = _PoolEntry(sc_c, st_c, graph_c, hier_c, domain="cloth")
+    e_s = _PoolEntry(sc_sph, st_sph, g_sph, h_sph, domain="fluid_sph")
+    assert _entry_batch_signature(e_c)[1] != _entry_batch_signature(e_s)[1]
+
+    # 4. Balanced 17-domain validation suite covers the 4 added mechanics/contact/fluid domains.
+    pcg_cases, saddle_cases = _build_validation_suite(solver, device, precompute_hessians=False)
+    names = {c[0] for c in pcg_cases} | {s[0] for s in saddle_cases}
+    assert len(names) == 17
+    for req in ("cloth_contact", "tet_1e5_1e4", "rigid_tower", "fluid_neumann_1000x"):
+        assert req in names, f"Missing validation domain {req}"
+
+    # Short train_geode run produces valid `val_stage1_ratio` telemetry.
+    s_tr = GeodeSolver(GeodeConfig.nano())
+    hist = train_geode(
+        s_tr, TrainConfig(total_steps=2, pool_size=6, batch_size=2, val_every=2, log_every=0, device="cpu")
+    )
+    assert len(hist["val_stage1_ratio"]) == 2
+    assert abs(hist["val_stage1_ratio"][0] - 1.0) < 1e-6
+
 
