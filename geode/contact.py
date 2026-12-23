@@ -29,6 +29,14 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from geode.fm.deflation import (
+    BnnDeflatedOperator,
+    DeflationBasis,
+    LanczosRitzCertificate,
+    augment_contact_patch_basis,
+    lanczos_ritz_certificate,
+)
+from geode.fm.whitening import WhitenedOperator
 from geode.physics import ContactSpec, UnifiedScene, UnifiedState
 from geode.spec import FIBER_DEFORMABLE
 
@@ -270,6 +278,8 @@ class Held:
     free: float  # |u_free|_K reference scale
     rounds: int  # outer AL-SSN rounds taken
     looked: int  # active contact rows touched
+    pcg_iters: int = 0  # total inner active-set PCG iterations taken
+    ritz_cert: Optional[LanczosRitzCertificate] = None  # latest zero-matvec Lanczos-Sturm Ritz certificate
 
 
 def _coo_to_scipy_csr(mat: Tensor):
@@ -326,7 +336,82 @@ def _extract_block3_inv(mat: Tensor) -> Optional[Tensor]:
 
 
 def _apply_block3(inv_blocks: Tensor, v: Tensor) -> Tensor:
-    return torch.bmm(inv_blocks, v.view(-1, 3, 1)).reshape(-1)
+    if v.ndim == 1:
+        return torch.bmm(inv_blocks, v.view(-1, 3, 1)).reshape(-1)
+    nb, k = int(inv_blocks.shape[0]), int(v.shape[1])
+    return torch.bmm(inv_blocks, v.reshape(nb, 3, k)).reshape(nb * 3, k)
+
+
+def _pcg_solve_certified(
+    matvec: Callable[[Tensor], Tensor],
+    rhs: Tensor,
+    precond: Callable[[Tensor], Tensor],
+    x0: Optional[Tensor] = None,
+    tol: float = 1e-8,
+    max_iters: int = 250,
+    collect_ritz_vec: bool = False,
+    ritz_cond_threshold: float = 30.0,
+) -> tuple[Tensor, int, LanczosRitzCertificate, Optional[Tensor]]:
+    """Matrix-free PCG with zero-extra-matvec Lanczos-Sturm Ritz certificate & optional bottom Ritz vector."""
+    x = torch.zeros_like(rhs) if x0 is None else x0.clone()
+    r = rhs - matvec(x) if x0 is not None else rhs.clone()
+    rhs_norm = float(rhs.norm())
+    if rhs_norm <= 1e-30:
+        return x, 0, lanczos_ritz_certificate([], []), None
+    z = precond(r)
+    p = z.clone()
+    rz = float(r @ z)
+    if rz <= 0.0:
+        return x, 0, lanczos_ritz_certificate([], []), None
+    target = (tol * rhs_norm) ** 2
+    alphas: list[float] = []
+    betas: list[float] = []
+    z_units: list[Tensor] = []
+    max_store = 128
+    last_beta: Optional[float] = None
+    iters = 0
+    for iters in range(1, max_iters + 1):
+        if collect_ritz_vec and len(z_units) < max_store:
+            z_units.append(z / math.sqrt(max(rz, 1e-300)))
+        Ap = matvec(p)
+        pAp = float(p @ Ap)
+        if pAp <= 1e-300:
+            break
+        alpha = rz / pAp
+        alphas.append(alpha)
+        x = x + alpha * p
+        r = r - alpha * Ap
+        if float(r @ r) <= target:
+            z_end = precond(r)
+            last_beta = max(0.0, float(r @ z_end)) / max(rz, 1e-300)
+            break
+        z = precond(r)
+        rz_new = float(r @ z)
+        if rz_new <= 0.0:
+            betas.append(0.0)
+            break
+        beta = rz_new / rz
+        betas.append(beta)
+        p = z + beta * p
+        rz = rz_new
+
+    cert = lanczos_ritz_certificate(
+        alphas,
+        betas,
+        last_beta=last_beta,
+        compute_ritz_weights=collect_ritz_vec,
+    )
+    u_ritz: Optional[Tensor] = None
+    if (
+        collect_ritz_vec
+        and cert.ritz_weights is not None
+        and cert.cond_est > ritz_cond_threshold
+        and len(z_units) == len(cert.ritz_weights)
+        and len(z_units) > 0
+    ):
+        w = cert.ritz_weights.to(device=rhs.device, dtype=rhs.dtype)
+        u_ritz = torch.stack(z_units, dim=1) @ w
+    return x, iters, cert, u_ritz
 
 
 def _pcg_solve(
@@ -338,34 +423,7 @@ def _pcg_solve(
     max_iters: int = 250,
 ) -> tuple[Tensor, int]:
     """Matrix-free Preconditioned Conjugate Gradient for SPD systems."""
-    x = torch.zeros_like(rhs) if x0 is None else x0.clone()
-    r = rhs - matvec(x) if x0 is not None else rhs.clone()
-    rhs_norm = float(rhs.norm())
-    if rhs_norm <= 1e-30:
-        return x, 0
-    z = precond(r)
-    p = z.clone()
-    rz = float(r @ z)
-    if rz <= 0.0:
-        return x, 0
-    target = (tol * rhs_norm) ** 2
-    iters = 0
-    for iters in range(1, max_iters + 1):
-        Ap = matvec(p)
-        pAp = float(p @ Ap)
-        if pAp <= 1e-300:
-            break
-        alpha = rz / pAp
-        x = x + alpha * p
-        r = r - alpha * Ap
-        if float(r @ r) <= target:
-            break
-        z = precond(r)
-        rz_new = float(r @ z)
-        if rz_new <= 0.0:
-            break
-        p = z + (rz_new / rz) * p
-        rz = rz_new
+    x, iters, _, _ = _pcg_solve_certified(matvec, rhs, precond, x0=x0, tol=tol, max_iters=max_iters)
     return x, iters
 
 
@@ -381,11 +439,125 @@ def whole_system(matrix: Tensor) -> Answer:
     return lambda force: _solve_triangular_spd(L, force)
 
 
+class _ContactDeflationManager:
+    """Manages `BnnDeflatedOperator`, automatic `V_{dA}` contact-patch refresh, and dynamic Ritz injection."""
+
+    def __init__(
+        self,
+        K_base: Tensor,
+        v_theta: Tensor,
+        *,
+        enable_patch_augmentation: bool = True,
+        max_patch_modes: int = 8,
+        patch_smoother_sweeps: int = 6,
+        ritz_cond_threshold: float = 30.0,
+        max_ritz_injections: int = 4,
+        local_precond_factory: Optional[Callable[[Tensor], Callable[[Tensor], Tensor]]] = None,
+        coords: Optional[Tensor] = None,
+    ):
+        self.K_base = K_base.coalesce() if K_base.is_sparse else K_base
+        self.v_theta = v_theta.to(device=self.K_base.device, dtype=DOUBLE)
+        if self.v_theta.ndim == 1:
+            self.v_theta = self.v_theta.unsqueeze(1)
+        self.enable_patch_augmentation = bool(enable_patch_augmentation)
+        self.max_patch_modes = int(max_patch_modes)
+        self.patch_smoother_sweeps = int(patch_smoother_sweeps)
+        self.ritz_cond_threshold = float(ritz_cond_threshold)
+        self.max_ritz_injections = int(max_ritz_injections)
+        self.local_precond_factory = local_precond_factory
+        self.coords = coords
+
+        self._active_key: Optional[tuple] = None
+        self._w_ha: Optional[WhitenedOperator] = None
+        self._bnn: Optional[BnnDeflatedOperator] = None
+        self._injections_cur: int = 0
+        self.total_ritz_injections: int = 0
+        self.patch_refreshes: int = 0
+
+    def get_preconditioner(
+        self,
+        HA_t: Tensor,
+        CA_t: Optional[Tensor],
+        rho: float,
+        active_key: tuple,
+    ) -> Callable[[Tensor], Tensor]:
+        if self._active_key != active_key or self._w_ha is None or self._bnn is None:
+            w_ha = WhitenedOperator.from_matrix(HA_t.coalesce() if HA_t.is_sparse else HA_t)
+            n = w_ha.n
+            local_pre_raw: Optional[Callable[[Tensor], Tensor]] = None
+            base_pre_tilde: Optional[Callable[[Tensor], Tensor]] = None
+
+            if self.local_precond_factory is not None:
+                local_pre_raw = self.local_precond_factory(HA_t)
+                base_pre_tilde = lambda z_t, _w=w_ha, _lp=local_pre_raw: _w.whiten_sol(  # noqa: E731
+                    _lp(_w.whiten_sol(z_t)).to(device=_w.device, dtype=DOUBLE)
+                )
+            elif n % 3 == 0:
+                inv_b3 = _extract_block3_inv(HA_t)
+                if inv_b3 is not None:
+                    local_pre_raw = lambda v, _ib=inv_b3: _apply_block3(_ib, v)  # noqa: E731
+                    base_pre_tilde = lambda z_t, _w=w_ha, _ib=inv_b3: _w.whiten_sol(  # noqa: E731
+                        _apply_block3(_ib, _w.whiten_sol(z_t))
+                    )
+
+            if self.enable_patch_augmentation and CA_t is not None and int(CA_t.shape[0]) > 0 and rho > 0.0:
+                V_raw = augment_contact_patch_basis(
+                    self.K_base,
+                    w_ha,
+                    CA_t,
+                    rho,
+                    self.v_theta,
+                    local_precond=local_pre_raw,
+                    coords=self.coords,
+                    max_patch_modes=self.max_patch_modes,
+                    smoother_sweeps=self.patch_smoother_sweeps,
+                )
+                self.patch_refreshes += 1
+            else:
+                V_raw = self.v_theta
+
+            V_tilde = w_ha.whiten_sol(V_raw)
+            basis = DeflationBasis.build(w_ha, V_theta=V_tilde, smooth_steps=0)
+            self._active_key = active_key
+            self._w_ha = w_ha
+            self._bnn = BnnDeflatedOperator(basis, base_precond=base_pre_tilde)
+            self._injections_cur = 0
+
+        def apply_raw(r_raw: Tensor) -> Tensor:
+            assert self._w_ha is not None and self._bnn is not None
+            r64 = r_raw.to(device=self._w_ha.device, dtype=DOUBLE)
+            return self._w_ha.unwhiten_sol(self._bnn.apply_whitened(self._w_ha.whiten_rhs(r64))).to(r_raw.dtype)
+
+        return apply_raw
+
+    def maybe_inject_ritz(self, cert: LanczosRitzCertificate, u_ritz_raw: Optional[Tensor]) -> bool:
+        if (
+            self._w_ha is None
+            or self._bnn is None
+            or u_ritz_raw is None
+            or cert.cond_est <= self.ritz_cond_threshold
+            or self._injections_cur >= self.max_ritz_injections
+        ):
+            return False
+        u_tilde = self._w_ha.whiten_sol(u_ritz_raw.to(device=self._w_ha.device, dtype=DOUBLE))
+        new_basis = self._bnn.basis.append_ritz_vector(self._w_ha, u_tilde)
+        if new_basis.rank > self._bnn.basis.rank:
+            self._bnn.basis = new_basis
+            self._injections_cur += 1
+            self.total_ritz_injections += 1
+            return True
+        return False
+
+
 class MatrixFreeALSSN:
     """Matrix-Free Augmented Lagrangian / Semismooth Newton contact solver.
 
-    Accepts an optional `preconditioner_factory(K) -> Callable[[Tensor], Tensor]` (e.g. a cached
-    `GEODE 0006` BNN-deflated `SpdOperator`) to accelerate the matrix-free PCG inner solves.
+    Supports:
+    - Optional `preconditioner_factory(K) -> Callable[[Tensor], Tensor]`
+    - Track 3B BNN deflation (`deflation_basis` / `deflation_basis_factory`) with automatic
+      contact-boundary augmentation `V_{dA}` (`enable_contact_patch_augmentation=True`),
+      optional local smoother `local_precond_factory`, and zero-extra-matvec
+      `LanczosRitzCertificate` with dynamic rank-1 Ritz vector injection.
     """
 
     def __init__(
@@ -393,17 +565,58 @@ class MatrixFreeALSSN:
         preconditioner_factory: Optional[Callable[[Tensor], Callable[[Tensor], Tensor]]] = None,
         pcg_tol: float = 1e-7,
         pcg_max_iters: int = 200,
+        *,
+        deflation_basis: Optional[Tensor] = None,
+        deflation_basis_factory: Optional[Callable[[Tensor], Tensor]] = None,
+        local_precond_factory: Optional[Callable[[Tensor], Callable[[Tensor], Tensor]]] = None,
+        enable_contact_patch_augmentation: bool = True,
+        max_patch_modes: int = 8,
+        patch_smoother_sweeps: int = 6,
+        ritz_cond_threshold: float = 30.0,
+        max_ritz_injections: int = 4,
+        coords: Optional[Tensor] = None,
     ):
         self.preconditioner_factory = preconditioner_factory
         self.pcg_tol = pcg_tol
         self.pcg_max_iters = pcg_max_iters
+        self.deflation_basis = deflation_basis
+        self.deflation_basis_factory = deflation_basis_factory
+        self.local_precond_factory = local_precond_factory
+        self.enable_contact_patch_augmentation = enable_contact_patch_augmentation
+        self.max_patch_modes = max_patch_modes
+        self.patch_smoother_sweeps = patch_smoother_sweeps
+        self.ritz_cond_threshold = ritz_cond_threshold
+        self.max_ritz_injections = max_ritz_injections
+        self.coords = coords
+        self.last_ritz_cert: Optional[LanczosRitzCertificate] = None
+        self.last_pcg_iters: int = 0
+
+    def _resolve_basis(self, matrix: Tensor) -> Optional[Tensor]:
+        if self.deflation_basis is not None:
+            return self.deflation_basis
+        if self.deflation_basis_factory is not None:
+            return self.deflation_basis_factory(matrix)
+        return None
 
     def __call__(self, matrix: Tensor) -> Answer:
         """Return an SPD linear solver `Answer` for unconstrained `K u = f` using matrix-free PCG."""
         K = matrix.coalesce()
         inv_b3 = _extract_block3_inv(K)
         inv_d = 1.0 / _extract_diag(K).clamp_min(1e-30)
-        ext_pre = self.preconditioner_factory(K) if self.preconditioner_factory is not None else None
+        v_theta = self._resolve_basis(K)
+        if v_theta is not None and v_theta.numel() > 0:
+            mgr = _ContactDeflationManager(
+                K,
+                v_theta,
+                enable_patch_augmentation=False,
+                local_precond_factory=self.local_precond_factory,
+                coords=self.coords,
+            )
+            ext_pre: Optional[Callable[[Tensor], Tensor]] = mgr.get_preconditioner(K, None, 0.0, ("unconstrained",))
+        elif self.preconditioner_factory is not None:
+            ext_pre = self.preconditioner_factory(K)
+        else:
+            ext_pre = None
 
         def precond(v: Tensor) -> Tensor:
             if ext_pre is not None:
@@ -414,49 +627,147 @@ class MatrixFreeALSSN:
 
         def _answer(rhs: Tensor) -> Tensor:
             if rhs.ndim == 1:
-                x, _ = _pcg_solve(lambda v: K @ v, rhs, precond, tol=self.pcg_tol, max_iters=self.pcg_max_iters)
+                x, it, cert, _ = _pcg_solve_certified(
+                    lambda v: K @ v, rhs, precond, tol=self.pcg_tol, max_iters=self.pcg_max_iters
+                )
+                self.last_pcg_iters = it
+                self.last_ritz_cert = cert
                 return x
             cols = []
+            total_it = 0
+            last_cert: Optional[LanczosRitzCertificate] = None
             for j in range(rhs.shape[1]):
-                x, _ = _pcg_solve(lambda v: K @ v, rhs[:, j], precond, tol=self.pcg_tol, max_iters=self.pcg_max_iters)
+                x, it, cert, _ = _pcg_solve_certified(
+                    lambda v: K @ v, rhs[:, j], precond, tol=self.pcg_tol, max_iters=self.pcg_max_iters
+                )
+                total_it += it
+                last_cert = cert
                 cols.append(x)
+            self.last_pcg_iters = total_it
+            self.last_ritz_cert = last_cert
             return torch.stack(cols, dim=1)
 
         return _answer
 
+    def solve_contact(
+        self,
+        matrix: Tensor,
+        force: Tensor,
+        floor: Tensor,
+        rows: Tensor,
+        least: Tensor,
+        *,
+        answer: Optional[Answer] = None,
+        guess: Optional[Tensor] = None,
+        within: float = 0.01,
+        most: int = 40,
+        use_torch_path: bool = False,
+    ) -> Held:
+        """Solve one certified contact step with BNN deflation, `V_{dA}` augmentation & Ritz certification."""
+        v_theta = self._resolve_basis(matrix)
+        held = hold_apart(
+            matrix,
+            force,
+            floor,
+            rows,
+            least,
+            answer=answer,
+            guess=guess,
+            within=within,
+            most=most,
+            preconditioner_factory=self.preconditioner_factory,
+            use_torch_path=use_torch_path,
+            deflation_basis=v_theta,
+            enable_contact_patch_augmentation=self.enable_contact_patch_augmentation,
+            local_precond_factory=self.local_precond_factory,
+            max_patch_modes=self.max_patch_modes,
+            patch_smoother_sweeps=self.patch_smoother_sweeps,
+            ritz_cond_threshold=self.ritz_cond_threshold,
+            max_ritz_injections=self.max_ritz_injections,
+            coords=self.coords,
+        )
+        self.last_pcg_iters = held.pcg_iters
+        self.last_ritz_cert = held.ritz_cert
+        return held
 
-def _pcg_solve_np(matvec, rhs, precond, x0=None, tol: float = 1e-7, max_iters: int = 300):
-    """Pure-NumPy matrix-free Preconditioned CG (zero PyTorch dispatch overhead on CPU)."""
+
+def _pcg_solve_np_certified(
+    matvec,
+    rhs,
+    precond,
+    x0=None,
+    tol: float = 1e-7,
+    max_iters: int = 300,
+    collect_ritz_vec: bool = False,
+    ritz_cond_threshold: float = 30.0,
+):
+    """Pure-NumPy matrix-free PCG with zero-extra-matvec Lanczos-Sturm Ritz certificate."""
     import numpy as np
 
     x = np.zeros_like(rhs) if x0 is None else x0.copy()
     r = rhs - matvec(x) if x0 is not None else rhs.copy()
     rhs_norm = float(np.linalg.norm(rhs))
     if rhs_norm <= 1e-30:
-        return x, 0
+        return x, 0, lanczos_ritz_certificate([], []), None
     z = precond(r)
     p = z.copy()
     rz = float(np.dot(r, z))
     if rz <= 0.0:
-        return x, 0
+        return x, 0, lanczos_ritz_certificate([], []), None
     target = (tol * rhs_norm) ** 2
+    alphas: list[float] = []
+    betas: list[float] = []
+    z_units: list[np.ndarray] = []
+    max_store = 128
+    last_beta: Optional[float] = None
     iters = 0
     for iters in range(1, max_iters + 1):
+        if collect_ritz_vec and len(z_units) < max_store:
+            z_units.append(z / math.sqrt(max(rz, 1e-300)))
         Ap = matvec(p)
         pAp = float(np.dot(p, Ap))
         if pAp <= 1e-300:
             break
         alpha = rz / pAp
+        alphas.append(alpha)
         x += alpha * p
         r -= alpha * Ap
         if float(np.dot(r, r)) <= target:
+            z_end = precond(r)
+            last_beta = max(0.0, float(np.dot(r, z_end))) / max(rz, 1e-300)
             break
         z = precond(r)
         rz_new = float(np.dot(r, z))
         if rz_new <= 0.0:
+            betas.append(0.0)
             break
-        p = z + (rz_new / rz) * p
+        beta = rz_new / rz
+        betas.append(beta)
+        p = z + beta * p
         rz = rz_new
+
+    cert = lanczos_ritz_certificate(
+        alphas,
+        betas,
+        last_beta=last_beta,
+        compute_ritz_weights=collect_ritz_vec,
+    )
+    u_ritz = None
+    if (
+        collect_ritz_vec
+        and cert.ritz_weights is not None
+        and cert.cond_est > ritz_cond_threshold
+        and len(z_units) == len(cert.ritz_weights)
+        and len(z_units) > 0
+    ):
+        w = cert.ritz_weights.detach().cpu().numpy()
+        u_ritz = np.stack(z_units, axis=1) @ w
+    return x, iters, cert, u_ritz
+
+
+def _pcg_solve_np(matvec, rhs, precond, x0=None, tol: float = 1e-7, max_iters: int = 300):
+    """Pure-NumPy matrix-free Preconditioned CG (zero PyTorch dispatch overhead on CPU)."""
+    x, iters, _, _ = _pcg_solve_np_certified(matvec, rhs, precond, x0=x0, tol=tol, max_iters=max_iters)
     return x, iters
 
 
@@ -511,19 +822,44 @@ def hold_apart(
     most: int = 40,
     preconditioner_factory: Optional[Callable[[Tensor], Callable[[Tensor], Tensor]]] = None,
     use_torch_path: bool = False,
+    *,
+    deflation_basis: Optional[Tensor] = None,
+    enable_contact_patch_augmentation: bool = False,
+    local_precond_factory: Optional[Callable[[Tensor], Callable[[Tensor], Tensor]]] = None,
+    max_patch_modes: int = 8,
+    patch_smoother_sweeps: int = 6,
+    ritz_cond_threshold: float = 30.0,
+    max_ritz_injections: int = 4,
+    coords: Optional[Tensor] = None,
 ) -> Held:
     """Solve `min 1/2 u^T K u - f^T u` s.t. `C u >= g` (`g <= 0`) via Working-Set Matrix-Free AL-SSN.
 
     Never forms the dense Delassus matrix `C K^{-1} C^T` and never densifies `K`.
-    Uses true matrix-free Preconditioned CG (3x3 block-Jacobi or optional `preconditioner_factory`)
-    on `(K + rho C_A^T C_A)` over a compact working set `W`, while outer passes verify ALL
-    candidate rows and certify every step with the exact truth-free Prager-Synge dual energy bound
-    `<= within * free`. `Held.push` always matches the exact dual multipliers certifying `Held.bound`.
+    Uses true matrix-free Preconditioned CG (3x3 block-Jacobi, optional `preconditioner_factory`,
+    or Track 3B `BnnDeflatedOperator` + automatic `V_{dA}` contact-boundary augmentation with
+    zero-extra-matvec `LanczosRitzCertificate` & dynamic rank-1 Ritz injection) on `(K + rho C_A^T C_A)`
+    over a compact working set `W`, while outer passes verify ALL candidate rows and certify every
+    step with the exact truth-free Prager-Synge dual energy bound `<= within * free`.
+    `Held.push` always matches the exact dual multipliers certifying `Held.bound`.
     """
     K = matrix if matrix.is_coalesced() else matrix.coalesce()
     C = rows if rows.is_coalesced() else rows.coalesce()
     n, m = len(force), len(least)
     device, dtype = force.device, force.dtype
+
+    defl_mgr: Optional[_ContactDeflationManager] = None
+    if deflation_basis is not None and deflation_basis.numel() > 0:
+        defl_mgr = _ContactDeflationManager(
+            K,
+            deflation_basis,
+            enable_patch_augmentation=enable_contact_patch_augmentation,
+            max_patch_modes=max_patch_modes,
+            patch_smoother_sweeps=patch_smoother_sweeps,
+            ritz_cond_threshold=ritz_cond_threshold,
+            max_ritz_injections=max_ritz_injections,
+            local_precond_factory=local_precond_factory,
+            coords=coords,
+        )
 
     # Fast pure-NumPy CSR path on CPU (zero SuperLU refactors, zero torch/numpy loop overhead)
     if device.type == "cpu" and not use_torch_path:
@@ -536,7 +872,14 @@ def hold_apart(
         k_med = float(np.median(k_diag_np))
         inv_b3_np = _block3_inv_np(K_sp)
         inv_d_np = 1.0 / k_diag_np
-        ext_pre_K = preconditioner_factory(K) if preconditioner_factory is not None else None
+        ext_pre_K = (
+            defl_mgr.get_preconditioner(K, None, 0.0, ("K0",))
+            if defl_mgr is not None
+            else (preconditioner_factory(K) if preconditioner_factory is not None else None)
+        )
+
+        total_pcg_iters = 0
+        last_cert: Optional[LanczosRitzCertificate] = None
 
         def pre_K(v):
             if ext_pre_K is not None:
@@ -544,7 +887,11 @@ def hold_apart(
             return _apply_block3_np(inv_b3_np, v) if inv_b3_np is not None else (inv_d_np * v)
 
         def solve_K_np(rhs, x0=None, tol_k: float = 1e-8):
-            x, _ = _pcg_solve_np(lambda v: K_sp @ v, rhs, pre_K, x0=x0, tol=tol_k, max_iters=600)
+            nonlocal total_pcg_iters, last_cert
+            x, it, cert, _ = _pcg_solve_np_certified(lambda v: K_sp @ v, rhs, pre_K, x0=x0, tol=tol_k, max_iters=600)
+            total_pcg_iters += it
+            if cert.iters > 0:
+                last_cert = cert
             return x
 
         def dual_bound_np(u_safe, mover, ct_p, g_dot_p: float, ku_safe=None, kmover=None) -> float:
@@ -583,7 +930,7 @@ def hold_apart(
                 alone_np = alone_np + solve_K_np(f_np - (K_sp @ alone_np), tol_k=1e-11)
                 if m == 0 or not np.any((C_sp @ alone_np) < g_np):
                     bound = dual_bound_np(alone_np, alone_np, zeros_n, 0.0)
-            return Held(torch.from_numpy(alone_np).to(dtype), zeros_m, bound, free, 0, 0)
+            return Held(torch.from_numpy(alone_np).to(dtype), zeros_m, bound, free, 0, 0, total_pcg_iters, last_cert)
 
         def pick_violated_np(cu_all, already):
             lack = np.maximum(g_np - cu_all, 0.0)
@@ -626,6 +973,8 @@ def hold_apart(
             free,
             0,
             len(w_idx),
+            total_pcg_iters,
+            last_cert,
         )
         if best.bound <= target_bound:
             return best
@@ -667,7 +1016,18 @@ def hold_apart(
                         # Assemble strictly sparse active-set Hessian HA (zero dense / zero Delassus) -> 1 SpMV/iter
                         cata_sp = CAT @ CA
                         HA_sp = (K_sp + rho * cata_sp).tocsr()
-                        if preconditioner_factory is not None:
+                        if defl_mgr is not None:
+                            act_global = tuple(int(i) for i in np.sort(w_idx[act_local]))
+                            rho_bucket = int(round(math.log10(max(rho, 1e-30)) * 4.0))
+                            active_key = (act_global, rho_bucket)
+                            HA_t = _scipy_csr_to_coo_tensor(HA_sp, dtype=dtype, device=device)
+                            CA_t = _scipy_csr_to_coo_tensor(CA, dtype=dtype, device=device)
+                            bnn_pre = defl_mgr.get_preconditioner(HA_t, CA_t, rho, active_key)
+
+                            def pre_H(v, _p=bnn_pre):
+                                return _p(torch.from_numpy(v).to(dtype)).detach().cpu().numpy().astype(np.float64, copy=False)
+
+                        elif preconditioner_factory is not None:
                             ext_pre_H = preconditioner_factory(_scipy_csr_to_coo_tensor(HA_sp, dtype=dtype, device=device))
 
                             def pre_H(v, _p=ext_pre_H):
@@ -698,13 +1058,20 @@ def hold_apart(
                             pre_H = lambda v, ih=inv_hd: ih * v  # noqa: E731
 
                         pcg_tol = max(1e-9, min(2e-3, 0.2 * within))
-                        du, pcg_it = _pcg_solve_np(
+                        du, pcg_it, cert, u_ritz_np = _pcg_solve_np_certified(
                             lambda v, ha=HA_sp: ha @ v,
                             rhs,
                             pre_H,
                             tol=pcg_tol,
                             max_iters=450,
+                            collect_ritz_vec=(defl_mgr is not None),
+                            ritz_cond_threshold=ritz_cond_threshold,
                         )
+                        total_pcg_iters += pcg_it
+                        if cert.iters > 0:
+                            last_cert = cert
+                        if defl_mgr is not None and u_ritz_np is not None:
+                            defl_mgr.maybe_inject_ritz(cert, torch.from_numpy(u_ritz_np).to(device=device, dtype=dtype))
                         if pcg_it >= 450 and n <= 12_000 and rhs_norm > 1e-3 * f_norm:
                             import scipy.sparse.linalg as spla
 
@@ -759,6 +1126,8 @@ def hold_apart(
                     free,
                     rounds,
                     len(w_idx),
+                    total_pcg_iters,
+                    last_cert,
                 )
             if best.bound <= target_bound:
                 break
@@ -773,6 +1142,8 @@ def hold_apart(
 
         best.rounds = rounds
         best.looked = len(w_idx)
+        best.pcg_iters = total_pcg_iters
+        best.ritz_cert = last_cert
         return best
 
     # Pure PyTorch Matrix-Free PCG path (CUDA / GPU ready, also unit-testable on CPU with `use_torch_path=True`)
@@ -780,7 +1151,13 @@ def hold_apart(
     k_med = float(k_diag.median())
     inv_b3 = _extract_block3_inv(K)
     inv_d = 1.0 / k_diag
-    ext_pre_K_t = preconditioner_factory(K) if preconditioner_factory is not None else None
+    ext_pre_K_t = (
+        defl_mgr.get_preconditioner(K, None, 0.0, ("K0",))
+        if defl_mgr is not None
+        else (preconditioner_factory(K) if preconditioner_factory is not None else None)
+    )
+    total_pcg_iters_t = 0
+    last_cert_t: Optional[LanczosRitzCertificate] = None
 
     def apply_K(v: Tensor) -> Tensor:
         return K @ v
@@ -817,9 +1194,16 @@ def hold_apart(
         alone = answer(force[:, None])[:, 0]
         res0 = force - apply_K(alone)
         if float((res0 * res0 / floor).sum()) > (0.25 * within) ** 2 * max(1e-30, abs(float(force @ alone))):
-            alone = alone + _pcg_solve(apply_K, res0, pre_K_t, tol=min(1e-8, 0.05 * within), max_iters=600)[0]
+            du0, it0, c0, _ = _pcg_solve_certified(apply_K, res0, pre_K_t, tol=min(1e-8, 0.05 * within), max_iters=600)
+            alone = alone + du0
+            total_pcg_iters_t += it0
+            if c0.iters > 0:
+                last_cert_t = c0
     else:
-        alone = _pcg_solve(apply_K, force, pre_K_t, tol=min(1e-8, 0.05 * within), max_iters=600)[0]
+        alone, it0, c0, _ = _pcg_solve_certified(apply_K, force, pre_K_t, tol=min(1e-8, 0.05 * within), max_iters=600)
+        total_pcg_iters_t += it0
+        if c0.iters > 0:
+            last_cert_t = c0
 
     free = math.sqrt(max(0.0, float(force @ alone)))
     zeros_n = torch.zeros_like(force)
@@ -828,10 +1212,14 @@ def hold_apart(
     if m == 0 or not bool((across < least).any()):
         bound = dual_bound_w(alone, alone, zeros_n, 0.0)
         if bound > within * free:
-            alone = alone + _pcg_solve(apply_K, force - apply_K(alone), pre_K_t, tol=1e-11, max_iters=600)[0]
+            du0, it0, c0, _ = _pcg_solve_certified(apply_K, force - apply_K(alone), pre_K_t, tol=1e-11, max_iters=600)
+            alone = alone + du0
+            total_pcg_iters_t += it0
+            if c0.iters > 0:
+                last_cert_t = c0
             if m == 0 or not bool((apply_C_all(alone) < least).any()):
                 bound = dual_bound_w(alone, alone, zeros_n, 0.0)
-        return Held(alone, zeros_m, bound, free, 0, 0)
+        return Held(alone, zeros_m, bound, free, 0, 0, total_pcg_iters_t, last_cert_t)
 
     in_w = torch.zeros(m, dtype=torch.bool, device=device)
     lack0 = (least - across).clamp_min(0.0)
@@ -857,7 +1245,16 @@ def hold_apart(
     tol_rel = max(1e-10, min(1e-5, 0.05 * within))
 
     safe0, sc0 = make_safe(u, across)
-    best = Held(safe0, zeros_m.clone(), dual_bound_w(safe0, u, zeros_n, 0.0, Ku_safe=Ku * sc0, Kmover=Ku), free, 0, len(w_idx))
+    best = Held(
+        safe0,
+        zeros_m.clone(),
+        dual_bound_w(safe0, u, zeros_n, 0.0, Ku_safe=Ku * sc0, Kmover=Ku),
+        free,
+        0,
+        len(w_idx),
+        total_pcg_iters_t,
+        last_cert_t,
+    )
     if best.bound <= target_bound:
         return best
 
@@ -879,26 +1276,59 @@ def hold_apart(
                 if float(rhs.norm()) <= tol_rel * f_norm:
                     break
                 if len(act) == 0:
-                    du, _ = _pcg_solve(apply_K, rhs, pre_K_t, tol=min(1e-6, 0.05 * within), max_iters=450)
+                    du, pcg_it, cert, _ = _pcg_solve_certified(
+                        apply_K, rhs, pre_K_t, tol=min(1e-6, 0.05 * within), max_iters=450
+                    )
+                    total_pcg_iters_t += pcg_it
+                    if cert.iters > 0:
+                        last_cert_t = cert
                 else:
                     CA = CW.index_select(0, act).coalesce()
                     CAT = CA.t().coalesce()
                     pcg_tol = max(1e-9, min(2e-3, 0.2 * within))
-                    if preconditioner_factory is not None:
+                    if defl_mgr is not None:
+                        HA_t = (K + rho * torch.sparse.mm(CAT, CA)).coalesce()
+                        act_global = tuple(sorted(int(i) for i in w_idx[act].detach().cpu().tolist()))
+                        rho_bucket = int(round(math.log10(max(rho, 1e-30)) * 4.0))
+                        active_key = (act_global, rho_bucket)
+                        pre_H_t = defl_mgr.get_preconditioner(HA_t, CA, rho, active_key)
+                        du, pcg_it, cert, u_ritz_t = _pcg_solve_certified(
+                            lambda v, ha=HA_t: ha @ v,
+                            rhs,
+                            pre_H_t,
+                            tol=pcg_tol,
+                            max_iters=450,
+                            collect_ritz_vec=True,
+                            ritz_cond_threshold=ritz_cond_threshold,
+                        )
+                        total_pcg_iters_t += pcg_it
+                        if cert.iters > 0:
+                            last_cert_t = cert
+                        if u_ritz_t is not None:
+                            defl_mgr.maybe_inject_ritz(cert, u_ritz_t)
+                    elif preconditioner_factory is not None:
                         HA_t = (K + rho * torch.sparse.mm(CAT, CA)).coalesce()
                         pre_H_t = preconditioner_factory(HA_t)
-                        du, _ = _pcg_solve(lambda v, ha=HA_t: ha @ v, rhs, pre_H_t, tol=pcg_tol, max_iters=450)
+                        du, pcg_it, cert, _ = _pcg_solve_certified(
+                            lambda v, ha=HA_t: ha @ v, rhs, pre_H_t, tol=pcg_tol, max_iters=450
+                        )
+                        total_pcg_iters_t += pcg_it
+                        if cert.iters > 0:
+                            last_cert_t = cert
                     else:
                         h_diag = k_diag.clone()
                         h_diag.index_add_(0, CA.indices()[1], rho * CA.values().square())
                         h_inv = 1.0 / h_diag.clamp_min(1e-30)
-                        du, _ = _pcg_solve(
+                        du, pcg_it, cert, _ = _pcg_solve_certified(
                             lambda v: (K @ v) + rho * (CAT @ (CA @ v)),
                             rhs,
                             lambda v: h_inv * v,
                             tol=pcg_tol,
                             max_iters=450,
                         )
+                        total_pcg_iters_t += pcg_it
+                        if cert.iters > 0:
+                            last_cert_t = cert
                 Kdu, Cdu_w = apply_K(du), CW @ du
                 dir_deriv = -float(rhs @ du)
                 if dir_deriv >= 0.0:
@@ -940,7 +1370,7 @@ def hold_apart(
         ct_p = CWT @ lam_w
         bound = dual_bound_w(safe, u, ct_p, float(g_w @ lam_w), Ku_safe=Ku * sc, Kmover=Ku)
         if bound < best.bound:
-            best = Held(safe.clone(), lam_full.clone(), bound, free, rounds, len(w_idx))
+            best = Held(safe.clone(), lam_full.clone(), bound, free, rounds, len(w_idx), total_pcg_iters_t, last_cert_t)
         if best.bound <= target_bound:
             break
         lack = (least - Cu_all).clamp_min(0.0)
@@ -954,6 +1384,8 @@ def hold_apart(
             rho = min(rho_max, rho * 4.0)
     best.rounds = rounds
     best.looked = len(w_idx)
+    best.pcg_iters = total_pcg_iters_t
+    best.ritz_cert = last_cert_t
     return best
 
 
@@ -1015,17 +1447,30 @@ def touch(
     for turn in range(3):
         rows = skin.rows(x, reach, scene.contacts, thick)
         mine = rows.matrix.index_select(1, free).coalesce()
-        held = hold_apart(
-            matrix,
-            force,
-            floor,
-            mine,
-            rows.least,
-            answer,
-            None if last is None else last.guess(rows),
-            within,
-            preconditioner_factory=pre_factory,
-        )
+        guess = None if last is None else last.guess(rows)
+        if isinstance(solver, MatrixFreeALSSN):
+            held = solver.solve_contact(
+                matrix,
+                force,
+                floor,
+                mine,
+                rows.least,
+                answer=answer,
+                guess=guess,
+                within=within,
+            )
+        else:
+            held = hold_apart(
+                matrix,
+                force,
+                floor,
+                mine,
+                rows.least,
+                answer,
+                guess,
+                within,
+                preconditioner_factory=pre_factory,
+            )
         far = farthest(held.move)
         if 2 * far < reach:
             break
