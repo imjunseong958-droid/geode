@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
-from geode.export_rust_mirror import export_rust_mirror, render_rust_schema, render_wgsl_kernels
+from geode.export_rust_mirror import check_rust_mirror, export_rust_mirror, main, render_rust_schema
 from geode.spec import (
     AXIOM_DIFFUSION,
     AXIOM_ELASTICITY,
@@ -15,38 +16,26 @@ from geode.spec import (
     AXIOM_STOKES,
     AXIOM_TRANSPORT,
     AXIOM_WAVE,
-    EDGE_ACOUSTIC_FLUX,
-    EDGE_RADIATIVE_ANISO,
     GEODE_AXIOM_BITS,
     GEODE_AXIOM_COUNT,
     GEODE_AXIOM_NAMES,
-    GEODE_COARSEST_REG_FLOOR,
-    GEODE_COARSEST_REG_SPAN,
-    GEODE_EDGE_OUT_CHANNELS,
-    GEODE_EDGE_SCALARS,
     GEODE_FM_NODE_FEATURES,
+    GEODE_MODEL_FAMILY,
     GEODE_MODEL_GENERATION,
     GEODE_MODEL_VERSION,
     GEODE_MZ_TENSOR_NAMES,
-    GEODE_NODE_SCALARS,
-    GEODE_RG_GAIN_DELTA_MAX,
-    GEODE_RG_GAIN_SCALARS,
-    GEODE_SCALE_DELTA_MAX,
-    GEODE_SGS_CLUMPING_MAX,
-    GEODE_SGS_OUT_CHANNELS,
-    GEODE_SGS_SCALARS,
-    GEODE_SPD_OUT_CHANNELS,
-    GPU_TENSOR_SLOTS,
+    GEODE_NONCOMMERCIAL_LICENSE,
     GeodeConfig,
     GeodeFMConfig,
     MoriZwanzigConfig,
-    SymplecticReservoirSgsConfig,
 )
 
 
 def test_spec_presets_axioms_and_manifest_dict() -> None:
+    assert GEODE_MODEL_FAMILY == "geode"
     assert GEODE_MODEL_GENERATION == 6
     assert GEODE_MODEL_VERSION == "0006"
+    assert GEODE_NONCOMMERCIAL_LICENSE == "PolyForm-Noncommercial-1.0.0"
     assert GEODE_AXIOM_COUNT == 8
     assert GEODE_FM_NODE_FEATURES == 12
     assert GEODE_MZ_TENSOR_NAMES == (
@@ -72,30 +61,31 @@ def test_spec_presets_axioms_and_manifest_dict() -> None:
     assert (AXIOM_ELASTICITY, AXIOM_STOKES, AXIOM_MAXWELL, AXIOM_REACTION) == (0x0010, 0x0020, 0x0040, 0x0080)
     assert (AXIOM_POISSON | AXIOM_DIFFUSION | AXIOM_ELASTICITY) == 0x0016
 
-    assert GEODE_RG_GAIN_DELTA_MAX == 0.25
-    assert GEODE_SCALE_DELTA_MAX == 0.35
-    assert GEODE_COARSEST_REG_FLOOR == 1.0e-7
-    assert GEODE_COARSEST_REG_SPAN == 1.0e-5
-    assert GEODE_SGS_CLUMPING_MAX == 2.0
-    assert GEODE_SGS_OUT_CHANNELS == 4
-    assert EDGE_RADIATIVE_ANISO == 7
-    assert EDGE_ACOUSTIC_FLUX == 8
+    empty_d = GeodeConfig().to_manifest_dict()
+    assert empty_d["generation"] == GEODE_MODEL_GENERATION == 6
+    assert empty_d["fm_node_features"] == GEODE_FM_NODE_FEATURES == 12
+    assert empty_d["axiom_count"] == GEODE_AXIOM_COUNT == 8
+    assert empty_d["fm_config"] is None
+    assert empty_d["mz_config"] is None
 
-    for cfg in (GeodeConfig.nano(), GeodeConfig.spd_core(), GeodeConfig.core(), GeodeConfig.pro()):
-        d = cfg.to_manifest_dict()
-        assert d["generation"] == GEODE_MODEL_GENERATION == 6
-        assert d["node_scalars"] == GEODE_NODE_SCALARS == 15
-        assert d["edge_scalars"] == GEODE_EDGE_SCALARS == 17
-        assert d["rg_gain_scalars"] == GEODE_RG_GAIN_SCALARS == 4
-        assert d["sgs_scalars"] == GEODE_SGS_SCALARS == 8
-        assert d["fm_node_features"] == GEODE_FM_NODE_FEATURES == 12
-        assert d["axiom_count"] == GEODE_AXIOM_COUNT == 8
-        assert d["fm_config"] is None
-        assert d["mz_config"] is None
-        # Stage-1 legacy momentum/GRU fields must not leak into canonical 0006 manifest.config
-        for legacy_key in ("mem_dim", "use_momentum_head", "use_scalar_memory", "momentum_max_ratio", "mom_scalars"):
-            assert legacy_key not in d
+    # All legacy 0002/0004 Sheaf/SGS/momentum fields must be completely absent
+    for legacy_key in (
+        "hidden_node",
+        "hidden_edge",
+        "node_scalars",
+        "edge_scalars",
+        "rg_gain_scalars",
+        "sgs_scalars",
+        "use_true_sheaf",
+        "use_sgs_flux_head",
+        "mem_dim",
+        "use_momentum_head",
+        "use_scalar_memory",
+        "momentum_max_ratio",
+    ):
+        assert legacy_key not in empty_d
 
+    assert GeodeConfig.nano() == GeodeConfig.fm_small()
     for cfg, expected_rank in (
         (GeodeConfig.fm_small(), 8),
         (GeodeConfig.fm_medium(), 12),
@@ -103,88 +93,83 @@ def test_spec_presets_axioms_and_manifest_dict() -> None:
     ):
         d = cfg.to_manifest_dict()
         assert d["fm_config"] is not None and d["fm_config"]["rank"] == expected_rank
+        assert d["fm_config"]["use_warm_start"] is False
         assert d["mz_config"] is not None and d["mz_config"]["two_hop"] is True
 
     assert GeodeFMConfig.small().d_model < GeodeFMConfig.medium().d_model < GeodeFMConfig.large().d_model
     assert MoriZwanzigConfig.default_closure().internal_dim == 4
-    sgs_cfg = SymplecticReservoirSgsConfig.default_reservoir()
-    sgs_dict = sgs_cfg.to_manifest_dict()
-    assert sgs_dict["field_mode"] == "velocity" and sgs_dict["reservoir_stiffness"] > 0.0
-    assert sgs_dict["t_sgs_scale"] >= 0.0 and sgs_dict["use_parseval_zero_mean"] is True
 
 
-def test_rust_schema_and_wgsl_mirror_consistency(tmp_path: Path) -> None:
-    schema_path, wgsl_path = export_rust_mirror(tmp_path)
+def test_rust_schema_mirror_consistency_and_check_flag(tmp_path: Path) -> None:
+    schema_path = export_rust_mirror(tmp_path)
+    assert schema_path == tmp_path / "schema.rs"
+    assert not (tmp_path / "geode_mlp.wgsl").exists()
+
     schema = schema_path.read_text(encoding="utf-8")
-    wgsl = wgsl_path.read_text(encoding="utf-8")
-
     assert schema == render_rust_schema()
-    assert wgsl == render_wgsl_kernels()
     assert f'GEODE_MODEL_VERSION: &str = "{GEODE_MODEL_VERSION}"' in schema
     assert f"GEODE_MODEL_GENERATION: u32 = {GEODE_MODEL_GENERATION};" in schema
     assert "pub const GEODE_AXIOM_TRANSPORT: u16 = 0x0001;" in schema
     assert "pub const GEODE_AXIOM_REACTION: u16 = 0x0080;" in schema
     assert f"GEODE_AXIOM_COUNT: usize = {GEODE_AXIOM_COUNT};" in schema
     assert f"GEODE_FM_NODE_FEATURES: usize = {GEODE_FM_NODE_FEATURES};" in schema
-    assert f"GEODE_NODE_SCALARS: usize = {GEODE_NODE_SCALARS};" in schema
-    assert f"GEODE_EDGE_SCALARS: usize = {GEODE_EDGE_SCALARS};" in schema
-    assert f"GEODE_SGS_SCALARS: usize = {GEODE_SGS_SCALARS};" in schema
-    assert f"GEODE_SPD_OUT_CHANNELS: usize = {GEODE_SPD_OUT_CHANNELS};" in schema
-    assert f"GEODE_SGS_OUT_CHANNELS: usize = {GEODE_SGS_OUT_CHANNELS};" in schema
-    assert f"GEODE_SGS_CLUMPING_MAX: f32 = {GEODE_SGS_CLUMPING_MAX!r};" in schema
-    assert f"GEODE_EDGE_RADIATIVE_ANISO: u8 = {EDGE_RADIATIVE_ANISO};" in schema
-    assert f"GEODE_EDGE_ACOUSTIC_FLUX: u8 = {EDGE_ACOUSTIC_FLUX};" in schema
-    assert f"GEODE_RG_GAIN_DELTA_MAX: f32 = {GEODE_RG_GAIN_DELTA_MAX!r};" in schema
-    assert f"GEODE_SCALE_DELTA_MAX: f32 = {GEODE_SCALE_DELTA_MAX!r};" in schema
-    assert f"GEODE_COARSEST_REG_FLOOR: f64 = {GEODE_COARSEST_REG_FLOOR!r};" in schema
-    assert f"GEODE_COARSEST_REG_SPAN: f64 = {GEODE_COARSEST_REG_SPAN!r};" in schema
-    assert f"GPU_TENSOR_SLOT_COUNT: usize = {len(GPU_TENSOR_SLOTS)};" in schema
-    assert len(GPU_TENSOR_SLOTS) == 16
+    assert "pub const GEODE_MZ_TENSOR_NAMES: [&str; 6] = [" in schema
+    for name in GEODE_MZ_TENSOR_NAMES:
+        assert f'"{name}"' in schema
 
-    # Struct definitions for GEODE 0006 foundation & closure configs
+    # Struct definitions for pure GEODE 0006 configs
     assert "pub struct GeodeFMConfig {" in schema
+    assert "pub use_warm_start: bool," in schema
     assert "pub struct MoriZwanzigConfig {" in schema
+    assert "pub struct GeodeConfig {" in schema
     assert "pub fm_config: Option<GeodeFMConfig>," in schema
     assert "pub mz_config: Option<MoriZwanzigConfig>," in schema
 
-    # Legacy Stage-1 momentum and geode_hyper[32] fallback must be completely absent
+    # Legacy 0002/0004 Sheaf, SGS, WGSL, and momentum symbols must be completely absent
     for forbidden in (
+        "GEODE_NODE_SCALARS",
+        "GEODE_EDGE_SCALARS",
+        "GEODE_RG_GAIN_",
+        "GEODE_SGS_",
+        "GEODE_SPD_OUT_CHANNELS",
+        "GEODE_COARSEST_REG_",
+        "GEODE_FIBER_",
+        "GEODE_EDGE_",
+        "GPU_TENSOR_SLOTS",
+        "geode_mlp.wgsl",
+        "hidden_node",
+        "hidden_edge",
+        "use_true_sheaf",
         "GEODE_HYPER_LEN",
-        "from_geode4_hyper_tensor",
-        "to_geode4_hyper_tensor",
-        "GEODE_MOM_SCALARS",
-        "GEODE_MOM_OUT_CHANNELS",
         "use_momentum_head",
-        "use_scalar_memory",
-        "effective_mem_dim",
-        "OFF_MOM_",
-        "OFF_MEM_",
+        "OFF_EDGE_",
     ):
         assert forbidden not in schema
 
-    # Every GPU slot index emitted in Rust must match its tensor name & WGSL offsets_buf usage.
-    for idx, (const_name, tensor_name, _opt) in enumerate(GPU_TENSOR_SLOTS):
-        assert f'"{tensor_name}"' in schema
-        assert f"// [{idx}] {const_name}" in schema
-        assert f"offsets_buf[{idx}u]" in wgsl
+    # --check flag: exits 0 on exact match, non-zero with diff on mismatch or missing file
+    ok, diff = check_rust_mirror(tmp_path)
+    assert ok and diff == ""
+    assert main(["--check", "--out-dir", str(tmp_path)]) == 0
 
-    # Verify all 7 residual-free + SGS WGSL compute entry points, no mom kernel, <= 5 storage buffers.
-    for ep in (
-        "fn geode_edge_l1",
-        "fn geode_edge_l2",
-        "fn geode_edge_out",
-        "fn geode_node_l1",
-        "fn geode_node_l2",
-        "fn geode_node_heads",
-        "fn geode_sgs_edge_coeffs",
-    ):
-        assert ep in wgsl
-    assert "fn geode_mom_heads" not in wgsl
-    assert wgsl.count("var<storage,") == 5
-    assert f"e * {GEODE_EDGE_OUT_CHANNELS}u" in wgsl
-    assert f"v * {GEODE_SPD_OUT_CHANNELS}u" in wgsl
-    assert f"e * {GEODE_SGS_OUT_CHANNELS}u" in wgsl
-    assert "output_buf[out_base + 3u] = r3;" in wgsl
+    proc_ok = subprocess.run(
+        [sys.executable, "-m", "geode.export_rust_mirror", "--check", "--out-dir", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0
+
+    # Tamper with schema.rs -> must fail with unified diff
+    schema_path.write_text(schema + "\n// drifted\n", encoding="utf-8")
+    ok_bad, diff_bad = check_rust_mirror(tmp_path)
+    assert not ok_bad and "drifted" in diff_bad
+    assert main(["--check", "--out-dir", str(tmp_path)]) == 1
+
+    # Missing schema.rs -> must fail
+    missing_dir = tmp_path / "does_not_exist"
+    ok_miss, diff_miss = check_rust_mirror(missing_dir)
+    assert not ok_miss and "Missing" in diff_miss
+    assert main(["--check", "--out-dir", str(missing_dir)]) == 1
 
     # Verify torch was never imported when running in a zero-torch environment
     import importlib.util

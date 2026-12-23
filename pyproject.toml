@@ -16,12 +16,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-bench = [
-    "pyamg>=5.2",
-]
 dev = [
     "pytest>=8.0",
-    "matplotlib>=3.7",
 ]
 
 [tool.setuptools.packages.find]

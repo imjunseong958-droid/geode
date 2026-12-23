@@ -156,7 +156,7 @@ def evaluate_fm_problems(
     max_iters: int = 800,
     device: torch.device | str = "cpu",
 ) -> dict:
-    """Evaluate `base`, `v_null_only`, and `GEODE-FM` BNN Deflated PCG iterations & certified residual."""
+    """Evaluate `base`, `v_null_only`, and `GEODE 0006` BNN Deflated PCG iterations & certified residual."""
     dev = torch.device(device)
     model.eval()
     per_axiom: dict[str, dict[str, list[float]]] = {}
@@ -284,7 +284,7 @@ def main() -> None:
         ood_report = evaluate_fm_problems(model, eval_ood, device=device)
         args.out.mkdir(parents=True, exist_ok=True)
         kmdl_path = args.out / f"geode0006_fm_{args.tier}.kmdl"
-        meta = export_geode_to_kmdl(None, kmdl_path, model_id=f"kerf.geode.fm.{args.tier}", fm_model=model, dtype="f16")
+        meta = export_geode_to_kmdl(kmdl_path, fm_model=model, model_id=f"kerf.geode.fm.{args.tier}", dtype="f16")
         report = {
             "tier": args.tier,
             "params": model.num_parameters(),

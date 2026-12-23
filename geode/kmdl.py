@@ -12,9 +12,9 @@ Binary layout (little-endian, byte-for-byte compatible with `crates/core/kerf-km
 
 GEODE 0006 Wire Contract:
     - Single active revision `version = "0006"` (`GEODE_MODEL_GENERATION = 6`), JSON `manifest.config`.
-    - Supports pure `0006` capsules (`solver=None`, `has_sheaf="0"`) carrying `fm.*` (Transolver-3
-      Physics-Token Smoothed Deflation) and/or `mz.*` (fixed-shape topology-agnostic Mori-Zwanzig
-      GENERIC passive closure), as well as hybrid capsules with optional Sheaf V-cycle weights.
+    - Pure `0006` capsules carry `fm.*` (Transolver-3 Physics-Token Smoothed Deflation, including
+      optional `fm.warm_head.*`) and/or `mz.*` (fixed-shape 6-tensor velocity-memory topology-agnostic
+      Mori-Zwanzig GENERIC passive closure).
 """
 
 from __future__ import annotations
@@ -29,14 +29,11 @@ import numpy as np
 
 from geode.spec import (
     GEODE_AXIOM_COUNT,
-    GEODE_EDGE_SCALARS,
     GEODE_FM_NODE_FEATURES,
     GEODE_MODEL_FAMILY,
     GEODE_MODEL_VERSION,
     GEODE_MZ_TENSOR_NAMES,
-    GEODE_NODE_SCALARS,
     GEODE_NONCOMMERCIAL_LICENSE,
-    GEODE_SGS_SCALARS,
     GeodeConfig,
     GeodeFMConfig,
     MoriZwanzigConfig,
@@ -46,7 +43,6 @@ KMDL_MAGIC = b"KMDL\x02\x00\x00\x00"
 KMDL_ALIGNMENT = 64
 HEADER_BYTES = 48
 
-_DISPOSED_STAGE1_PREFIXES: tuple[str, ...] = ("mom_enc.", "mom_head.", "mem_gate.", "mem_cand.")
 _CANONICAL_MZ_LOCAL_NAMES: tuple[str, ...] = tuple(n.removeprefix("mz.") for n in GEODE_MZ_TENSOR_NAMES)
 
 
@@ -105,40 +101,29 @@ def write_kmdl(out_path: str | Path, manifest: dict[str, Any], tensors: dict[str
 
 
 def export_geode_to_kmdl(
-    solver: Optional[Any],
     out_path: str | Path,
+    *,
+    fm_model: Optional[Any] = None,
+    mz_model: Optional[Any] = None,
     model_id: str = "kerf.geode",
     version: str = GEODE_MODEL_VERSION,
     dtype: str = "f16",
-    fm_model: Optional[Any] = None,
-    mz_model: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Export GEODE 0006 weights (`fm.*`, `mz.*`, and optional Sheaf V-cycle) to `.kmdl` v2.
-
-    For pure GEODE 0006 capsules pass `solver=None` together with `fm_model` and/or `mz_model`,
-    which sets `metadata.has_sheaf = "0"` and emits zero legacy Sheaf tensors.
-    """
+    """Export pure GEODE 0006 weights (`fm.*` and/or canonical 6-tensor `mz.*`) to `.kmdl` v2."""
     if dtype not in ("f16", "f32"):
         raise ValueError(f"Unsupported kmdl dtype '{dtype}', expected 'f16' or 'f32'")
-    if solver is None and fm_model is None and mz_model is None:
-        raise ValueError("export_geode_to_kmdl requires at least one of solver, fm_model, or mz_model")
+    if fm_model is None and mz_model is None:
+        raise ValueError("export_geode_to_kmdl requires at least one of fm_model or mz_model")
 
     np_dtype = np.float16 if dtype == "f16" else np.float32
     tensors: dict[str, np.ndarray] = {}
 
-    cfg: GeodeConfig = solver.cfg if solver is not None else GeodeConfig.nano()
-    if solver is not None:
-        for name, param in solver.named_parameters():
-            if name.startswith(_DISPOSED_STAGE1_PREFIXES):
-                continue
-            tensors[name] = param.detach().cpu().numpy().astype(np_dtype)
-
-    fm_cfg: Optional[GeodeFMConfig] = getattr(fm_model, "cfg", None) if fm_model is not None else cfg.fm_config
+    fm_cfg: Optional[GeodeFMConfig] = getattr(fm_model, "cfg", None) if fm_model is not None else None
     if fm_model is not None:
         for name, param in fm_model.named_parameters():
             tensors[f"fm.{name}"] = param.detach().cpu().numpy().astype(np_dtype)
 
-    mz_cfg: Optional[MoriZwanzigConfig] = getattr(mz_model, "cfg", None) if mz_model is not None else cfg.mz_config
+    mz_cfg: Optional[MoriZwanzigConfig] = getattr(mz_model, "cfg", None) if mz_model is not None else None
     if mz_model is not None:
         if hasattr(mz_model, "canonical_tensors"):
             mz_items = mz_model.canonical_tensors().items()
@@ -152,11 +137,11 @@ def export_geode_to_kmdl(
             key = name if name.startswith("mz.") else f"mz.{name}"
             tensors[key] = param.detach().cpu().numpy().astype(np_dtype)
 
+    cfg = GeodeConfig(fm_config=fm_cfg, mz_config=mz_cfg)
     cfg_dict = cfg.to_manifest_dict()
-    cfg_dict["fm_config"] = fm_cfg.to_manifest_dict() if fm_cfg is not None else None
-    cfg_dict["mz_config"] = mz_cfg.to_manifest_dict() if mz_cfg is not None else None
 
     total_params = sum(int(arr.size) for arr in tensors.values())
+    d_model = fm_cfg.d_model if fm_cfg is not None else 32
     manifest = {
         "model_id": model_id,
         "version": version,
@@ -164,30 +149,16 @@ def export_geode_to_kmdl(
         "slot": "variational_step",
         "architecture": GEODE_MODEL_FAMILY,
         "config": cfg_dict,
-        "schema": {
-            "inputs": [
-                {"name": "g_phys", "dtype": "f32", "dims": [-1, 3]},
-                {"name": "D_phys", "dtype": "f32", "dims": [-1, 3, 3]},
-            ],
-            "outputs": [
-                {"name": "dq_phys", "dtype": "f32", "dims": [-1, 3]},
-            ],
-        },
-        "estimated_step_us": 55 if cfg.hidden_node <= 48 else (85 if cfg.hidden_node <= 64 else 150),
-        "max_storage_buffers": 6,
+        "estimated_step_us": 55 if d_model <= 48 else (85 if d_model <= 64 else 150),
         "metadata": {
             "family": "GEODE",
             "generation": version,
             "license": GEODE_NONCOMMERCIAL_LICENSE,
-            "domain_partition": "5+2 (ZeroModel Exterior-GENERIC + GEODE-FM + GLINT-Physics)",
+            "domain_partition": "5+2 (ZeroModel Exterior-GENERIC + GEODE + GLINT)",
             "params": str(total_params),
             "weight_dtype": dtype,
-            "node_scalars": str(GEODE_NODE_SCALARS),
-            "edge_scalars": str(GEODE_EDGE_SCALARS),
-            "sgs_scalars": str(GEODE_SGS_SCALARS),
             "fm_node_features": str(GEODE_FM_NODE_FEATURES),
             "axiom_count": str(GEODE_AXIOM_COUNT),
-            "has_sheaf": str(int(solver is not None)),
             "has_fm": str(int(fm_model is not None)),
             "has_mz": str(int(mz_model is not None)),
             "equivariance": "Dimensionless-Scale-Invariant BNN-SPD-SmoothedDeflation + MoriZwanzig-GENERIC",

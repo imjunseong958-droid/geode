@@ -5,8 +5,23 @@ import dataclasses
 import pytest
 import torch
 
-from geode.contact import DOUBLE, THICK, Skin, _on_edges, _on_triangle, fall, hold_apart, step_and_force, touch, whole_system
-from geode.physics import ContactSpec, PlaneObstacle, UnifiedState, make_cloth_scene, make_tet_softbody_scene
+from geode.contact import (
+    DOUBLE,
+    THICK,
+    ContactSpec,
+    PlaneObstacle,
+    Skin,
+    UnifiedState,
+    _on_edges,
+    _on_triangle,
+    fall,
+    hold_apart,
+    make_cloth_scene,
+    make_tet_softbody_scene,
+    step_and_force,
+    touch,
+    whole_system,
+)
 
 
 @pytest.fixture(autouse=True)
