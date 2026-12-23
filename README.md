@@ -2,19 +2,19 @@
 
 GEODE `0006` is the `+1` learned operator-space accelerator and passive subgrid closure for [Industrial Kerf](https://github.com/imjunseong958-droid/industrial-kerf)'s **`5+2` unified 4D spacetime engine** (`ZeroModel` 5 Exterior-GENERIC Atoms + `GEODE` + `GLINT-Physics`).
 
-Stalled `0005` prototypes (1-cell local CNN coarse energies, inner-Krylov message-passing hooks, and explicit Delassus `C K^{-1} C^T` contact assembly) have been disposed in favor of four mathematically certified components:
+It consists of four mathematically certified components:
 
 1. **Operator-Space Foundation Accelerator (`geode.fm`)**:
-   - **Dimensionless Whitening** ($\tilde{K} = D^{-1/2} K D^{-1/2}$, $\operatorname{diag}(\tilde{K}) = I$) ensuring unit- and scale-invariance across 10+ orders of magnitude of stiffness/conductivity.
-   - **Discrete Exterior Calculus & Hiptmair–Xu Hodge Auxiliary Preconditioner** ($d_1 d_0 = 0$, $d_2 d_1 = 0$) for `C^1` curl-curl Maxwell operators (`M`).
-   - **Transolver-3 Associative Tiled Physics-Attention + Canonical 8-Axiom Prompt** (`T=0x0001`, `D=0x0002`, `P=0x0004`, `W=0x0008`, `E=0x0010`, `S=0x0020`, `M=0x0040`, `R=0x0080`; bitwise OR for coupled Dirac systems) emitting global low-rank basis $V_\theta \in \mathbb{R}^{N\times r}$.
-   - **Balanced Neumann–Neumann (BNN) SPD Smoothed Deflation + Grassmann-Drift Amortization**: smooths $V_s = (I - \omega \tilde{K})^{\nu_s} [V_{\text{null}}, V_\theta]$ once per operator and composes with Jacobi, Hiptmair–Xu Hodge, or the residual-free Sheaf V-cycle (`geode.model`) as a strictly SPD preconditioner $M_{\text{BNN}}^{-1}$ reused across timesteps, Newton/contact solves, and IFT adjoints ($K^\top \lambda = \partial \mathcal{L}/\partial u$) with certified raw residual $\le 10^{-6}$.
+   - **Dimensionless Whitening & Canonical 12-Channel Features** ($\tilde{K} = D^{-1/2} K D^{-1/2}$, $\operatorname{diag}(\tilde{K}) = I$) ensuring unit-, scale-, and translation-invariance across 10+ orders of magnitude of stiffness/conductivity, matched byte-for-byte with Rust `kerf-sim`.
+   - **Discrete Exterior Calculus & Hiptmair–Xu Hodge Auxiliary Preconditioner** ($d_1 d_0 = 0$, $d_2 d_1 = 0$) for 2D/3D `C^1` curl-curl Maxwell operators (`M`), with sparse PCG fallback on large GPU meshes.
+   - **Transolver-3 Associative Tiled Physics-Attention + Canonical 8-Axiom Prompt** (`T=0x0001`, `D=0x0002`, `P=0x0004`, `W=0x0008`, `E=0x0010`, `S=0x0020`, `M=0x0040`, `R=0x0080`; bitwise OR for coupled electro-thermal-elastic `P|D|E` systems) emitting global low-rank basis $V_\theta \in \mathbb{R}^{N\times r}$.
+   - **Balanced Neumann–Neumann (BNN) SPD Smoothed Deflation + Grassmann-Drift Amortization**: smooths $V_s = (I - \omega \tilde{K})^{\nu_s} [V_{\text{null}}, V_\theta]$ once per operator and composes with Jacobi, Hiptmair–Xu Hodge, or Sheaf V-cycle as a strictly SPD preconditioner $M_{\text{BNN}}^{-1}$ reused across timesteps, Newton/contact solves, and IFT adjoints ($K^\top \lambda = \partial \mathcal{L}/\partial u$) with certified raw residual $\le 10^{-6}$ and isolated `v_null_only` baseline reporting.
 2. **Matrix-Free Semismooth Newton / Augmented Lagrangian Contact (`geode.contact`)**:
-   - Replaces explicit Delassus $C K^{-1} C^\top$ assembly with sparse active-set AL-SSN solving $(K + \rho C_{\mathcal{A}}^\top C_{\mathcal{A}})\Delta u = r$, preserving the exact truth-free Prager–Synge dual energy certificate (`< 1%`) and strict zero penetration.
-3. **Mori–Zwanzig Internal-State (`z_c`) + 2-Hop Nonlocal GENERIC Closure (`geode.closure`)**:
-   - Positive-definite internal storage $Q_z \succ 0$, skew-symmetric precession $J_z = -J_z^\top$, PSD dissipation $R_z, R_p \succeq 0$, and Gonzalez discrete-gradient implicit midpoint integration guaranteeing exact discrete passivity ($\Delta H \le 0$) on long-horizon nonlinear rollouts.
-4. **Unified `.kmdl` v2 (`version = "0006"`) & Zero-Torch Rust/WGSL Mirror (`geode.spec`, `geode.export_rust_mirror`, `geode.kmdl`)**:
-   - Single active revision (`GEODE_MODEL_GENERATION = 6`, JSON `manifest.config` with optional `fm_config` / `mz_config`, `fm.*` / `mz.*` tensor namespaces, 16 GPU weight slots, 7 WGSL compute kernels; legacy Stage-1 momentum & `geode_hyper[32]` removed).
+   - Solves unilateral contact via sparse active-set AL-SSN $(K + \rho C_{\mathcal{A}}^\top C_{\mathcal{A}})\Delta u = r$ with Armijo backtracking, optional `preconditioner_factory` wiring, exact truth-free Prager–Synge dual energy certificates (`< 1%`), and strict zero penetration.
+3. **Topology-Agnostic Mori–Zwanzig Internal-State (`z_c`) GENERIC Closure (`geode.closure`)**:
+   - Fixed-shape, node-count-independent tensors (`mz.L_Q_raw`, `mz.A_J`, `mz.L_Rz_raw`, `mz.L_Rp_raw`, `mz.B_z`, `mz.B_z_nbr`) over arbitrary undirected graph adjacency `(src, dst)` with Gonzalez discrete-gradient damped block-Newton implicit midpoint + adaptive substepping guaranteeing exact discrete passivity ($\Delta H \le 0$) even for stiff $\Delta t$.
+4. **Pure GEODE 0006 `.kmdl` v2 (`version = "0006"`) & Zero-Torch Rust/WGSL Mirror (`geode.spec`, `geode.export_rust_mirror`, `geode.kmdl`)**:
+   - Single active revision (`GEODE_MODEL_GENERATION = 6`, JSON `manifest.config` with `fm_config` & `mz_config`, pure `0006` capsules with `solver=None` / `has_sheaf="0"` carrying `fm.*` + `mz.*`, synced to `industrial-kerf` via `export_rust_mirror`).
 
 ## Quick Start
 

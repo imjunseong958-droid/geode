@@ -14,8 +14,8 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from geode.fm.hodge import DiscreteExteriorComplex, build_grid_complex_2d
-from geode.fm.whitening import WhitenedOperator
+from geode.fm.hodge import DiscreteExteriorComplex, build_grid_complex_2d, build_grid_complex_3d
+from geode.fm.whitening import WhitenedOperator, _sparse_diagonal
 from geode.spec import (
     AXIOM_DIFFUSION,
     AXIOM_ELASTICITY,
@@ -88,6 +88,18 @@ def _boundary_mask_2d(nx: int, ny: int) -> Tensor:
     return (gi == 0) | (gi == nx) | (gj == 0) | (gj == ny)
 
 
+def _boundary_mask_3d(nx: int, ny: int, nz: int) -> Tensor:
+    """Boundary mask matching `build_grid_complex_3d` vertex indexing `vid(i,j,k) = (k*vy + j)*vx + i`."""
+    vx, vy, vz = nx + 1, ny + 1, nz + 1
+    gi, gj, gk = torch.meshgrid(torch.arange(vx), torch.arange(vy), torch.arange(vz), indexing="ij")
+    gi, gj, gk = gi.reshape(-1), gj.reshape(-1), gk.reshape(-1)
+    order = (gk * vy + gj) * vx + gi
+    b_ij = (gi == 0) | (gi == nx) | (gj == 0) | (gj == ny) | (gk == 0) | (gk == nz)
+    bmask = torch.empty(vx * vy * vz, dtype=torch.bool)
+    bmask[order] = b_ij
+    return bmask
+
+
 def _make_poisson(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem:
     cplx = build_grid_complex_2d(nx, nx, h=1.0 / nx)
     contrast = (10.0 ** (2.5 + 1.0 * float(torch.rand(1, generator=rng)))) if ood else (10.0 ** (1.0 + 1.5 * float(torch.rand(1, generator=rng))))
@@ -102,6 +114,30 @@ def _make_poisson(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem:
     return AxiomProblem(
         axiom_mask=AXIOM_POISSON,
         name="P_Poisson",
+        whitened=WhitenedOperator.from_matrix(K),
+        coords=cplx.coords0,
+        cochain_grade=0,
+        free_mask=~bmask,
+        rhs=rhs,
+        V_null=V_null,
+    )
+
+
+def _make_poisson_3d(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem:
+    """3D heterogeneous Poisson operator on a cubic DEC cell complex."""
+    cplx = build_grid_complex_3d(nx, nx, nx, h=1.0 / nx)
+    contrast = (10.0 ** (2.2 + 0.8 * float(torch.rand(1, generator=rng)))) if ood else (10.0 ** (1.0 + 1.2 * float(torch.rand(1, generator=rng))))
+    sigma = _random_hetero_field(cplx.n1, cplx.coords1, contrast, rng, ood)
+    K = _sparse_quad_form(cplx.d0, sigma)
+    bmask = _boundary_mask_3d(nx, nx, nx)
+    pin = torch.where(bmask, 1e3 * float(sigma.mean()), 1e-3 * float(sigma.mean()))
+    K = _add_sparse_diag(K, pin)
+    rhs = torch.randn(cplx.n0, generator=rng, dtype=torch.float64)
+    rhs[bmask] = 0.0
+    V_null = torch.ones((cplx.n0, 1), dtype=torch.float64) / math.sqrt(cplx.n0)
+    return AxiomProblem(
+        axiom_mask=AXIOM_POISSON,
+        name="P_Poisson_3D",
         whitened=WhitenedOperator.from_matrix(K),
         coords=cplx.coords0,
         cochain_grade=0,
@@ -134,8 +170,32 @@ def _make_diffusion(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem:
     )
 
 
-def _make_elasticity_2d(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem:
-    """2D Q1 heterogeneous linear elasticity (2*n0 DOFs) with high contrast and near-incompressibility in OOD."""
+def _make_diffusion_3d(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem:
+    """3D transient heterogeneous diffusion operator on a cubic DEC cell complex."""
+    cplx = build_grid_complex_3d(nx, nx, nx, h=1.0 / nx)
+    contrast = (10.0 ** (2.2 + 0.8 * float(torch.rand(1, generator=rng)))) if ood else (10.0 ** (1.0 + 1.2 * float(torch.rand(1, generator=rng))))
+    kappa = _random_hetero_field(cplx.n1, cplx.coords1, contrast, rng, ood)
+    dt = (0.05 if ood else 0.02) * float(1.0 + torch.rand(1, generator=rng))
+    K = _sparse_quad_form(cplx.d0, kappa)
+    mass = torch.full((cplx.n0,), (1.0 / (nx * nx * nx)) / dt, dtype=torch.float64)
+    bmask = _boundary_mask_3d(nx, nx, nx)
+    mass[bmask] += 5e2 * float(kappa.mean())
+    K = _add_sparse_diag(K, mass)
+    rhs = torch.randn(cplx.n0, generator=rng, dtype=torch.float64)
+    return AxiomProblem(
+        axiom_mask=AXIOM_DIFFUSION,
+        name="D_Diffusion_3D",
+        whitened=WhitenedOperator.from_matrix(K),
+        coords=cplx.coords0,
+        cochain_grade=0,
+        free_mask=~bmask,
+        rhs=rhs,
+        V_null=torch.ones((cplx.n0, 1), dtype=torch.float64) / math.sqrt(cplx.n0),
+    )
+
+
+def _assemble_elasticity_2d_components(nx: int, rng: torch.Generator, ood: bool):
+    """Assemble 2D Q1 heterogeneous linear elasticity sparse matrix & metadata."""
     vx = nx + 1
     n0 = vx * vx
     ndof = 2 * n0
@@ -144,7 +204,6 @@ def _make_elasticity_2d(nx: int, rng: torch.Generator, ood: bool) -> AxiomProble
     coords0 = torch.stack([gi.reshape(-1), gj.reshape(-1)], dim=1).to(torch.float64) * h
     coords_dof = coords0.repeat_interleave(2, dim=0)
 
-    # Cell centers for heterogeneous Young's modulus
     ci, cj = torch.meshgrid(torch.arange(nx), torch.arange(nx), indexing="xy")
     ci, cj = ci.reshape(-1), cj.reshape(-1)
     cell_centers = torch.stack([ci + 0.5, cj + 0.5], dim=1).to(torch.float64) * h
@@ -152,7 +211,6 @@ def _make_elasticity_2d(nx: int, rng: torch.Generator, ood: bool) -> AxiomProble
     E_cell = _random_hetero_field(nx * nx, cell_centers, contrast, rng, ood)
     nu = 0.44 if ood else (0.22 + 0.14 * float(torch.rand(1, generator=rng)))
 
-    # Reference 2D Q1 unit element stiffness (2x2 Gauss quadrature) for E=1
     mu0 = 1.0 / (2.0 * (1.0 + nu))
     lam0 = nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
     C_mat = torch.tensor(
@@ -173,7 +231,6 @@ def _make_elasticity_2d(nx: int, rng: torch.Generator, ood: bool) -> AxiomProble
                 B[2, 2 * a + 1] = dN_dxi[a]
             Ke_unit += (0.25 * h * h) * (B.T @ C_mat @ B)
 
-    # Assemble sparse K across all cells
     n00 = cj * vx + ci
     n10 = cj * vx + (ci + 1)
     n11 = (cj + 1) * vx + (ci + 1)
@@ -186,21 +243,24 @@ def _make_elasticity_2d(nx: int, rng: torch.Generator, ood: bool) -> AxiomProble
     cc = cell_dofs[:, None, :].expand(-1, 8, 8).reshape(-1)
     K = torch.sparse_coo_tensor(torch.stack([rr, cc]), Ke_all.reshape(-1), (ndof, ndof), dtype=torch.float64).coalesce()
 
-    # Clamp left face (x == 0) via penalty Dirichlet BC
-    left = (gi.reshape(-1) == 0)
+    left = gi.reshape(-1) == 0
     left_dof = left.repeat_interleave(2)
     pin = torch.where(left_dof, 1e4 * float(E_cell.mean()), 1e-4 * float(E_cell.mean()))
     K = _add_sparse_diag(K, pin)
 
-    rhs = torch.randn(ndof, generator=rng, dtype=torch.float64)
-    rhs[left_dof] = 0.0
-
-    # 3 deterministic 2D rigid-body near-nullspace modes (tx, ty, rot)
     cx = coords0 - coords0.mean(dim=0, keepdim=True)
     tx = torch.tensor([1.0, 0.0], dtype=torch.float64).repeat(n0)
     ty = torch.tensor([0.0, 1.0], dtype=torch.float64).repeat(n0)
     rot = torch.stack([-cx[:, 1], cx[:, 0]], dim=1).reshape(-1)
     V_null = torch.stack([tx, ty, rot], dim=1)
+    return K, coords0, coords_dof, left_dof, V_null, cell_nodes, cell_dofs, E_cell
+
+
+def _make_elasticity_2d(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem:
+    """2D Q1 heterogeneous linear elasticity (2*n0 DOFs) with high contrast and near-incompressibility in OOD."""
+    K, _coords0, coords_dof, left_dof, V_null, _cn, _cd, _ec = _assemble_elasticity_2d_components(nx, rng, ood)
+    rhs = torch.randn(K.shape[0], generator=rng, dtype=torch.float64)
+    rhs[left_dof] = 0.0
     return AxiomProblem(
         axiom_mask=AXIOM_ELASTICITY,
         name="E_Elasticity",
@@ -208,6 +268,117 @@ def _make_elasticity_2d(nx: int, rng: torch.Generator, ood: bool) -> AxiomProble
         coords=coords_dof,
         cochain_grade=0,
         free_mask=~left_dof,
+        rhs=rhs,
+        V_null=V_null,
+    )
+
+
+def _make_coupled_chip_pde(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem:
+    """Genuine coupled Electro-Thermal-Elastic (`P|D|E`, `0x0016`) 3-field block SPD system (4*n0 DOFs).
+
+    DOFs:
+        [0 .. n0)       Electrostatic potential `phi` (Poisson `P`)
+        [n0 .. 2*n0)    Temperature field `T` (Diffusion `D`)
+        [2*n0 .. 4*n0)  2D displacement `(u_x, u_y)` (Linear Elasticity `E`)
+
+    Coupling energies (strictly convex sums of squares -> exact global symmetry & SPD):
+        - Seebeck/Peltier electro-thermal edge flux coupling `P <-> D`:
+              1/2 sum_e gamma_pd_e * ((d0 phi)_e + beta_pd * (d0 T)_e)^2
+        - Thermo-elastic volumetric thermal-expansion coupling `D <-> E` on each Q1 cell:
+              1/2 sum_c h^2 * gamma_de_c * (div(u)_c - alpha_th * T_bar_c)^2
+    """
+    cplx = build_grid_complex_2d(nx, nx, h=1.0 / nx)
+    n0 = cplx.n0
+    h = 1.0 / nx
+    bmask = _boundary_mask_2d(nx, nx)
+
+    # 1. Electrostatics block K_PP
+    c_p = (10.0 ** (2.2 + 0.8 * float(torch.rand(1, generator=rng)))) if ood else (10.0 ** (1.0 + 1.2 * float(torch.rand(1, generator=rng))))
+    sigma = _random_hetero_field(cplx.n1, cplx.coords1, c_p, rng, ood)
+    K_PP = _sparse_quad_form(cplx.d0, sigma)
+    pin_p = torch.where(bmask, 1e3 * float(sigma.mean()), 1e-3 * float(sigma.mean()))
+    K_PP = _add_sparse_diag(K_PP, pin_p)
+
+    # 2. Thermal diffusion block K_DD
+    c_d = (10.0 ** (2.2 + 0.8 * float(torch.rand(1, generator=rng)))) if ood else (10.0 ** (1.0 + 1.2 * float(torch.rand(1, generator=rng))))
+    kappa = _random_hetero_field(cplx.n1, cplx.coords1, c_d, rng, ood)
+    dt = (0.05 if ood else 0.02) * float(1.0 + torch.rand(1, generator=rng))
+    K_DD = _sparse_quad_form(cplx.d0, kappa)
+    mass_d = torch.full((n0,), (1.0 / (nx * nx)) / dt, dtype=torch.float64)
+    mass_d[bmask] += 5e2 * float(kappa.mean())
+    K_DD = _add_sparse_diag(K_DD, mass_d)
+
+    # 3. 2D Elasticity block K_EE (2*n0 DOFs)
+    K_EE, coords0, coords_e, left_dof, V_null_e, cell_nodes, cell_dofs, E_cell = _assemble_elasticity_2d_components(
+        nx, rng, ood
+    )
+
+    # 4. Electro-thermal Seebeck/Peltier coupling (P <-> D): SPD block contribution
+    beta_pd = 0.45 if ood else 0.30
+    gamma_pd = 0.25 * torch.sqrt((sigma * kappa).clamp_min(1e-12))
+    C_PP = _sparse_quad_form(cplx.d0, gamma_pd)
+    C_DD = _sparse_quad_form(cplx.d0, gamma_pd * (beta_pd * beta_pd))
+    C_PD = _sparse_quad_form(cplx.d0, gamma_pd * beta_pd)
+
+    K_PP_tot = (K_PP + C_PP).coalesce()
+    K_DD_tot = (K_DD + C_DD).coalesce()
+
+    # 5. Thermo-elastic volumetric coupling (D <-> E) on each Q1 cell: rank-1 PSD per cell (12x12)
+    # w_c = [-alpha_th/4 (x4 for T), dN_dx[0], dN_dy[0], ..., dN_dx[3], dN_dy[3] (x8 for u)]
+    alpha_th = 0.35 if ood else 0.20
+    dN_dx = torch.tensor([-0.5 / h, 0.5 / h, 0.5 / h, -0.5 / h], dtype=torch.float64)
+    dN_dy = torch.tensor([-0.5 / h, -0.5 / h, 0.5 / h, 0.5 / h], dtype=torch.float64)
+    w_vec = torch.empty(12, dtype=torch.float64)
+    w_vec[:4] = -0.25 * alpha_th
+    for a in range(4):
+        w_vec[4 + 2 * a] = dN_dx[a]
+        w_vec[4 + 2 * a + 1] = dN_dy[a]
+    Ke_de_unit = torch.outer(w_vec, w_vec) * (h * h)  # (12, 12) PSD
+    gamma_de = 0.20 * E_cell  # (nc,)
+    Ke_de_all = gamma_de[:, None, None] * Ke_de_unit[None, :, :]  # (nc, 12, 12)
+    de_dofs = torch.cat([n0 + cell_nodes, 2 * n0 + cell_dofs], dim=1)  # (nc, 12)
+    rr_de = de_dofs[:, :, None].expand(-1, 12, 12).reshape(-1)
+    cc_de = de_dofs[:, None, :].expand(-1, 12, 12).reshape(-1)
+
+    # Assemble global (4*n0, 4*n0) sparse SPD operator
+    ndof = 4 * n0
+
+    def _shift(M: Tensor, r_off: int, c_off: int) -> tuple[Tensor, Tensor, Tensor]:
+        Mc = M.coalesce()
+        idx = Mc.indices()
+        return idx[0] + r_off, idx[1] + c_off, Mc.values()
+
+    parts = [
+        _shift(K_PP_tot, 0, 0),
+        _shift(K_DD_tot, n0, n0),
+        _shift(K_EE, 2 * n0, 2 * n0),
+        _shift(C_PD, 0, n0),
+        _shift(C_PD.t(), n0, 0),
+        (rr_de, cc_de, Ke_de_all.reshape(-1)),
+    ]
+    rows = torch.cat([p[0] for p in parts])
+    cols = torch.cat([p[1] for p in parts])
+    vals = torch.cat([p[2] for p in parts])
+    K = torch.sparse_coo_tensor(torch.stack([rows, cols]), vals, (ndof, ndof), dtype=torch.float64).coalesce()
+    K = (0.5 * (K + K.t())).coalesce()
+
+    coords = torch.cat([coords0, coords0, coords_e], dim=0)
+    free_mask = torch.cat([~bmask, ~bmask, ~left_dof], dim=0)
+    rhs = torch.randn(ndof, generator=rng, dtype=torch.float64)
+    rhs[~free_mask] = 0.0
+
+    # Deterministic 5-column near-nullspace: constant phi, constant T, and 3 2D elastic rigid-body modes
+    V_null = torch.zeros((ndof, 5), dtype=torch.float64)
+    V_null[:n0, 0] = 1.0 / math.sqrt(n0)
+    V_null[n0 : 2 * n0, 1] = 1.0 / math.sqrt(n0)
+    V_null[2 * n0 :, 2:] = V_null_e
+    return AxiomProblem(
+        axiom_mask=AXIOM_POISSON | AXIOM_DIFFUSION | AXIOM_ELASTICITY,
+        name="PDE_Chip_Coupled",
+        whitened=WhitenedOperator.from_matrix(K),
+        coords=coords,
+        cochain_grade=0,
+        free_mask=free_mask,
         rhs=rhs,
         V_null=V_null,
     )
@@ -229,6 +400,50 @@ def _make_maxwell(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem:
     return AxiomProblem(
         axiom_mask=AXIOM_MAXWELL,
         name="M_Maxwell",
+        whitened=WhitenedOperator.from_matrix(K),
+        coords=cplx.coords1,
+        cochain_grade=1,
+        free_mask=torch.ones(cplx.n1, dtype=torch.bool),
+        rhs=rhs,
+        V_null=None,
+        d0=cplx.d0,
+    )
+
+
+def _make_maxwell_3d(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem:
+    """3D C^1 curl-curl Maxwell operator on a cubic DEC complex with exact `d0` for Hiptmair-Xu Hodge."""
+    h = 1.0 / nx
+    cplx = build_grid_complex_3d(nx, nx, nx, h=h)
+    vx = nx + 1
+    nxy, nyz, nzx = nx * nx * vx, vx * nx * nx, nx * vx * nx
+    fcoords = torch.empty((cplx.n2, 3), dtype=torch.float64)
+
+    # xy faces: fxy_id = (k * nx + j) * nx + i
+    i, j, k = torch.meshgrid(torch.arange(nx), torch.arange(nx), torch.arange(vx), indexing="ij")
+    i, j, k = i.reshape(-1), j.reshape(-1), k.reshape(-1)
+    fcoords[(k * nx + j) * nx + i] = torch.stack([i.to(torch.float64) + 0.5, j.to(torch.float64) + 0.5, k.to(torch.float64)], dim=1) * h
+
+    # yz faces: fyz_id = nxy + (k * nx + j) * vx + i
+    i, j, k = torch.meshgrid(torch.arange(vx), torch.arange(nx), torch.arange(nx), indexing="ij")
+    i, j, k = i.reshape(-1), j.reshape(-1), k.reshape(-1)
+    fcoords[nxy + (k * nx + j) * vx + i] = torch.stack([i.to(torch.float64), j.to(torch.float64) + 0.5, k.to(torch.float64) + 0.5], dim=1) * h
+
+    # zx faces: fzx_id = nxy + nyz + (k * vx + j) * nx + i
+    i, j, k = torch.meshgrid(torch.arange(nx), torch.arange(vx), torch.arange(nx), indexing="ij")
+    i, j, k = i.reshape(-1), j.reshape(-1), k.reshape(-1)
+    fcoords[nxy + nyz + (k * vx + j) * nx + i] = torch.stack([i.to(torch.float64) + 0.5, j.to(torch.float64), k.to(torch.float64) + 0.5], dim=1) * h
+
+    contrast = (10.0 ** (2.2 + 0.6 * float(torch.rand(1, generator=rng)))) if ood else (10.0 ** (0.8 + 0.9 * float(torch.rand(1, generator=rng))))
+    mu_inv = _random_hetero_field(cplx.n2, fcoords, contrast, rng, ood)
+    beta_scale = 1e-4 if ood else 1e-2
+    beta = beta_scale * _random_hetero_field(cplx.n1, cplx.coords1, 5.0 if ood else 2.0, rng, ood)
+
+    K = _sparse_quad_form(cplx.d1, mu_inv)
+    K = _add_sparse_diag(K, beta)
+    rhs = torch.randn(cplx.n1, generator=rng, dtype=torch.float64)
+    return AxiomProblem(
+        axiom_mask=AXIOM_MAXWELL,
+        name="M_Maxwell_3D",
         whitened=WhitenedOperator.from_matrix(K),
         coords=cplx.coords1,
         cochain_grade=1,
@@ -286,7 +501,7 @@ def _make_stokes_schur(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem
 
 
 def _make_transport(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem:
-    """Brezis-Ekeland symmetrized advection-diffusion `A^T D^{-1} A` on an nx x nx periodic grid."""
+    """Sparse Brezis-Ekeland symmetrized advection-diffusion `A^T D^{-1} A` on an nx x nx periodic grid (O(N))."""
     n = nx * nx
     at = torch.arange(n).view(nx, nx)
     x = torch.arange(nx, dtype=torch.float64) * 2.0 * math.pi / nx
@@ -302,19 +517,30 @@ def _make_transport(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem:
     peak = max(1e-8, float(torch.maximum(right.abs().max(), up.abs().max())))
     cfl = 3.0 if ood else 1.5
     diff = 0.02 if ood else 0.08
-    A = torch.eye(n, dtype=torch.float64)
+
+    diag_idx = torch.arange(n, dtype=torch.long)
+    rows_list = [diag_idx]
+    cols_list = [diag_idx]
+    vals_list = [torch.ones(n, dtype=torch.float64)]
     for flow, axis in ((right, 1), (up, 0)):
         src = at.reshape(-1)
         dst = torch.roll(at, -1, axis).reshape(-1)
         half = 0.5 * cfl / peak * flow.reshape(-1)
-        A[src, dst] += half - diff
-        A[dst, src] += -half - diff
-        A[src, src] += diff
-        A[dst, dst] += diff
-    d = A.diagonal().clamp_min(1e-8)
-    K_dense = A.T @ (A / d[:, None])
-    K_dense = 0.5 * (K_dense + K_dense.T)
-    K = K_dense.to_sparse_coo().coalesce()
+        diff_vec = torch.full((n,), diff, dtype=torch.float64)
+        rows_list.extend([src, dst, src, dst])
+        cols_list.extend([dst, src, src, dst])
+        vals_list.extend([half - diff, -half - diff, diff_vec, diff_vec])
+
+    A_sp = torch.sparse_coo_tensor(
+        torch.stack([torch.cat(rows_list), torch.cat(cols_list)]),
+        torch.cat(vals_list),
+        (n, n),
+        dtype=torch.float64,
+    ).coalesce()
+    d = _sparse_diagonal(A_sp).clamp_min(1e-8)
+    K = _sparse_quad_form(A_sp, 1.0 / d)
+    K = (0.5 * (K + K.t())).coalesce()
+
     coords = torch.stack([gx.reshape(-1), gy.reshape(-1)], dim=1) / (2.0 * math.pi)
     rhs = torch.randn(n, generator=rng, dtype=torch.float64)
     return AxiomProblem(
@@ -349,7 +575,7 @@ def _make_reaction(nx: int, rng: torch.Generator, ood: bool) -> AxiomProblem:
     )
 
 
-_BUILDERS = {
+_BUILDERS_2D = {
     AXIOM_POISSON: _make_poisson,
     AXIOM_DIFFUSION: _make_diffusion,
     AXIOM_ELASTICITY: _make_elasticity_2d,
@@ -358,20 +584,35 @@ _BUILDERS = {
     AXIOM_WAVE: _make_wave,
     AXIOM_TRANSPORT: _make_transport,
     AXIOM_REACTION: _make_reaction,
+    AXIOM_POISSON | AXIOM_DIFFUSION | AXIOM_ELASTICITY: _make_coupled_chip_pde,
 }
 
+_BUILDERS_3D = {
+    AXIOM_POISSON: _make_poisson_3d,
+    AXIOM_DIFFUSION: _make_diffusion_3d,
+    AXIOM_MAXWELL: _make_maxwell_3d,
+}
 
-def generate_axiom_problem(axiom_mask: int, grid_n: int = 12, seed: int = 0, ood: bool = False) -> AxiomProblem:
-    """Generate one multiphysics SPD problem for any canonical single-axiom bit or coupled `P|D|E`."""
+_BUILDERS = _BUILDERS_2D
+
+
+def generate_axiom_problem(
+    axiom_mask: int,
+    grid_n: int = 12,
+    seed: int = 0,
+    ood: bool = False,
+    dim: int = 2,
+) -> AxiomProblem:
+    """Generate one multiphysics SPD problem for any canonical single-axiom bit or coupled `P|D|E` (2D or 3D)."""
     rng = torch.Generator().manual_seed(int(seed))
-    if axiom_mask in _BUILDERS:
-        return _BUILDERS[axiom_mask](grid_n, rng, ood)
-    # Coupled Chip P|D|E: heterogeneous electrostatic/thermal/elastic composite
-    if axiom_mask == (AXIOM_POISSON | AXIOM_DIFFUSION | AXIOM_ELASTICITY):
-        prob = _make_elasticity_2d(grid_n, rng, ood)
-        prob.axiom_mask = axiom_mask
-        prob.name = "PDE_Chip_Coupled"
-        return prob
+    if dim == 3:
+        if axiom_mask in _BUILDERS_3D:
+            return _BUILDERS_3D[axiom_mask](grid_n, rng, ood)
+        raise ValueError(f"Unsupported 3D axiom_mask 0x{axiom_mask:04X} (supported: Poisson, Diffusion, Maxwell)")
+    if dim != 2:
+        raise ValueError(f"Unsupported spatial dimension dim={dim}, expected 2 or 3")
+    if axiom_mask in _BUILDERS_2D:
+        return _BUILDERS_2D[axiom_mask](grid_n, rng, ood)
     raise ValueError(f"Unsupported axiom_mask 0x{axiom_mask:04X}")
 
 
@@ -381,12 +622,13 @@ def generate_multi_axiom_dataset(
     grid_n: int = 12,
     seed: int = 0,
     ood: bool = False,
+    dim: int = 2,
 ) -> list[AxiomProblem]:
     """Generate a balanced multi-axiom dataset of SPD operators."""
     out: list[AxiomProblem] = []
     for a_idx, ax in enumerate(axioms):
         for k in range(per_axiom):
-            out.append(generate_axiom_problem(ax, grid_n=grid_n, seed=seed + a_idx * 10000 + k, ood=ood))
+            out.append(generate_axiom_problem(ax, grid_n=grid_n, seed=seed + a_idx * 10000 + k, ood=ood, dim=dim))
     return out
 
 
@@ -407,7 +649,10 @@ def generate_smooth_probes(
     else:
         lam_max = float(Kt.to(torch.float64).abs().sum(dim=1).max().clamp_min(1.0))
     omega_eff = min(float(omega), 1.33 / lam_max)
-    z = torch.randn((whitened.n, num_probes), generator=rng, dtype=torch.float64, device=whitened.device)
+    if rng is not None and rng.device != whitened.device:
+        z = torch.randn((whitened.n, num_probes), generator=rng, dtype=torch.float64, device=rng.device).to(whitened.device)
+    else:
+        z = torch.randn((whitened.n, num_probes), generator=rng, dtype=torch.float64, device=whitened.device)
     for _ in range(smooth_iters):
         z = z - omega_eff * whitened.apply_tilde(z).to(torch.float64)
     z = z / z.norm(dim=0, keepdim=True).clamp_min(1e-12)

@@ -1920,9 +1920,9 @@ def test_multi_tier_cotraining_and_kaggle_runtime(tmp_path):
         assert len(hists[tier]["val_gmean_iters"]) == 2
         assert all(math.isfinite(x) for x in hists[tier]["loss"])
         kmdl_p = tmp_path / f"geode_{tier}.kmdl"
-        export_geode_to_kmdl(model, kmdl_p, model_id=f"kerf.geode.{tier}", version="0004", dtype="f16")
+        export_geode_to_kmdl(model, kmdl_p, model_id=f"kerf.geode.{tier}", version=GEODE_MODEL_VERSION, dtype="f16")
         manifest, _, _ = verify_and_read_kmdl(kmdl_p)
-        assert manifest["version"] == "0004"
+        assert manifest["version"] == GEODE_MODEL_VERSION
 
 
 def test_multi_model_benchmark_suite_shared_baselines(tmp_path):

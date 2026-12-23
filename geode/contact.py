@@ -6,11 +6,12 @@ Solves one penetration-free implicit variational contact step:
 
 with K >= diag(floor) > 0 sparse SPD.
 
-Key upgrades over stalled GEODE 0005 (`SmallSystem` + explicit Delassus `C K^{-1} C^T`):
+Key design properties:
 - Never assembles the dense Delassus matrix `C K^{-1} C^T` and never densifies `K`.
 - Uses Matrix-Free Augmented Lagrangian + Semismooth Newton (AL-SSN) solving the sparse SPD
   active-set Newton system `(K + rho C_A^T C_A) du = r` via Preconditioned CG (3x3 block-Jacobi,
-  optional `GEODE 0006` BNN-deflated `SpdOperator`, and sparse-CSC fallback on CPU if stiff).
+  optional `GEODE 0006` BNN-deflated `SpdOperator` via `preconditioner_factory`, and sparse-CSC
+  fallback on CPU if stiff).
 - Preserves the exact truth-free Prager-Synge complementary-energy dual certificate:
       1/2 |u_safe - u*|_K^2 <= E(u_safe) + 1/2 (2 b^T v - v^T K v + r^T floor^{-1} r) - g^T p
   with `b = f + C^T p`, `r = b - K v`, `p >= 0`, certifying `< 1%` energy error and zero crossings.
@@ -484,6 +485,20 @@ def _apply_block3_np(inv_b3, v):
     return np.einsum("nij,nj->ni", inv_b3, v.reshape(-1, 3)).reshape(-1)
 
 
+def _scipy_csr_to_coo_tensor(mat, dtype: torch.dtype, device: torch.device) -> Tensor:
+    """Convert a SciPy sparse CSR matrix to a coalesced PyTorch sparse COO tensor."""
+    coo = mat.tocoo()
+    indices = torch.stack(
+        [
+            torch.from_numpy(coo.row.astype(np.int64, copy=False)),
+            torch.from_numpy(coo.col.astype(np.int64, copy=False)),
+        ],
+        dim=0,
+    ).to(device=device)
+    values = torch.from_numpy(coo.data.astype(np.float64, copy=False)).to(device=device, dtype=dtype)
+    return torch.sparse_coo_tensor(indices, values, mat.shape, dtype=dtype, device=device).coalesce()
+
+
 def hold_apart(
     matrix: Tensor,
     force: Tensor,
@@ -494,13 +509,16 @@ def hold_apart(
     guess: Optional[Tensor] = None,
     within: float = 0.01,
     most: int = 40,
+    preconditioner_factory: Optional[Callable[[Tensor], Callable[[Tensor], Tensor]]] = None,
+    use_torch_path: bool = False,
 ) -> Held:
     """Solve `min 1/2 u^T K u - f^T u` s.t. `C u >= g` (`g <= 0`) via Working-Set Matrix-Free AL-SSN.
 
     Never forms the dense Delassus matrix `C K^{-1} C^T` and never densifies `K`.
-    Uses true matrix-free Preconditioned CG (3x3 block-Jacobi) on `(K + rho C_A^T C_A)` over a
-    compact working set `W`, while outer passes verify ALL candidate rows and certify every step
-    with the exact truth-free Prager-Synge dual energy bound `<= within * free`.
+    Uses true matrix-free Preconditioned CG (3x3 block-Jacobi or optional `preconditioner_factory`)
+    on `(K + rho C_A^T C_A)` over a compact working set `W`, while outer passes verify ALL
+    candidate rows and certify every step with the exact truth-free Prager-Synge dual energy bound
+    `<= within * free`. `Held.push` always matches the exact dual multipliers certifying `Held.bound`.
     """
     K = matrix if matrix.is_coalesced() else matrix.coalesce()
     C = rows if rows.is_coalesced() else rows.coalesce()
@@ -508,9 +526,7 @@ def hold_apart(
     device, dtype = force.device, force.dtype
 
     # Fast pure-NumPy CSR path on CPU (zero SuperLU refactors, zero torch/numpy loop overhead)
-    if device.type == "cpu":
-        import numpy as np
-
+    if device.type == "cpu" and not use_torch_path:
         K_sp = _coo_to_scipy_csr(K)
         C_sp = _coo_to_scipy_csr(C) if m > 0 else None
         f_np = force.detach().numpy().astype(np.float64, copy=False)
@@ -520,8 +536,11 @@ def hold_apart(
         k_med = float(np.median(k_diag_np))
         inv_b3_np = _block3_inv_np(K_sp)
         inv_d_np = 1.0 / k_diag_np
+        ext_pre_K = preconditioner_factory(K) if preconditioner_factory is not None else None
 
         def pre_K(v):
+            if ext_pre_K is not None:
+                return ext_pre_K(torch.from_numpy(v).to(dtype)).detach().cpu().numpy().astype(np.float64, copy=False)
             return _apply_block3_np(inv_b3_np, v) if inv_b3_np is not None else (inv_d_np * v)
 
         def solve_K_np(rhs, x0=None, tol_k: float = 1e-8):
@@ -583,11 +602,12 @@ def hold_apart(
         lam_full = np.zeros(m, dtype=np.float64)
         if guess is not None:
             g_arr = np.maximum(guess.detach().numpy().astype(np.float64, copy=False), 0.0)
-            lam_full[:] = g_arr
             g_max = float(g_arr.max()) if m > 0 else 0.0
             if g_max > 0.0:
                 warm_idx = np.flatnonzero(g_arr > 1e-3 * g_max)
                 w_idx = np.unique(np.concatenate([w_idx, warm_idx]))
+            # Only populate warm-start multipliers inside w_idx so certified `push` is strictly zero outside w_idx
+            lam_full[w_idx] = g_arr[w_idx]
         in_w[w_idx] = True
 
         u_np = alone_np.copy()
@@ -601,7 +621,7 @@ def hold_apart(
         safe0, sc0 = make_safe_np(u_np, across_np)
         best = Held(
             torch.from_numpy(safe0.copy()).to(dtype),
-            zeros_m,
+            zeros_m.clone(),
             dual_bound_np(safe0, u_np, zeros_n, 0.0, ku_safe=Ku_np * sc0, kmover=Ku_np),
             free,
             0,
@@ -646,7 +666,14 @@ def hold_apart(
                         CAT = CA.T.tocsr()
                         # Assemble strictly sparse active-set Hessian HA (zero dense / zero Delassus) -> 1 SpMV/iter
                         cata_sp = CAT @ CA
-                        if k_b3 is not None and inv_b3_np is not None:
+                        HA_sp = (K_sp + rho * cata_sp).tocsr()
+                        if preconditioner_factory is not None:
+                            ext_pre_H = preconditioner_factory(_scipy_csr_to_coo_tensor(HA_sp, dtype=dtype, device=device))
+
+                            def pre_H(v, _p=ext_pre_H):
+                                return _p(torch.from_numpy(v).to(dtype)).detach().cpu().numpy().astype(np.float64, copy=False)
+
+                        elif k_b3 is not None and inv_b3_np is not None:
                             inv_hb3 = inv_b3_np.copy()
                             cata = cata_sp.tocoo()
                             same_a = (cata.row // 3) == (cata.col // 3)
@@ -670,7 +697,6 @@ def hold_apart(
                             inv_hd = 1.0 / np.maximum(k_diag_np + rho * ca_col_sq, 1e-30)
                             pre_H = lambda v, ih=inv_hd: ih * v  # noqa: E731
 
-                        HA_sp = (K_sp + rho * cata_sp).tocsr()
                         pcg_tol = max(1e-9, min(2e-3, 0.2 * within))
                         du, pcg_it = _pcg_solve_np(
                             lambda v, ha=HA_sp: ha @ v,
@@ -718,6 +744,8 @@ def hold_apart(
                     rho = min(rho_max, rho * 4.0)
                 prev_viol = viol
 
+            # Exact certified multiplier vector: strictly zero outside w_idx, matching ct_p & g_w @ lam_w
+            lam_full.fill(0.0)
             lam_full[w_idx] = lam_w
             Cu_all = C_sp @ u_np
             safe_np, sc = make_safe_np(u_np, Cu_all)
@@ -747,11 +775,12 @@ def hold_apart(
         best.looked = len(w_idx)
         return best
 
-    # Pure PyTorch Matrix-Free PCG path (CUDA / GPU ready)
+    # Pure PyTorch Matrix-Free PCG path (CUDA / GPU ready, also unit-testable on CPU with `use_torch_path=True`)
     k_diag = _extract_diag(K).clamp_min(1e-30)
     k_med = float(k_diag.median())
     inv_b3 = _extract_block3_inv(K)
     inv_d = 1.0 / k_diag
+    ext_pre_K_t = preconditioner_factory(K) if preconditioner_factory is not None else None
 
     def apply_K(v: Tensor) -> Tensor:
         return K @ v
@@ -759,9 +788,9 @@ def hold_apart(
     def apply_C_all(v: Tensor) -> Tensor:
         return torch.zeros(0, dtype=dtype, device=device) if m == 0 else (C @ v)
 
-    def energy(u: Tensor, Ku: Optional[Tensor] = None) -> float:
-        ku = apply_K(u) if Ku is None else Ku
-        return float(0.5 * (u @ ku) - force @ u)
+    def energy(u_val: Tensor, Ku_val: Optional[Tensor] = None) -> float:
+        ku = apply_K(u_val) if Ku_val is None else Ku_val
+        return float(0.5 * (u_val @ ku) - force @ u_val)
 
     def dual_bound_w(u_safe: Tensor, mover: Tensor, ct_p: Tensor, g_dot_p: float, Ku_safe=None, Kmover=None) -> float:
         load = force + ct_p
@@ -770,68 +799,148 @@ def hold_apart(
         most_saved = 2.0 * float(load @ mover) - float(mover @ km) + float((left * left / floor).sum())
         return math.sqrt(max(0.0, 2.0 * (energy(u_safe, Ku_safe) + 0.5 * most_saved - g_dot_p)))
 
-    def make_safe(u: Tensor, Cu_all: Tensor) -> Tensor:
+    def make_safe(u_val: Tensor, Cu_all: Tensor) -> tuple[Tensor, float]:
         broken = Cu_all < least
         if not bool(broken.any()):
-            return u
+            return u_val, 1.0
         scale = float((least[broken] / Cu_all[broken]).min().clamp(0.0, 1.0)) * (1.0 - 1e-12)
-        return u * scale
+        return u_val * scale, scale
 
-    pre_K_t = (lambda v: _apply_block3(inv_b3, v)) if inv_b3 is not None else (lambda v: inv_d * v)
-    alone = answer(force[:, None])[:, 0] if answer is not None else _pcg_solve(apply_K, force, pre_K_t, tol=min(1e-7, 0.05 * within), max_iters=400)[0]
+    if ext_pre_K_t is not None:
+        pre_K_t = ext_pre_K_t
+    elif inv_b3 is not None:
+        pre_K_t = lambda v: _apply_block3(inv_b3, v)  # noqa: E731
+    else:
+        pre_K_t = lambda v: inv_d * v  # noqa: E731
+
+    if answer is not None:
+        alone = answer(force[:, None])[:, 0]
+        res0 = force - apply_K(alone)
+        if float((res0 * res0 / floor).sum()) > (0.25 * within) ** 2 * max(1e-30, abs(float(force @ alone))):
+            alone = alone + _pcg_solve(apply_K, res0, pre_K_t, tol=min(1e-8, 0.05 * within), max_iters=600)[0]
+    else:
+        alone = _pcg_solve(apply_K, force, pre_K_t, tol=min(1e-8, 0.05 * within), max_iters=600)[0]
+
     free = math.sqrt(max(0.0, float(force @ alone)))
+    zeros_n = torch.zeros_like(force)
     zeros_m = torch.zeros_like(least)
     across = apply_C_all(alone)
     if m == 0 or not bool((across < least).any()):
-        bound = dual_bound_w(alone, alone, torch.zeros_like(force), 0.0)
+        bound = dual_bound_w(alone, alone, zeros_n, 0.0)
+        if bound > within * free:
+            alone = alone + _pcg_solve(apply_K, force - apply_K(alone), pre_K_t, tol=1e-11, max_iters=600)[0]
+            if m == 0 or not bool((apply_C_all(alone) < least).any()):
+                bound = dual_bound_w(alone, alone, zeros_n, 0.0)
         return Held(alone, zeros_m, bound, free, 0, 0)
 
     in_w = torch.zeros(m, dtype=torch.bool, device=device)
     lack0 = (least - across).clamp_min(0.0)
     cand0 = (lack0 > 1e-13).nonzero()[:, 0]
     w_idx = cand0 if len(cand0) <= 512 else cand0[torch.topk(lack0[cand0], k=512).indices]
+    lam_full = torch.zeros_like(least)
+    if guess is not None:
+        g_t = guess.to(device=device, dtype=dtype).clamp_min(0.0)
+        g_max = float(g_t.max()) if m > 0 else 0.0
+        if g_max > 0.0:
+            warm_idx = (g_t > 1e-3 * g_max).nonzero()[:, 0]
+            w_idx = torch.unique(torch.cat([w_idx, warm_idx]))
+        # Populate warm-start multipliers ONLY on w_idx so Held.push strictly matches Held.bound
+        lam_full.index_copy_(0, w_idx, g_t[w_idx])
     in_w.index_fill_(0, w_idx, True)
-    lam_full = guess.clamp_min(0.0).clone() if guess is not None else torch.zeros_like(least)
+
     u = alone.clone()
     Ku = apply_K(u)
     rho = max(1e-3, k_med)
     rho_max = 1e9 * max(1.0, k_med)
     target_bound = within * free
-    safe0 = make_safe(u, across)
-    best = Held(safe0, zeros_m, dual_bound_w(safe0, u, torch.zeros_like(force), 0.0, Kmover=Ku), free, 0, len(w_idx))
+    f_norm = max(1.0, float(force.norm()))
+    tol_rel = max(1e-10, min(1e-5, 0.05 * within))
+
+    safe0, sc0 = make_safe(u, across)
+    best = Held(safe0, zeros_m.clone(), dual_bound_w(safe0, u, zeros_n, 0.0, Ku_safe=Ku * sc0, Kmover=Ku), free, 0, len(w_idx))
+    if best.bound <= target_bound:
+        return best
+
     rounds = 0
     for rounds in range(1, most + 1):
         CW = C.index_select(0, w_idx).coalesce()
         CWT = CW.t().coalesce()
-        g_w, lam_w = least[w_idx], lam_full[w_idx]
+        g_w = least[w_idx]
+        lam_w = lam_full[w_idx].clone()
         Cu_w = CW @ u
-        for _al in range(1 if most == 1 else 6):
+        prev_viol = float((g_w - Cu_w).clamp_min(0.0).max())
+        inner_al = 1 if most == 1 else 6
+
+        for _al in range(inner_al):
             for _ssn in range(6):
                 trial = lam_w + rho * (g_w - Cu_w)
                 act = (trial > 0).nonzero()[:, 0]
                 rhs = force + (CWT @ trial.clamp_min(0.0)) - Ku
-                if float(rhs.norm()) <= max(1e-10, 0.05 * within) * max(1.0, float(force.norm())):
+                if float(rhs.norm()) <= tol_rel * f_norm:
                     break
                 if len(act) == 0:
-                    du, _ = _pcg_solve(apply_K, rhs, pre_K_t, tol=min(1e-6, 0.05 * within), max_iters=400)
+                    du, _ = _pcg_solve(apply_K, rhs, pre_K_t, tol=min(1e-6, 0.05 * within), max_iters=450)
                 else:
                     CA = CW.index_select(0, act).coalesce()
                     CAT = CA.t().coalesce()
-                    h_diag = k_diag.clone()
-                    h_diag.index_add_(0, CA.indices()[1], rho * CA.values().square())
-                    h_inv = 1.0 / h_diag.clamp_min(1e-30)
-                    du, _ = _pcg_solve(lambda v: (K @ v) + rho * (CAT @ (CA @ v)), rhs, lambda v: h_inv * v, tol=min(1e-5, 0.1 * within), max_iters=400)
+                    pcg_tol = max(1e-9, min(2e-3, 0.2 * within))
+                    if preconditioner_factory is not None:
+                        HA_t = (K + rho * torch.sparse.mm(CAT, CA)).coalesce()
+                        pre_H_t = preconditioner_factory(HA_t)
+                        du, _ = _pcg_solve(lambda v, ha=HA_t: ha @ v, rhs, pre_H_t, tol=pcg_tol, max_iters=450)
+                    else:
+                        h_diag = k_diag.clone()
+                        h_diag.index_add_(0, CA.indices()[1], rho * CA.values().square())
+                        h_inv = 1.0 / h_diag.clamp_min(1e-30)
+                        du, _ = _pcg_solve(
+                            lambda v: (K @ v) + rho * (CAT @ (CA @ v)),
+                            rhs,
+                            lambda v: h_inv * v,
+                            tol=pcg_tol,
+                            max_iters=450,
+                        )
                 Kdu, Cdu_w = apply_K(du), CW @ du
-                u, Ku, Cu_w = u + du, Ku + Kdu, Cu_w + Cdu_w
+                dir_deriv = -float(rhs @ du)
+                if dir_deriv >= 0.0:
+                    break
+
+                def al_val_t(uv: Tensor, kuv: Tensor, cuw: Tensor) -> float:
+                    pt = (lam_w + rho * (g_w - cuw)).clamp_min(0.0)
+                    return float(0.5 * (uv @ kuv) - (force @ uv) + (0.5 / rho) * (pt @ pt))
+
+                f0 = al_val_t(u, Ku, Cu_w)
+                step = 1.0
+                for _ in range(10):
+                    un = u + step * du
+                    kun = Ku + step * Kdu
+                    cun = Cu_w + step * Cdu_w
+                    if al_val_t(un, kun, cun) <= f0 + 1e-4 * step * dir_deriv:
+                        u, Ku, Cu_w = un, kun, cun
+                        break
+                    step *= 0.5
+                else:
+                    u, Ku, Cu_w = u + step * du, Ku + step * Kdu, Cu_w + step * Cdu_w
+
             lam_w = (lam_w + rho * (g_w - Cu_w)).clamp_min(0.0)
-            rho = min(rho_max, rho * 4.0)
+            viol = float((g_w - Cu_w).clamp_min(0.0).max())
+            if viol <= 1e-6 * max(1.0, float(u.norm())):
+                ct_p_w = CWT @ lam_w
+                b_w = dual_bound_w(u, u, ct_p_w, float(g_w @ lam_w), Ku_safe=Ku, Kmover=Ku)
+                if b_w <= 0.8 * target_bound:
+                    break
+            if viol > 0.25 * prev_viol or viol > 1e-9:
+                rho = min(rho_max, rho * 4.0)
+            prev_viol = viol
+
+        # Certified multiplier vector: strictly zero outside w_idx, matching ct_p & g_w @ lam_w
+        lam_full.zero_()
         lam_full.index_copy_(0, w_idx, lam_w)
         Cu_all = apply_C_all(u)
-        safe = make_safe(u, Cu_all)
+        safe, sc = make_safe(u, Cu_all)
         ct_p = CWT @ lam_w
-        bound = dual_bound_w(safe, u, ct_p, float(g_w @ lam_w), Kmover=Ku)
+        bound = dual_bound_w(safe, u, ct_p, float(g_w @ lam_w), Ku_safe=Ku * sc, Kmover=Ku)
         if bound < best.bound:
-            best = Held(safe, lam_full.clone(), bound, free, rounds, len(w_idx))
+            best = Held(safe.clone(), lam_full.clone(), bound, free, rounds, len(w_idx))
         if best.bound <= target_bound:
             break
         lack = (least - Cu_all).clamp_min(0.0)
@@ -840,6 +949,9 @@ def hold_apart(
             new_r = cand if len(cand) <= 512 else cand[torch.topk(lack[cand], k=512).indices]
             in_w.index_fill_(0, new_r, True)
             w_idx = torch.cat([w_idx, new_r])
+            rho = min(rho, 16.0 * max(1e-3, k_med))
+        else:
+            rho = min(rho_max, rho * 4.0)
     best.rounds = rounds
     best.looked = len(w_idx)
     return best
@@ -884,6 +996,7 @@ def touch(
     matrix = matrix.index_select(0, free).index_select(1, free).coalesce()
     force, floor = force[free], floor[free]
     answer = None if solver is None else solver(matrix)
+    pre_factory = getattr(solver, "preconditioner_factory", None) if solver is not None else None
 
     def farthest(u: Tensor) -> float:
         return float(torch.zeros(x.numel(), dtype=DOUBLE, device=x.device).index_copy(0, free, u).view(-1, 3).norm(dim=1).max())
@@ -902,7 +1015,17 @@ def touch(
     for turn in range(3):
         rows = skin.rows(x, reach, scene.contacts, thick)
         mine = rows.matrix.index_select(1, free).coalesce()
-        held = hold_apart(matrix, force, floor, mine, rows.least, answer, None if last is None else last.guess(rows), within)
+        held = hold_apart(
+            matrix,
+            force,
+            floor,
+            mine,
+            rows.least,
+            answer,
+            None if last is None else last.guess(rows),
+            within,
+            preconditioner_factory=pre_factory,
+        )
         far = farthest(held.move)
         if 2 * far < reach:
             break

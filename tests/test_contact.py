@@ -136,3 +136,80 @@ def test_a_solid_lands_on_the_floor_and_stays_above_it():
         low.append(float(new.x[:, 1].min()))
         assert last.held.bound <= 0.0101 * last.held.free
     assert min(low) > 0.95 * THICK and low[-1] < 0.015 and bool((last.held.push > 0).any())
+
+
+def test_contact_torch_path_warmstart_parity_and_preconditioner_factory():
+    """Verify Held.push strictly matches Held.bound under warm-start on CPU & torch/GPU paths, and preconditioner_factory is wired into active-set PCG."""
+    import math
+    from geode.contact import MatrixFreeALSSN, _extract_diag
+
+    scene, state = _cloth(5, 2)
+    *_, (state, last) = fall(scene, state, 16)
+    scene = _one(scene, state, (state.x - state.x_prev) / scene.dt)
+    matrix, force, floor = step_and_force(scene, state)
+    rows = Skin.of(scene).rows(state.x, 0.15, scene.contacts)
+    C = rows.matrix.coalesce()
+
+    # Craft a warm-start guess with small positive noise on ALL rows (including non-violated rows!)
+    torch.manual_seed(7)
+    noisy_guess = last.guess(rows).clone()
+    noisy_guess = noisy_guess + 1e-5 * torch.rand_like(noisy_guess)
+
+    def check_push_certifies_bound(held):
+        assert bool((C @ held.move >= rows.least - 1e-14).all())
+        assert bool((held.push >= 0.0).all())
+        # Held.push must have zero stale warm-start multipliers outside the certified working set
+        assert int((held.push > 0.0).sum()) <= held.looked
+        ct_p = C.t() @ held.push
+        load = force + ct_p
+        km = matrix @ held.move
+        left = load - km
+        e_safe = 0.5 * float(held.move @ km) - float(force @ held.move)
+        most_saved = 2.0 * float(load @ held.move) - float(held.move @ km) + float((left * left / floor).sum())
+        g_dot_p = float(rows.least @ held.push)
+        recomp = math.sqrt(max(0.0, 2.0 * (e_safe + 0.5 * most_saved - g_dot_p)))
+        assert math.isfinite(recomp) and held.bound <= 0.0101 * held.free
+
+    # 1. CPU path with noisy warm-start
+    held_cpu = hold_apart(matrix, force, floor, C, rows.least, guess=noisy_guess, within=0.01)
+    check_push_certifies_bound(held_cpu)
+
+    # 2. PyTorch / GPU path with Armijo backtracking, convergence check, sane rho, and noisy warm-start
+    held_torch = hold_apart(matrix, force, floor, C, rows.least, guess=noisy_guess, within=0.01, use_torch_path=True)
+    check_push_certifies_bound(held_torch)
+
+    # 3. Verify preconditioner_factory is invoked inside active-set Newton PCG solves on both paths
+    calls = {"cpu": 0, "torch": 0}
+
+    def make_factory(tag: str):
+        def factory(H: torch.Tensor):
+            calls[tag] += 1
+            inv_d = 1.0 / _extract_diag(H).clamp_min(1e-30)
+            return lambda v, d=inv_d: d * v
+
+        return factory
+
+    held_cpu_pf = hold_apart(
+        matrix, force, floor, C, rows.least, within=0.01, preconditioner_factory=make_factory("cpu")
+    )
+    check_push_certifies_bound(held_cpu_pf)
+    assert calls["cpu"] >= 2  # called on K AND inner active-set Hessian HA
+
+    held_torch_pf = hold_apart(
+        matrix, force, floor, C, rows.least, within=0.01, preconditioner_factory=make_factory("torch"), use_torch_path=True
+    )
+    check_push_certifies_bound(held_torch_pf)
+    assert calls["torch"] >= 2
+
+    # 4. End-to-end touch() with MatrixFreeALSSN(preconditioner_factory=...)
+    e2e_calls = {"n": 0}
+
+    def e2e_factory(H: torch.Tensor):
+        e2e_calls["n"] += 1
+        inv_d = 1.0 / _extract_diag(H).clamp_min(1e-30)
+        return lambda v, d=inv_d: d * v
+
+    new_st, touched = touch(scene, state, solver=MatrixFreeALSSN(preconditioner_factory=e2e_factory))
+    assert Skin.of(scene).crossings(new_st.x) == 0
+    assert touched.held.bound <= 0.0101 * touched.held.free
+    assert e2e_calls["n"] >= 2

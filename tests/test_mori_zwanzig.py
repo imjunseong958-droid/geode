@@ -9,15 +9,18 @@ from geode.spec import MoriZwanzigConfig
 
 
 def _simulate_fine_chain(n_fine: int, steps: int, dt: float, q0: torch.Tensor, v0: torch.Tensor) -> torch.Tensor:
-    """Reference 1D heterogeneous nonlinear Fermi-Pasta-Ulam-Tsingou damped fine solid chain."""
-    # Alternating stiff/soft heterogeneous inclusions (contrast 25x)
+    """Reference 1D heterogeneous nonlinear FPUT solid chain with Maxwell viscoelastic internal memory."""
+    # Alternating stiff/soft heterogeneous inclusions (contrast 25x) + Maxwell viscoelastic memory (dz/dt = v - z / tau)
     k_lin = torch.where((torch.arange(n_fine - 1) // 4) % 2 == 0, 25.0, 1.0).double()
     k_nl = torch.where((torch.arange(n_fine - 1) // 4) % 2 == 0, 8.0, 0.5).double()
     damp = 0.04
+    k_mem, tau = 0.8, 1.5
+    decay = float(torch.exp(torch.tensor(-dt / tau, dtype=torch.float64)))
     q, v = q0.double().clone(), v0.double().clone()
+    z_mem = torch.zeros_like(q)
     traj = [q.clone()]
 
-    def force(x: torch.Tensor) -> torch.Tensor:
+    def accel(x: torch.Tensor, vel: torch.Tensor, zm: torch.Tensor) -> torch.Tensor:
         dq = x[1:] - x[:-1]
         f_e = (k_lin + k_nl * dq * dq) * dq
         g = torch.zeros_like(x)
@@ -25,16 +28,17 @@ def _simulate_fine_chain(n_fine: int, steps: int, dt: float, q0: torch.Tensor, v
         g[:-1] -= f_e
         g[0] += 5.0 * x[0]
         g[-1] += 5.0 * x[-1]
-        return -g
+        return -g - damp * vel - k_mem * zm
 
-    # Velocity-Verlet with passive velocity damping
-    a = force(q) - damp * v
+    # Velocity-Verlet with exact exponential Maxwell internal-strain update
+    a = accel(q, v, z_mem)
     for _ in range(steps):
         v_half = v + 0.5 * dt * a
         q = q + dt * v_half
-        a_new = force(q) - damp * v_half
-        v = (v_half + 0.5 * dt * a_new) / (1.0 + 0.5 * dt * damp)
-        a = force(q) - damp * v
+        z_mem = z_mem * decay + v_half * (tau * (1.0 - decay))
+        a_new = accel(q, v_half, z_mem)
+        v = v_half + 0.5 * dt * a_new
+        a = accel(q, v, z_mem)
         traj.append(q.clone())
     return torch.stack(traj, dim=0)  # (steps + 1, n_fine)
 
@@ -91,7 +95,7 @@ def test_mori_zwanzig_500_step_strict_passivity_random_weights():
 
 
 def test_mori_zwanzig_outperforms_memoryless_local_closure_and_stays_passive():
-    """64 -> 8 coarse reduction of a heterogeneous nonlinear solid chain: MZ (z_c + 2-hop) beats memoryless 1-hop."""
+    """64 -> 8 coarse reduction of a locally resonant heterogeneous nonlinear solid chain: MZ beats memoryless 1-hop."""
     torch.manual_seed(123)
     n_fine, n_coarse = 64, 8
     block = n_fine // n_coarse
@@ -103,11 +107,11 @@ def test_mori_zwanzig_outperforms_memoryless_local_closure_and_stays_passive():
         v0 = 0.3 * amp * torch.sin((freq1 + 0.5) * torch.pi * x)
         return q0, v0
 
-    # Generate 2 diverse coherent training trajectories (from rest z(0)=0) and 1 unseen large-amplitude 500-step test
+    # Generate 2 diverse coherent training trajectories (100 steps covering internal-resonator exchange) & 500-step test
     q0_tr1, v0_tr1 = make_init(0.30, 1.0, 2.0)
     q0_tr2, v0_tr2 = make_init(0.25, 2.0, 3.0)
-    coarse_tr1 = _simulate_fine_chain(n_fine, 60, dt, q0_tr1, v0_tr1).view(61, n_coarse, block).mean(dim=-1).unsqueeze(-1)
-    coarse_tr2 = _simulate_fine_chain(n_fine, 60, dt, q0_tr2, v0_tr2).view(61, n_coarse, block).mean(dim=-1).unsqueeze(-1)
+    coarse_tr1 = _simulate_fine_chain(n_fine, 100, dt, q0_tr1, v0_tr1).view(101, n_coarse, block).mean(dim=-1).unsqueeze(-1)
+    coarse_tr2 = _simulate_fine_chain(n_fine, 100, dt, q0_tr2, v0_tr2).view(101, n_coarse, block).mean(dim=-1).unsqueeze(-1)
 
     q0_te, v0_te = make_init(0.45, 1.0, 2.5)
     fine_te = _simulate_fine_chain(n_fine, 500, dt, q0_te, v0_te)
@@ -116,40 +120,38 @@ def test_mori_zwanzig_outperforms_memoryless_local_closure_and_stays_passive():
     inv_m = torch.full((n_coarse, 1), 1.0 / block, dtype=torch.float64)
     trajs = [coarse_tr1, coarse_tr2]
 
-    def fit(cfg: MoriZwanzigConfig, lock_memory: bool, steps_opt: int = 80) -> MoriZwanzigClosure:
+    def fit(cfg: MoriZwanzigConfig, lock_memory: bool, steps_opt: int = 110, lr: float = 3e-2) -> MoriZwanzigClosure:
         torch.manual_seed(0)
         m = MoriZwanzigClosure(cfg, num_nodes=n_coarse).double()
         if lock_memory:
             with torch.no_grad():
                 m.B_z.zero_()
-                m.B_z_diff.zero_()
+                m.B_z_nbr.zero_()
             m.B_z.requires_grad_(False)
-            m.B_z_diff.requires_grad_(False)
-        opt = torch.optim.Adam([p for p in m.parameters() if p.requires_grad], lr=2e-2)
+            m.B_z_nbr.requires_grad_(False)
+        opt = torch.optim.Adam([p for p in m.parameters() if p.requires_grad], lr=lr)
         for step in range(steps_opt):
             opt.zero_grad(set_to_none=True)
             tr = trajs[step % len(trajs)]
             p0 = ((tr[1] - tr[0]) / dt) * block
             st = MoriZwanzigState(q=tr[0], p=p0, z=torch.zeros(n_coarse, cfg.internal_dim, dtype=torch.float64))
             qs = []
-            for _ in range(40):
+            for _ in range(80):
                 st = m.step_passive(st, dt=dt, inv_mass=inv_m, fixed_point_iters=2)
                 qs.append(st.q)
             pred = torch.stack(qs, dim=0)
-            loss = (pred - tr[1:41]).square().mean()
+            loss = (pred - tr[1:81]).square().mean()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(m.parameters(), 2.0)
             opt.step()
         return m.eval()
 
-    # Memoryless 1-hop baseline (GEODE 0005-style: zero B_z, two_hop=False)
+    # Identical from-scratch training budget for memoryless 1-hop vs GEODE 0006 Mori-Zwanzig + 2-hop closure
     cfg_memless = MoriZwanzigConfig(state_dim=1, internal_dim=1, two_hop=False)
-    m_base = fit(cfg_memless, lock_memory=True, steps_opt=70)
+    m_base = fit(cfg_memless, lock_memory=True, steps_opt=110, lr=3e-2)
 
-    # Full GEODE 0006 Mori-Zwanzig internal-state (z_c) + 2-hop nonlocal GENERIC closure
-    # Starts from the 1-hop baseline manifold and refines with z_c memory + 2-hop dispersion
     cfg_mz = MoriZwanzigConfig(state_dim=1, internal_dim=4, two_hop=True)
-    m_mz = fit(cfg_mz, lock_memory=False, steps_opt=80)
+    m_mz = fit(cfg_mz, lock_memory=False, steps_opt=110, lr=3e-2)
 
     with torch.no_grad():
         p_te0 = ((coarse_te[1] - coarse_te[0]) / dt) * block
@@ -169,3 +171,42 @@ def test_mori_zwanzig_outperforms_memoryless_local_closure_and_stays_passive():
     assert float((E_b[1:] - E_b[:-1]).max()) <= 1e-10
     # Mori-Zwanzig + 2-hop strictly improves long-horizon rollout accuracy over memoryless 1-hop
     assert err_m < err_b
+
+
+def test_mori_zwanzig_topology_agnostic_graph_and_stiff_dt_strict_passivity():
+    """Verify fixed-shape canonical tensors work across arbitrary graph topologies & stiff dt without energy blowup."""
+    from geode.spec import GEODE_MZ_TENSOR_NAMES
+
+    torch.manual_seed(19)
+    cfg = MoriZwanzigConfig(state_dim=3, internal_dim=4, two_hop=True)
+    # Pure closure (no num_nodes): named_parameters() must match canonical 6 fixed-shape tensors exactly
+    model = MoriZwanzigClosure(cfg).double()
+    param_names = tuple(f"mz.{n}" for n, _ in model.named_parameters())
+    assert param_names == GEODE_MZ_TENSOR_NAMES
+    assert sorted(model.canonical_tensors().keys()) == sorted(GEODE_MZ_TENSOR_NAMES)
+
+    # Large random weights to stress stiff implicit midpoint solver
+    for p in model.parameters():
+        torch.nn.init.normal_(p, std=2.5)
+
+    # Arbitrary non-chain graphs with different node counts (N=5 star+ring, N=13 irregular graph, N=4 empty edges)
+    graphs = [
+        (5, (torch.tensor([0, 0, 0, 1, 2, 3]), torch.tensor([1, 2, 3, 2, 3, 4]))),
+        (13, (torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 2, 5, 8]), torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 6, 9, 11, 12]))),
+        (4, (torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.long))),
+    ]
+    for n, edges in graphs:
+        v = torch.randn(2, n, 3, dtype=torch.float64)
+        w = torch.randn(2, n, 4, dtype=torch.float64)
+        assert torch.allclose((model._apply_B(v, edges=edges) * w).sum(), (v * model._apply_BT(w, edges=edges)).sum(), atol=1e-11)
+
+        st0 = MoriZwanzigState(
+            q=torch.randn(n, 3, dtype=torch.float64),
+            p=torch.randn(n, 3, dtype=torch.float64),
+            z=torch.randn(n, 4, dtype=torch.float64),
+        )
+        # Stiff dt=2.0 with large std=2.5 weights (bare 6-iter Picard diverges catastrophically here!)
+        _, energies = rollout_passive(model, st0, steps=20, dt=2.0, edges=edges, pin_ends=False)
+        assert bool(torch.isfinite(energies).all())
+        dE = energies[1:] - energies[:-1]
+        assert float(dE.max()) <= 1e-10 * max(1.0, float(energies[0]))

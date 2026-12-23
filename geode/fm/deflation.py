@@ -2,7 +2,7 @@
 
 Given a whitened SPD operator `K_tilde`, learned global basis `V_theta` (from `GeodeFM`),
 optional deterministic topological/rigid near-nullspace `V_null`, and any base SPD preconditioner
-`M_loc^{-1}` (Jacobi, Hiptmair-Xu Hodge `B_HX`, 2-level MG, or `GEODE 0004` Sheaf V-cycle):
+`M_loc^{-1}` (Jacobi, Hiptmair-Xu Hodge `B_HX`, 2-level MG, or Sheaf V-cycle):
 
     1. Smooth basis:   V_s = (I - omega K_tilde)^{nu_s} [V_null, V_theta],  omega = 2/3
     2. Orthonormalize: Q = qr_filter(V_s),  W = K_tilde Q,  E = Q^T W  (r x r FP64 Cholesky L_E)
@@ -66,7 +66,7 @@ class DeflationBasis:
     def build(
         cls,
         whitened: WhitenedOperator,
-        V_theta: Tensor,
+        V_theta: Optional[Tensor] = None,
         V_null: Optional[Tensor] = None,
         smooth_steps: int = 1,
         smooth_omega: float = 2.0 / 3.0,
@@ -143,7 +143,7 @@ class BnnDeflatedOperator:
         P r = r - K_tilde V_s E^{-1} V_s^T r,   P^T z = z - V_s E^{-1} (K_tilde V_s)^T z.
 
     Guaranteed symmetric positive definite for ANY SPD `M_loc^{-1}` (Jacobi, Hodge `B_HX`,
-    2-level MG, or `GEODE 0004` Sheaf V-cycle), so it drops directly into PCG, MINRES, and IFT adjoints.
+    2-level MG, or Sheaf V-cycle), so it drops directly into PCG, MINRES, and IFT adjoints.
     """
 
     def __init__(

@@ -12,9 +12,9 @@ Binary layout (little-endian, byte-for-byte compatible with `crates/core/kerf-km
 
 GEODE 0006 Wire Contract:
     - Single active revision `version = "0006"` (`GEODE_MODEL_GENERATION = 6`), JSON `manifest.config`.
-    - No legacy `geode_hyper[32]` tensor and no legacy Stage-1 momentum/GRU tensors (`mom_*`/`mem_*`).
-    - Optional `fm.*` (Transolver-3 Physics-Token Smoothed Deflation) and `mz.*` (Mori-Zwanzig
-      internal-state `z_c` passive GENERIC closure) tensor namespaces alongside Sheaf V-cycle weights.
+    - Supports pure `0006` capsules (`solver=None`, `has_sheaf="0"`) carrying `fm.*` (Transolver-3
+      Physics-Token Smoothed Deflation) and/or `mz.*` (fixed-shape topology-agnostic Mori-Zwanzig
+      GENERIC passive closure), as well as hybrid capsules with optional Sheaf V-cycle weights.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from geode.spec import (
     GEODE_FM_NODE_FEATURES,
     GEODE_MODEL_FAMILY,
     GEODE_MODEL_VERSION,
+    GEODE_MZ_TENSOR_NAMES,
     GEODE_NODE_SCALARS,
     GEODE_NONCOMMERCIAL_LICENSE,
     GEODE_SGS_SCALARS,
@@ -45,7 +46,8 @@ KMDL_MAGIC = b"KMDL\x02\x00\x00\x00"
 KMDL_ALIGNMENT = 64
 HEADER_BYTES = 48
 
-_LEGACY_MOM_PREFIXES: tuple[str, ...] = ("mom_enc.", "mom_head.", "mem_gate.", "mem_cand.")
+_DISPOSED_STAGE1_PREFIXES: tuple[str, ...] = ("mom_enc.", "mom_head.", "mem_gate.", "mem_cand.")
+_CANONICAL_MZ_LOCAL_NAMES: tuple[str, ...] = tuple(n.removeprefix("mz.") for n in GEODE_MZ_TENSOR_NAMES)
 
 
 def _align_up(value: int, align: int = KMDL_ALIGNMENT) -> int:
@@ -103,7 +105,7 @@ def write_kmdl(out_path: str | Path, manifest: dict[str, Any], tensors: dict[str
 
 
 def export_geode_to_kmdl(
-    solver: Any,
+    solver: Optional[Any],
     out_path: str | Path,
     model_id: str = "kerf.geode",
     version: str = GEODE_MODEL_VERSION,
@@ -111,9 +113,15 @@ def export_geode_to_kmdl(
     fm_model: Optional[Any] = None,
     mz_model: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Export GEODE 0006 weights (Sheaf V-cycle + optional `fm.*` + optional `mz.*`) to `.kmdl` v2."""
+    """Export GEODE 0006 weights (`fm.*`, `mz.*`, and optional Sheaf V-cycle) to `.kmdl` v2.
+
+    For pure GEODE 0006 capsules pass `solver=None` together with `fm_model` and/or `mz_model`,
+    which sets `metadata.has_sheaf = "0"` and emits zero legacy Sheaf tensors.
+    """
     if dtype not in ("f16", "f32"):
         raise ValueError(f"Unsupported kmdl dtype '{dtype}', expected 'f16' or 'f32'")
+    if solver is None and fm_model is None and mz_model is None:
+        raise ValueError("export_geode_to_kmdl requires at least one of solver, fm_model, or mz_model")
 
     np_dtype = np.float16 if dtype == "f16" else np.float32
     tensors: dict[str, np.ndarray] = {}
@@ -121,8 +129,8 @@ def export_geode_to_kmdl(
     cfg: GeodeConfig = solver.cfg if solver is not None else GeodeConfig.nano()
     if solver is not None:
         for name, param in solver.named_parameters():
-            if name.startswith(_LEGACY_MOM_PREFIXES):
-                continue  # Stage-1 momentum/GRU weights are disposed in GEODE 0006
+            if name.startswith(_DISPOSED_STAGE1_PREFIXES):
+                continue
             tensors[name] = param.detach().cpu().numpy().astype(np_dtype)
 
     fm_cfg: Optional[GeodeFMConfig] = getattr(fm_model, "cfg", None) if fm_model is not None else cfg.fm_config
@@ -132,8 +140,17 @@ def export_geode_to_kmdl(
 
     mz_cfg: Optional[MoriZwanzigConfig] = getattr(mz_model, "cfg", None) if mz_model is not None else cfg.mz_config
     if mz_model is not None:
-        for name, param in mz_model.named_parameters():
-            tensors[f"mz.{name}"] = param.detach().cpu().numpy().astype(np_dtype)
+        if hasattr(mz_model, "canonical_tensors"):
+            mz_items = mz_model.canonical_tensors().items()
+        else:
+            named = dict(mz_model.named_parameters())
+            mz_items = [(k, named[k]) for k in _CANONICAL_MZ_LOCAL_NAMES if k in named]
+            if len(mz_items) != len(_CANONICAL_MZ_LOCAL_NAMES):
+                missing = [k for k in _CANONICAL_MZ_LOCAL_NAMES if k not in named]
+                raise ValueError(f"mz_model is missing canonical GEODE 0006 tensors: {missing}")
+        for name, param in mz_items:
+            key = name if name.startswith("mz.") else f"mz.{name}"
+            tensors[key] = param.detach().cpu().numpy().astype(np_dtype)
 
     cfg_dict = cfg.to_manifest_dict()
     cfg_dict["fm_config"] = fm_cfg.to_manifest_dict() if fm_cfg is not None else None
@@ -173,7 +190,7 @@ def export_geode_to_kmdl(
             "has_sheaf": str(int(solver is not None)),
             "has_fm": str(int(fm_model is not None)),
             "has_mz": str(int(mz_model is not None)),
-            "equivariance": "Residual-Free O(3)/SE(3)-Sheaf + BNN-SPD-SmoothedDeflation + MoriZwanzig-GENERIC",
+            "equivariance": "Dimensionless-Scale-Invariant BNN-SPD-SmoothedDeflation + MoriZwanzig-GENERIC",
         },
     }
     return write_kmdl(out_path, manifest, tensors) | {"dtype": dtype}

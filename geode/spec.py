@@ -1,8 +1,7 @@
 """Pure-Python (zero-torch) GEODE 0006 architectural specification — Single Source of Truth.
 
-Versioning policy: GEODE uses 4-digit zero-padded sequential revisions (`0001`, ..., `0004`, `0006`),
-incremented on every model/architecture update and mirrored to Industrial Kerf via
-`python3 -m geode.export_rust_mirror`. (Stalled `0005` local-CNN/inner-Krylov research was disposed.)
+Versioning policy: GEODE uses 4-digit zero-padded sequential revisions; GEODE `0006` is the active
+5+2 revision, mirrored to Industrial Kerf via `python3 -m geode.export_rust_mirror`.
 
 Both the PyTorch implementation (`geode.model`, `geode.fm`, `geode.closure`, `geode.kmdl`) and the
 Industrial Kerf Rust/WGSL mirror code generator (`geode.export_rust_mirror`) read all dimensions,
@@ -43,9 +42,17 @@ GEODE_AXIOM_BITS: tuple[int, ...] = (
     AXIOM_REACTION,
 )
 
-# GEODE 0006 Foundation Model (Transolver-3 Physics-Token Smoothed Deflation) feature width:
-# [x_norm(3), log10_diag_contrast(1), aniso_proxy(1), log_deg(1), offdiag_ratio(1), free_mask(1), grade_onehot(4)]
+# GEODE 0006 Foundation Model (Transolver-3 Physics-Token Smoothed Deflation) canonical 12-channel node features:
+# [x_norm(3), log10_diag_contrast(1), offdiag_strength(1), log_deg(1), aniso_proxy(1), free_mask(1), grade_onehot(4)]
 GEODE_FM_NODE_FEATURES = 12
+GEODE_MZ_TENSOR_NAMES: tuple[str, ...] = (
+    "mz.L_Q_raw",
+    "mz.A_J",
+    "mz.L_Rz_raw",
+    "mz.L_Rp_raw",
+    "mz.B_z",
+    "mz.B_z_nbr",
+)
 
 # RG fixed-point bounded perturbation, Tikhonov-Morozov coarsest regularization, & optical clumping ceiling.
 # Single source of truth mirrored to Industrial Kerf (`schema.rs`).
