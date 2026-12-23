@@ -56,6 +56,15 @@ Every run writes its weights (`.kmdl`, version `0005`; Industrial Kerf turns tha
 python -m geode.coarse.school --edition research     # teach 21 fields at once, test, and say whether it pays
 ```
 
+**What touches.** `geode/coarse/contact.py` takes a step of cloth or solids that fall on each other, on themselves, on a floor or a ball: it finds what may touch anew every step, keeps it apart all the way through the step, and says how far off its answer can be. Friction, rods and rigid bodies are not in it yet, and on a processor it is slower than the large system up to the 4,374 unknowns tried.
+
+```python
+from geode.coarse.contact import fall
+
+for state, last in fall(scene, state, steps=60):
+    print(last.held.bound / last.held.free)  # the most this step can be off, as a part of a free step
+```
+
 What a network can add to the rule is about one step in three, and on a processor it takes longer than that step; the report puts the two side by side with the times measured. On Kaggle, [notebooks/geode0005_research_kaggle.ipynb](notebooks/geode0005_research_kaggle.ipynb) runs this on `GPU T4 x2`.
 
 `0005` stands beside `0004`, which is still what Industrial Kerf reads; `GEODE_MODEL_GENERATION` moves when `0005` replaces it.

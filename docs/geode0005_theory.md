@@ -166,10 +166,61 @@ What the rule cannot give is what has to be known *without going back to the fin
    the maker for solids (`geode/coarse/maker.py`) reads a body once and never goes back;
 2. what eddies smaller than the grid do to the flow.
 
-## 7. What this does not say yet
+## 7. What touches
+
+`geode/coarse/contact.py`. Two pieces of surface that may meet in a step, a corner and a triangle or two edges, have a
+closest pair of points, and `n` from one to the other. For every node `i` of the one and `j` of the other `n·(x_i − x_j) ≥ d > 0`.
+Ask that it stays so, `n·(x_i + u_i − x_j − u_j) ≥ min(thickness, d − d²/1000 thickness)`. This holds at the start and at the end, and is
+linear in between, so **a plane parts the two all through the step**. What is further apart than `reach` cannot meet if no node
+goes as far as `reach/2`; if one does, the step is taken again with a longer look, and at last cut short. The step is then
+
+    min ½uᵀKu − fᵀu   while   C u ≥ g,   g ≤ 0,
+
+- **One answer.** It is the point nearest `K⁻¹f`, in energy, of a convex set. So `|u(f) − u(f')|_K ≤ |K⁻¹(f − f')|_K`: a little
+  other force, a little other answer, however the contacts change. The pushes `p ≥ 0` themselves need not be unique.
+- **Always safe.** `u = 0` is allowed, so any `u` drawn back towards it is allowed at some point on the way.
+- **A bound that needs no truth.** For any allowed `u` and any `p ≥ 0`, with `b = f + Cᵀp`,
+
+      ½|u − u*|²_K ≤ E(u) + ½ bᵀK⁻¹b − gᵀp,    bᵀK⁻¹b ≤ 2bᵀv − vᵀKv + rᵀ(M/h²)⁻¹r,   r = b − Kv, any v.
+
+  The last needs `K ≥ M/h²`. So each element's part of `K` has its negative eigenvalues taken out on its own; without that,
+  crumpled cloth breaks it. A step goes on until the bound is below 1% of a free step. Guessed pushes, by a network or from the last step, may then be as wrong as they like: it costs time
+  and never the answer.
+
+Contacts put into `K` would ask for a new small system each time the pushes change, about nine times a step, and each takes
+longer than the large system does. But only the pushes change. `u = K⁻¹f + K⁻¹Cᵀp`, and all that is left is
+
+    p ≥ 0,   (C K⁻¹ Cᵀ) p ≥ g − C K⁻¹f,   nothing pushed where there is room,
+
+as large as what touches. `K⁻¹` comes from the small system, sharpened on `K`, and that one is kept from step to step until it
+serves badly. Rows come in as they are found broken, the worst at each place first, which leaves a fifth of the forces to answer.
+
+Falls of 60 steps onto a ball, a floor and itself, seen at 8 moments in each step: no crossing.
+
+| | unknowns | times the pushes are found, a step | worst bound |
+|---|---|---|---|
+| two layers | 384 | 2.8 | 0.95% |
+| two layers, 25 times as stiff | 384 | 2.5 | 0.93% |
+| one layer | 363 | 2.2 | 0.97% |
+
+Time for a step, two layers, one thread of a processor, seconds:
+
+| unknowns | small system | large system (dense Cholesky) |
+|---|---|---|
+| 384 | 0.26 | 0.06 |
+| 1,350 | 1.8 | 0.48 |
+| 4,374 | 8.6 | 3.2 |
+
+The small one is **slower** at these sizes. Nothing here has been timed on a GPU.
+
+## 8. What this does not say yet
 
 - The systems are small, 36 to 501 unknowns, and a small one has about half the unknowns of the large; `ladder` goes on from there.
 - Random loads, as strong everywhere as each unknown is stiff; loads of a real step have not been tried apart.
+- What touches has no friction yet. With it the step is no least-energy problem any more and need not have one answer.
+- Each step is one Newton step of the stretch and bend; contact is exact within it, the material is not.
+- It is surfaces that do not cross. A solid softer than its own weight can still turn inside out, if its material lets it.
+- Rods and rigid bodies turn, and are not held apart yet. The largest cloth tried has 4,374 unknowns, a garment ten times that or more.
 - Where a body is past buckling `K` is not positive and is held by just enough, as Newton's method does anyway.
 - Nothing has been timed on a GPU, and nothing taught for longer than a minute.
 - Turbulence is not in it. The recent claims of blow-up in the Navier-Stokes equations (OpenAI's with a force made to measure,
