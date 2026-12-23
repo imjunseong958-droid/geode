@@ -213,3 +213,85 @@ def test_contact_torch_path_warmstart_parity_and_preconditioner_factory():
     assert Skin.of(scene).crossings(new_st.x) == 0
     assert touched.held.bound <= 0.0101 * touched.held.free
     assert e2e_calls["n"] >= 2
+
+
+def test_contact_patch_augmentation_toggle_and_ritz_certificate():
+    """Track 3B (#889): MatrixFreeALSSN + V_{dA} beats static V_theta on multi-patch active-set toggle with 0 penetration."""
+    from geode.contact import MatrixFreeALSSN, free_motions
+    from geode.fm import WhitenedOperator, augment_contact_patch_basis
+    from geode.fm.axioms import _assemble_elasticity_2d_components
+
+    # 1. High-contrast 2D elastic body with 3-patch active-set contact toggle
+    rng = torch.Generator().manual_seed(123)
+    nx = 14
+    K_el, _coords0, coords_dof, left_dof, _v_null, _, _, E_cell = _assemble_elasticity_2d_components(nx, rng, ood=True)
+    n_el = K_el.shape[0]
+    w_el = WhitenedOperator.from_matrix(K_el)
+    _, ev_el = torch.linalg.eigh(w_el.K_tilde.to_dense())
+    V_theta_static = w_el.unwhiten_sol(ev_el[:, :10])
+    floor_el = torch.full((n_el,), float(w_el.d_sqrt.square().min()) * 0.1, dtype=DOUBLE)
+
+    vx = nx + 1
+    gi = torch.arange(vx * vx) % vx
+    gj = torch.arange(vx * vx) // vx
+    # 3 disjoint contact patches along bottom edge y=0
+    patch_nodes = ((gj == 0) & (((gi >= 2) & (gi <= 4)) | ((gi >= 6) & (gi <= 8)) | ((gi >= 10) & (gi <= 13)))).nonzero()[:, 0]
+    m_c = len(patch_nodes)
+    row_i = torch.arange(m_c, dtype=torch.long)
+    col_j = 2 * patch_nodes + 1
+    C_el = torch.sparse_coo_tensor(torch.stack([row_i, col_j]), torch.ones(m_c, dtype=DOUBLE), (m_c, n_el)).coalesce()
+    least_el = torch.full((m_c,), -0.02, dtype=DOUBLE)
+    force_el = torch.zeros(n_el, dtype=DOUBLE)
+    force_el[1::2] = -2.0 * float(E_cell.mean()) / (nx * nx)
+    force_el[left_dof] = 0.0
+
+    # Unit check on augment_contact_patch_basis directly
+    rho_test = 1e4 * float(w_el.d_sqrt.square().median())
+    K_act = (K_el + rho_test * torch.sparse.mm(C_el.t(), C_el)).coalesce()
+    V_patch = augment_contact_patch_basis(
+        K_el, K_act, C_el, rho_test, V_theta_static, coords=coords_dof, max_patch_modes=8, return_patch_only=True
+    )
+    assert V_patch.shape[0] == n_el and V_patch.shape[1] >= 3
+    assert torch.allclose(V_patch.T @ V_patch, torch.eye(V_patch.shape[1], dtype=DOUBLE), atol=1e-10)
+
+    # Compare static V_theta vs V_theta + V_{dA} inside MatrixFreeALSSN (CPU and PyTorch/GPU paths)
+    solver_static = MatrixFreeALSSN(
+        deflation_basis=V_theta_static,
+        enable_contact_patch_augmentation=False,
+        coords=coords_dof,
+    )
+    solver_aug = MatrixFreeALSSN(
+        deflation_basis=V_theta_static,
+        enable_contact_patch_augmentation=True,
+        max_patch_modes=8,
+        patch_smoother_sweeps=8,
+        coords=coords_dof,
+    )
+
+    for use_torch in (False, True):
+        h_static = solver_static.solve_contact(K_el, force_el, floor_el, C_el, least_el, within=0.01, use_torch_path=use_torch)
+        h_aug = solver_aug.solve_contact(K_el, force_el, floor_el, C_el, least_el, within=0.01, use_torch_path=use_torch)
+        # Zero penetration & < 1% Prager-Synge dual certificate
+        assert bool((C_el @ h_aug.move >= least_el - 1e-13).all())
+        assert h_aug.bound <= 0.0101 * h_aug.free
+        assert bool((h_aug.push > 0.0).any())
+        # Substantial inner PCG iteration reduction (>= 1.8x) and lower Ritz condition estimate
+        assert h_static.pcg_iters >= 1.8 * h_aug.pcg_iters
+        assert h_static.ritz_cert is not None and h_aug.ritz_cert is not None
+        assert h_aug.ritz_cert.cond_est < h_static.ritz_cert.cond_est
+        assert solver_aug.last_ritz_cert is h_aug.ritz_cert
+        assert solver_aug.last_pcg_iters == h_aug.pcg_iters
+
+    # 2. End-to-end touch() integration with MatrixFreeALSSN(deflation_basis=..., enable_contact_patch_augmentation=True)
+    scene, state = _cloth(5, 2)
+    *_, (state, _last) = fall(scene, state, 16)
+    scene = _one(scene, state, (state.x - state.x_prev) / scene.dt)
+    free_idx = scene.free_mask[:, None].expand(-1, 3).reshape(-1).nonzero()[:, 0]
+    v_rigid = free_motions(state.x.to(DOUBLE))[free_idx]
+    solver_e2e = MatrixFreeALSSN(deflation_basis=v_rigid, enable_contact_patch_augmentation=True)
+    new_st, touched = touch(scene, state, solver=solver_e2e)
+    assert Skin.of(scene).crossings(new_st.x) == 0
+    assert touched.held.bound <= 0.0101 * touched.held.free
+    assert touched.held.ritz_cert is not None and touched.held.ritz_cert.iters > 0
+    assert solver_e2e.last_ritz_cert is touched.held.ritz_cert
+
