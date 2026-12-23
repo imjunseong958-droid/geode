@@ -9,17 +9,18 @@ from geode.spec import MoriZwanzigConfig
 
 
 def _simulate_fine_chain(n_fine: int, steps: int, dt: float, q0: torch.Tensor, v0: torch.Tensor) -> torch.Tensor:
-    """Reference 1D heterogeneous nonlinear FPUT solid chain with unresolved internal microstructural resonators."""
-    # Alternating stiff/soft heterogeneous inclusions (contrast 25x) + passive internal resonators (non-Markovian memory)
+    """Reference 1D heterogeneous nonlinear FPUT solid chain with Maxwell viscoelastic internal memory."""
+    # Alternating stiff/soft heterogeneous inclusions (contrast 25x) + Maxwell viscoelastic memory (dz/dt = v - z / tau)
     k_lin = torch.where((torch.arange(n_fine - 1) // 4) % 2 == 0, 25.0, 1.0).double()
     k_nl = torch.where((torch.arange(n_fine - 1) // 4) % 2 == 0, 8.0, 0.5).double()
     damp = 0.04
-    k_int, c_int = 4.0, 0.4
+    k_mem, tau = 0.8, 1.5
+    decay = float(torch.exp(torch.tensor(-dt / tau, dtype=torch.float64)))
     q, v = q0.double().clone(), v0.double().clone()
-    qs, vs = q.clone(), torch.zeros_like(v)
+    z_mem = torch.zeros_like(q)
     traj = [q.clone()]
 
-    def accel(x: torch.Tensor, xs: torch.Tensor, vel: torch.Tensor, vels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def accel(x: torch.Tensor, vel: torch.Tensor, zm: torch.Tensor) -> torch.Tensor:
         dq = x[1:] - x[:-1]
         f_e = (k_lin + k_nl * dq * dq) * dq
         g = torch.zeros_like(x)
@@ -27,20 +28,17 @@ def _simulate_fine_chain(n_fine: int, steps: int, dt: float, q0: torch.Tensor, v
         g[:-1] -= f_e
         g[0] += 5.0 * x[0]
         g[-1] += 5.0 * x[-1]
-        f_cpl = k_int * (xs - x) + c_int * (vels - vel)
-        return -g - damp * vel + f_cpl, -f_cpl
+        return -g - damp * vel - k_mem * zm
 
-    # Velocity-Verlet with passive velocity damping + internal resonator coupling
-    a, as_ = accel(q, qs, v, vs)
+    # Velocity-Verlet with exact exponential Maxwell internal-strain update
+    a = accel(q, v, z_mem)
     for _ in range(steps):
         v_half = v + 0.5 * dt * a
-        vs_half = vs + 0.5 * dt * as_
         q = q + dt * v_half
-        qs = qs + dt * vs_half
-        a_new, as_new = accel(q, qs, v_half, vs_half)
+        z_mem = z_mem * decay + v_half * (tau * (1.0 - decay))
+        a_new = accel(q, v_half, z_mem)
         v = v_half + 0.5 * dt * a_new
-        vs = vs_half + 0.5 * dt * as_new
-        a, as_ = accel(q, qs, v, vs)
+        a = accel(q, v, z_mem)
         traj.append(q.clone())
     return torch.stack(traj, dim=0)  # (steps + 1, n_fine)
 
