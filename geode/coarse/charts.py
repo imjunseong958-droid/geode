@@ -243,3 +243,58 @@ def hardware(reports: dict[str, dict], path: str | Path):
         _empty(a, "One GPU or none: scaling was not measured")
     fig.savefig(path, dpi=160)
     return fig
+
+
+@_in_one_look
+def every_field(report: dict, path: str | Path):
+    """The report of `geode.coarse.school`, on one page."""
+    import matplotlib.pyplot as plt
+
+    name = report["config"]["edition"].capitalize()
+    gpus = report["gpu_training"]["gpus"]
+    heights = (1.9, 1, 0.8) if gpus else (1.9, 1)
+    fig = plt.figure(figsize=(13, 3.7 * sum(heights)), layout="constrained")
+    fig.get_layout_engine().set(w_pad=0.12, h_pad=0.14)
+    grid = fig.add_gridspec(len(heights), 2, height_ratios=heights)
+    fig.suptitle(f"GEODE 0005 {name}: every field, systems never taught", x=0.012, ha="left", fontsize=14)
+    for at, (key, title) in enumerate((("fields", "Drawn at random"), ("suite", "The benchmark scenes"))):
+        a, found = fig.add_subplot(grid[0, at]), report[key]
+        rows = sorted(found, key=lambda f: -found[f]["rule"][2]["off"])
+        floor = 1e-5  # percent
+        for y, f in enumerate(rows):
+            two, three, own = (max(floor, 100 * found[f][w][k]["off"]) for w, k in (("rule", 2), ("rule", 3), ("guide", 2)))
+            a.plot([three, two], [y, y], color=GRID, lw=2, zorder=1)
+            for value, color, mark, label in ((two, HUE["Theory"], "o", "rule, 2 steps"), (three, HUE["Theory"], "|", "rule, 3 steps"), (own, HUE[name], "o", f"0005 {name}, 2 steps")):
+                a.plot([value], [y], mark, color=color, ms=8, mew=2 if mark == "|" else 0, label=label if y == 0 else None, zorder=2)
+        a.set_yticks(range(len(rows)), rows)
+        a.invert_yaxis()
+        a.grid(False, axis="y")
+        a.set_xscale("log")
+        a.set(title=title, xlabel="how far the answers are off, % (left is better)")
+        a.legend(loc="lower right")
+    a, h = fig.add_subplot(grid[1, 0]), report["history"]
+    at = [r["step"] for r in h]
+    a.plot(at, [r["left"] for r in h], color=HUE[name], alpha=0.4, label="taught")
+    a.plot(at, [r["unseen"] for r in h], color=HUE[name], label="never taught")
+    for key, line, label in (("theory", "-", "rule, 2 steps"), ("theory_one_more", ":", "rule, 3 steps")):
+        a.plot([0, at[-1]], [h[0][key]] * 2, line, color=HUE["Theory"], label=label)
+    a.set_yscale("log")
+    a.set(title="Learning: error energy left after 2 steps", xlabel="step of teaching")
+    a.legend(ncols=2)
+    a = fig.add_subplot(grid[1, 1])
+    for key, line, color, label in (("rule 2", "-", HUE["Theory"], "rule, 2 steps"), ("rule 3", ":", HUE["Theory"], "rule, 3 steps"), ("guide 2", "-", HUE[name], f"0005 {name}, 2 steps")):
+        a.plot([r["at_once"] for r in report["speed"]], [1000 * r[key] / r["at_once"] for r in report["speed"]], line, marker="o", color=color, label=label)
+    a.set(title="Time to find one small system, milliseconds", xlabel="systems at once")
+    _plain_logs(a, "xy")
+    a.legend()
+    if gpus:
+        a = fig.add_subplot(grid[2, :])
+        for lift, (g, use) in enumerate(sorted(gpus.items())):
+            line, base = use["line"], 115 * lift
+            a.axhspan(base, base + 100, color="#f4f4f4", lw=0)
+            a.fill_between([x[0] / 60 for x in line], base, [base + x[1] for x in line], step="mid", color=WORK["teach"], lw=0)
+        a.set_yticks([115 * k + 50 for k in range(len(gpus))], [f"GPU {g}" for g in sorted(gpus)])
+        a.grid(False)
+        a.set(title="How busy each GPU was while teaching (the band is 100%)", xlabel="minutes", ylim=(0, 115 * len(gpus) + 5))
+    fig.savefig(path, dpi=160)
+    return fig

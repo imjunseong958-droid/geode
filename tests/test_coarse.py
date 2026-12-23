@@ -453,7 +453,7 @@ def test_the_notebook_runs_research_and_nothing_else():
     cells = ["".join(c["source"]) for c in json.loads(kept[0].read_text())["cells"] if c["cell_type"] == "code"]
     for cell in cells:
         ast.parse(cell)
-    assert sum("'geode.coarse'" in c for c in cells) == 1 and not any("scaled" in c.lower() for c in cells)
+    assert sum("stream('geode.coarse.school', '--edition', 'research'" in c for c in cells) == 1 and not any("scaled" in c.lower() for c in cells)
 
 
 def test_the_charts_are_drawn_for_one_edition_and_for_both(report, tmp_path):
