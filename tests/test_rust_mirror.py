@@ -40,6 +40,7 @@ from geode.spec import (
     GeodeConfig,
     GeodeFMConfig,
     MoriZwanzigConfig,
+    SymplecticReservoirSgsConfig,
 )
 
 
@@ -106,6 +107,10 @@ def test_spec_presets_axioms_and_manifest_dict() -> None:
 
     assert GeodeFMConfig.small().d_model < GeodeFMConfig.medium().d_model < GeodeFMConfig.large().d_model
     assert MoriZwanzigConfig.default_closure().internal_dim == 4
+    sgs_cfg = SymplecticReservoirSgsConfig.default_reservoir()
+    sgs_dict = sgs_cfg.to_manifest_dict()
+    assert sgs_dict["field_mode"] == "velocity" and sgs_dict["reservoir_stiffness"] > 0.0
+    assert sgs_dict["t_sgs_scale"] >= 0.0 and sgs_dict["use_parseval_zero_mean"] is True
 
 
 def test_rust_schema_and_wgsl_mirror_consistency(tmp_path: Path) -> None:
