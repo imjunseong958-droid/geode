@@ -27,9 +27,6 @@ from geode.fm import (
 )
 from geode.fm.train import ALL_8_AXIOMS, evaluate_fm_problems, train_geode_fm
 from geode.kmdl import export_geode_to_kmdl, verify_and_read_kmdl
-from geode.model import GeodeSolver
-from geode.physics import make_cloth_scene
-from geode.sheaf import build_amg_hierarchy
 from geode.spec import (
     AXIOM_DIFFUSION,
     AXIOM_ELASTICITY,
@@ -37,7 +34,6 @@ from geode.spec import (
     AXIOM_POISSON,
     GEODE_FM_NODE_FEATURES,
     GEODE_MODEL_VERSION,
-    GeodeConfig,
     GeodeFMConfig,
     MoriZwanzigConfig,
 )
@@ -120,7 +116,7 @@ def test_transolver3_tiled_matches_untiled_and_all_8_axioms():
         assert res.converged and res.rel_residual <= 1e-6
 
 
-def test_bnn_deflation_spd_sheaf_synergy_and_grassmann_amortization():
+def test_bnn_deflation_spd_base_precond_synergy_and_grassmann_amortization():
     prob = generate_axiom_problem(AXIOM_ELASTICITY, grid_n=8, seed=11)
     torch.manual_seed(0)
     V_raw = torch.randn(prob.whitened.n, 8, dtype=torch.float64)
@@ -134,30 +130,13 @@ def test_bnn_deflation_spd_sheaf_synergy_and_grassmann_amortization():
     assert float((x @ my - mx @ y).abs()) < 1e-10 * float(x.norm() * my.norm())
     assert float(x @ mx) > 0.0
 
-    # Synergy with Sheaf V-cycle (`GeodeLinearOperator`) as base SPD preconditioner
-    sc, st = make_cloth_scene(grid_n=5, with_sphere=False)
-    graph = sc.build_sheaf_graph(st)
-    hier = build_amg_hierarchy(graph, num_levels=3, adaptive_levels=True)
-    sheaf_solver = GeodeSolver(GeodeConfig.nano()).eval()
-    sheaf_op, _, _ = sheaf_solver.build_operator(graph, hier)
-    # Build dense SPD test operator matching cloth DOFs
-    n_cloth = sc.num_nodes * 3
-    K_cloth = torch.eye(n_cloth, dtype=torch.float64) * 2.0
-    for i in range(n_cloth - 3):
-        K_cloth[i, i + 3] = K_cloth[i + 3, i] = -0.4
-    w_cloth = WhitenedOperator.from_matrix(K_cloth)
-    basis_c = DeflationBasis.build(w_cloth, torch.randn(n_cloth, 6, dtype=torch.float64), smooth_steps=1)
-
-    def sheaf_precond(r_flat: Tensor) -> Tensor:
-        r3 = r_flat.to(torch.float32).view(sc.num_nodes, 3)
-        z3 = sheaf_op.apply_whitened(r3)
-        return (z3.reshape(-1) + 0.1 * r_flat.to(torch.float32)).to(torch.float64)
-
-    bnn_sheaf = BnnDeflatedOperator(basis_c, base_precond=sheaf_precond)
-    u_a = torch.randn(n_cloth, dtype=torch.float64)
-    u_b = torch.randn(n_cloth, dtype=torch.float64)
-    assert float((u_a @ bnn_sheaf(u_b) - bnn_sheaf(u_a) @ u_b).abs()) < 1e-5 * float(u_a.norm() * bnn_sheaf(u_b).norm())
-    assert float(u_a @ bnn_sheaf(u_a)) > 0.0
+    # Synergy with an SPD base preconditioner composed inside BnnDeflatedOperator
+    diag_w = torch.linspace(0.5, 2.0, prob.whitened.n, dtype=torch.float64)
+    bnn_custom = BnnDeflatedOperator(basis, base_precond=lambda r: diag_w * r)
+    u_a = torch.randn(prob.whitened.n, dtype=torch.float64)
+    u_b = torch.randn(prob.whitened.n, dtype=torch.float64)
+    assert float((u_a @ bnn_custom(u_b) - bnn_custom(u_a) @ u_b).abs()) < 1e-10 * float(u_a.norm() * bnn_custom(u_b).norm())
+    assert float(u_a @ bnn_custom(u_a)) > 0.0
 
     # AmortizedDeflationCache: 1 FM eval reused across multiple RHS + IFT adjoint + small perturbation
     cache = AmortizedDeflationCache(drift_tol=0.15)
@@ -262,43 +241,48 @@ def test_canonical_12ch_features_coupled_pde_3d_axioms_and_iterative_hodge():
     assert res_hx.converged and res_jac.iters >= 3 * res_hx.iters
 
 
-def test_geode0006_kmdl_roundtrip_pure_and_hybrid(tmp_path: Path):
+def test_geode0006_kmdl_roundtrip_pure_and_warm_start(tmp_path: Path):
     from geode.spec import GEODE_MZ_TENSOR_NAMES
 
-    sheaf = GeodeSolver(GeodeConfig.nano()).eval()
     fm = GeodeFM(GeodeFMConfig.small()).eval()
-    mz = MoriZwanzigClosure(MoriZwanzigConfig.default_closure()).eval()
+    mz = MoriZwanzigClosure(MoriZwanzigConfig.default_closure(), include_potential=False).eval()
 
-    # 1. Pure GEODE 0006 capsule (solver=None -> has_sheaf="0", zero legacy Sheaf weights, fm.* + canonical 6 mz.*)
+    # 1. Pure GEODE 0006 capsule (fm.* + canonical 6 velocity-memory mz.*, zero legacy Sheaf tensors)
     pure_path = tmp_path / "geode0006_pure.kmdl"
-    meta_pure = export_geode_to_kmdl(None, pure_path, model_id="kerf.geode.0006.pure", fm_model=fm, mz_model=mz, dtype="f16")
+    meta_pure = export_geode_to_kmdl(pure_path, fm_model=fm, mz_model=mz, model_id="kerf.geode.nano", dtype="f16")
     man_p, ten_p, sha_p = verify_and_read_kmdl(pure_path)
     assert sha_p == meta_pure["sha256"]
     assert man_p["version"] == GEODE_MODEL_VERSION == "0006"
-    assert man_p["metadata"]["has_sheaf"] == "0"
+    assert man_p["family"] == "geode"
+    assert man_p["config"]["generation"] == 6
+    assert man_p["config"]["fm_config"]["rank"] == 8
+    assert man_p["config"]["mz_config"]["internal_dim"] == 4
+    assert man_p["metadata"]["domain_partition"] == "5+2 (ZeroModel Exterior-GENERIC + GEODE + GLINT)"
     assert man_p["metadata"]["has_fm"] == "1"
     assert man_p["metadata"]["has_mz"] == "1"
-    assert not any(k.startswith("edge_mlp.") for k in ten_p)
+    assert "has_sheaf" not in man_p["metadata"]
+    assert "geode_hyper" not in ten_p
+    assert not any(k.startswith(("edge_mlp.", "node_enc.", "spd_head.", "sgs_flux_head.", "mom_enc.")) for k in ten_p)
     assert sorted(k for k in ten_p if k.startswith("mz.")) == sorted(GEODE_MZ_TENSOR_NAMES)
     assert any(k.startswith("fm.") for k in ten_p)
 
-    # 2. Hybrid capsule with Sheaf + FM + MZ
-    out_path = tmp_path / "geode0006_unified.kmdl"
-    meta = export_geode_to_kmdl(sheaf, out_path, model_id="kerf.geode.0006", fm_model=fm, mz_model=mz, dtype="f16")
-    manifest, tensors, sha = verify_and_read_kmdl(out_path)
+    # 2. Pure GEODE 0006 capsule with fm.warm_head.* enabled
+    fm_warm_cfg = GeodeFMConfig.small()
+    fm_warm_cfg.use_warm_start = True
+    fm_warm = GeodeFM(fm_warm_cfg).eval()
+    x_test = torch.randn(10, fm_warm_cfg.in_features)
+    v_out, u0_out = fm_warm(x_test, AXIOM_POISSON)
+    assert v_out.shape == (10, fm_warm_cfg.rank) and u0_out.shape == (10,)
 
-    assert sha == meta["sha256"]
-    assert manifest["version"] == GEODE_MODEL_VERSION == "0006"
-    assert manifest["family"] == "geode"
-    assert manifest["config"]["generation"] == 6
-    assert manifest["config"]["fm_config"]["rank"] == 8
-    assert manifest["config"]["mz_config"]["internal_dim"] == 4
-    assert manifest["metadata"]["has_sheaf"] == "1"
-    assert "geode_hyper" not in tensors
-    assert not any(k.startswith(("mom_enc.", "mom_head.", "mem_gate.", "mem_cand.")) for k in tensors)
-    assert any(k.startswith("fm.") for k in tensors)
-    assert sorted(k for k in tensors if k.startswith("mz.")) == sorted(GEODE_MZ_TENSOR_NAMES)
-    assert any(k.startswith("edge_mlp.") for k in tensors)
+    warm_path = tmp_path / "geode0006_warm.kmdl"
+    meta_w = export_geode_to_kmdl(warm_path, fm_model=fm_warm, model_id="kerf.geode.0006.warm", dtype="f16")
+    man_w, ten_w, sha_w = verify_and_read_kmdl(warm_path)
+    assert sha_w == meta_w["sha256"]
+    assert man_w["config"]["fm_config"]["use_warm_start"] is True
+    assert man_w["metadata"]["has_fm"] == "1"
+    assert man_w["metadata"]["has_mz"] == "0"
+    assert "fm.warm_head.weight" in ten_w and "fm.warm_head.bias" in ten_w
+    assert not any(k.startswith("mz.") for k in ten_w)
 
 
 def _make_port_hamiltonian_pair(nx: int = 12, seed: int = 42, contrast: float = 1e4):

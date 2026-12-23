@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   zero-torch-mirror:
-    name: Pure-Python Spec & Rust/WGSL Mirror (zero-torch)
+    name: Pure-Python Spec & Rust Mirror (zero-torch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -22,7 +22,7 @@ jobs:
           python-version: "3.13"
       - name: Install pytest only
         run: python -m pip install --upgrade pip && pip install pytest
-      - name: Verify zero-torch spec and Rust/WGSL mirror
+      - name: Verify zero-torch spec and Rust schema mirror
         run: PYTHONPATH=. pytest -v tests/test_rust_mirror.py
 
   invariants:
@@ -48,10 +48,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu "${{ matrix.torch-spec }}"
-          pip install numpy scipy pytest pyamg
+          pip install numpy scipy pytest
           pip install --no-build-isolation --no-deps -e .
-      - name: Run full GEODE 0006 invariant, FM, closure, contact & mirror suite
+      - name: Run full GEODE 0006 FM, closure, contact & mirror suite
         env:
           OMP_NUM_THREADS: "2"
           MKL_NUM_THREADS: "2"
-        run: pytest -v --tb=short tests/test_rust_mirror.py tests/test_contact.py tests/test_geode0006_fm.py tests/test_mori_zwanzig.py tests/test_geode_invariants.py
+        run: pytest -v --tb=short tests/test_rust_mirror.py tests/test_contact.py tests/test_geode0006_fm.py tests/test_mori_zwanzig.py

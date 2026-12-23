@@ -22,7 +22,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 import numpy as np
@@ -37,13 +37,427 @@ from geode.fm.deflation import (
     lanczos_ritz_certificate,
 )
 from geode.fm.whitening import WhitenedOperator
-from geode.physics import ContactSpec, UnifiedScene, UnifiedState
-from geode.spec import FIBER_DEFORMABLE
 
 DOUBLE = torch.float64
 THICK = 0.004  # minimum separating thickness (metres)
 GIVE = 1e-3  # compliant approach fraction when already within `THICK`
 CHUNK = 4_000_000  # broadphase AABB chunk budget
+
+
+def _safe_unit(v: Tensor, eps: float = 1e-8) -> tuple[Tensor, Tensor]:
+    """Return `(unit_vector, norm)` safely handling near-zero vectors with smooth gradients."""
+    norm2 = (v * v).sum(dim=-1, keepdim=True)
+    norm = torch.sqrt(norm2 + eps * eps)
+    return v / norm, norm
+
+
+@dataclass
+class SphereObstacle:
+    center: Tensor  # (3,)
+    radius: float
+
+
+@dataclass
+class PlaneObstacle:
+    point: Tensor  # (3,)
+    normal: Tensor  # (3,) unit normal
+
+
+@dataclass
+class ContactSpec:
+    planes: list[PlaneObstacle] = field(default_factory=list)
+    spheres: list[SphereObstacle] = field(default_factory=list)
+    vt_pairs: Optional[Tensor] = None
+    d_hat: float = 0.025
+    kappa: float = 2.0e3
+
+
+@dataclass
+class UnifiedState:
+    """Deformable nodal configuration state `(x, x_prev)` (optional `R, R_prev` kept for compatibility)."""
+
+    x: Tensor  # (N, 3)
+    x_prev: Tensor  # (N, 3)
+    R: Optional[Tensor] = None
+    R_prev: Optional[Tensor] = None
+
+    def clone(self) -> "UnifiedState":
+        return UnifiedState(
+            x=self.x.clone(),
+            x_prev=self.x_prev.clone(),
+            R=None if self.R is None else self.R.clone(),
+            R_prev=None if self.R_prev is None else self.R_prev.clone(),
+        )
+
+    def detach(self) -> "UnifiedState":
+        return UnifiedState(
+            x=self.x.detach(),
+            x_prev=self.x_prev.detach(),
+            R=None if self.R is None else self.R.detach(),
+            R_prev=None if self.R_prev is None else self.R_prev.detach(),
+        )
+
+
+@dataclass
+class UnifiedScene:
+    """Minimal deformable cloth/shell/tet variational scene for Matrix-Free AL-SSN contact."""
+
+    num_nodes: int
+    free_mask: Tensor  # (N,) bool
+    mass: Tensor  # (N,)
+    x_tilde: Tensor  # (N, 3)
+    dt: float
+    gravity: Tensor  # (3,)
+
+    triangles: Optional[Tensor] = None  # (T, 3) int64
+    tri_Dm_inv: Optional[Tensor] = None  # (T, 2, 2)
+    tri_area: Optional[Tensor] = None  # (T,)
+    tri_mu: Optional[Tensor] = None  # (T,)
+    tri_lam: Optional[Tensor] = None  # (T,)
+
+    bend_quads: Optional[Tensor] = None  # (B, 4) int64
+    bend_rest_angle: Optional[Tensor] = None  # (B,)
+    bend_stiffness: Optional[Tensor] = None  # (B,)
+
+    tets: Optional[Tensor] = None  # (K, 4) int64
+    tet_Dm_inv: Optional[Tensor] = None  # (K, 3, 3)
+    tet_vol: Optional[Tensor] = None  # (K,)
+    tet_mu: Optional[Tensor] = None  # (K,)
+    tet_lam: Optional[Tensor] = None  # (K,)
+
+    pin_idx: Optional[Tensor] = None  # (Np,)
+    pin_target: Optional[Tensor] = None  # (Np, 3)
+    pin_k: Optional[Tensor] = None  # (Np,)
+
+    contacts: ContactSpec = field(default_factory=ContactSpec)
+
+    def energy(self, state: UnifiedState, dq_tangent: Optional[Tensor] = None) -> Tensor:
+        """Evaluate total variational incremental potential `E(x + dq)` for cloth, bending, tets, and pins."""
+        mask = self.free_mask.unsqueeze(-1).to(state.x.dtype)
+        x = state.x + dq_tangent * mask if dq_tangent is not None else state.x
+        dtype, device = x.dtype, x.device
+        inv_h2 = 1.0 / (self.dt * self.dt)
+        total = torch.zeros((), dtype=dtype, device=device)
+
+        free_idx = torch.nonzero(self.free_mask, as_tuple=False).squeeze(-1)
+        if free_idx.numel() > 0:
+            diff = x[free_idx] - self.x_tilde[free_idx]
+            total = total + 0.5 * inv_h2 * (self.mass[free_idx] * (diff * diff).sum(dim=-1)).sum()
+
+        if self.triangles is not None and self.triangles.numel() > 0:
+            assert self.tri_Dm_inv is not None and self.tri_area is not None
+            assert self.tri_mu is not None and self.tri_lam is not None
+            x0, x1, x2 = x[self.triangles[:, 0]], x[self.triangles[:, 1]], x[self.triangles[:, 2]]
+            Ds = torch.stack([x1 - x0, x2 - x0], dim=-1)
+            F_mat = torch.bmm(Ds, self.tri_Dm_inv)
+            I2 = (F_mat * F_mat).sum(dim=(-1, -2))
+            cross_f = torch.linalg.cross(F_mat[:, :, 0], F_mat[:, :, 1], dim=-1)
+            J = torch.sqrt((cross_f * cross_f).sum(dim=-1) + 1e-12)
+            psi = 0.5 * self.tri_mu * (I2 - 2.0 * J) + 0.5 * self.tri_lam * (J - 1.0) ** 2
+            total = total + (self.tri_area * psi).sum()
+
+        if self.bend_quads is not None and self.bend_quads.numel() > 0:
+            assert self.bend_rest_angle is not None and self.bend_stiffness is not None
+            p0 = x[self.bend_quads[:, 0]]
+            p1 = x[self.bend_quads[:, 1]]
+            p2 = x[self.bend_quads[:, 2]]
+            p3 = x[self.bend_quads[:, 3]]
+            e = p1 - p0
+            e_hat, e_len = _safe_unit(e, eps=1e-8)
+            n1, _ = _safe_unit(torch.linalg.cross(p2 - p0, e, dim=-1), eps=1e-8)
+            n2, _ = _safe_unit(torch.linalg.cross(e, p3 - p0, dim=-1), eps=1e-8)
+            cos_th = (n1 * n2).sum(dim=-1)
+            sin_th = (torch.linalg.cross(n1, n2, dim=-1) * e_hat).sum(dim=-1)
+            cos_diff = cos_th * torch.cos(self.bend_rest_angle) + sin_th * torch.sin(self.bend_rest_angle)
+            total = total + (self.bend_stiffness * (1.0 - cos_diff) * e_len.squeeze(-1)).sum()
+
+        if self.tets is not None and self.tets.numel() > 0:
+            assert self.tet_Dm_inv is not None and self.tet_vol is not None
+            assert self.tet_mu is not None and self.tet_lam is not None
+            x0, x1 = x[self.tets[:, 0]], x[self.tets[:, 1]]
+            x2, x3 = x[self.tets[:, 2]], x[self.tets[:, 3]]
+            Ds = torch.stack([x1 - x0, x2 - x0, x3 - x0], dim=-1)
+            F3 = torch.bmm(Ds, self.tet_Dm_inv)
+            I2 = (F3 * F3).sum(dim=(-1, -2))
+            J = torch.linalg.det(F3)
+            psi = 0.5 * self.tet_mu * (I2 - 2.0 * J - 1.0) + 0.5 * self.tet_lam * (J - 1.0) ** 2
+            total = total + (self.tet_vol * psi).sum()
+
+        if self.pin_idx is not None and self.pin_idx.numel() > 0:
+            assert self.pin_target is not None and self.pin_k is not None
+            dp = x[self.pin_idx] - self.pin_target
+            total = total + 0.5 * (self.pin_k * (dp * dp).sum(dim=-1)).sum()
+
+        return total
+
+    def energy_and_grad(self, state: UnifiedState, create_graph: bool = False) -> tuple[Tensor, Tensor]:
+        """Return `(E, g)` where `g` is the masked nodal gradient `(N, 3)`."""
+        dq = torch.zeros_like(state.x, requires_grad=True)
+        E = self.energy(state, dq_tangent=dq)
+        need_retain = create_graph or state.x.requires_grad
+        (g,) = torch.autograd.grad(E, dq, create_graph=create_graph, retain_graph=need_retain)
+        return E, g * self.free_mask.unsqueeze(-1).to(g.dtype)
+
+    def hessian_vec(self, state: UnifiedState, v: Tensor) -> Tensor:
+        """Exact matrix-free Hessian-vector product `H(x) v` via forward-over-reverse AD."""
+        dq = torch.zeros_like(state.x, requires_grad=True)
+        E = self.energy(state, dq_tangent=dq)
+        (g,) = torch.autograd.grad(E, dq, create_graph=True)
+        mask = self.free_mask.unsqueeze(-1).to(v.dtype)
+        (hv,) = torch.autograd.grad((g * (v * mask)).sum(), dq, retain_graph=False)
+        return hv * mask
+
+
+def _compute_tri_rest_frames(pos: Tensor, tris: Tensor) -> tuple[Tensor, Tensor]:
+    """Compute rest 2x2 inverse `Dm_inv` and rest area for each 3D triangle."""
+    p0, p1, p2 = pos[tris[:, 0]], pos[tris[:, 1]], pos[tris[:, 2]]
+    e1, e2 = p1 - p0, p2 - p0
+    u, e1_len = _safe_unit(e1, eps=1e-8)
+    n, area2 = _safe_unit(torch.linalg.cross(e1, e2, dim=-1), eps=1e-8)
+    v = torch.linalg.cross(n, u, dim=-1)
+    a = e1_len.squeeze(-1).clamp_min(1e-6)
+    b = (e2 * u).sum(dim=-1)
+    c = (e2 * v).sum(dim=-1).clamp_min(1e-6)
+    z = torch.zeros_like(a)
+    Dm_inv = torch.stack(
+        [torch.stack([1.0 / a, -b / (a * c)], dim=-1), torch.stack([z, 1.0 / c], dim=-1)],
+        dim=-2,
+    )
+    return Dm_inv, 0.5 * area2.squeeze(-1)
+
+
+def _extract_mesh_hinges(tri_list: list[list[int]], device: torch.device) -> Tensor:
+    """Extract interior dihedral hinge quadruples `(i0, i1, opp0, opp1)` from triangles."""
+    edge_tris: dict[tuple[int, int], list[int]] = {}
+    for a, b, c in tri_list:
+        for u, v, opp in ((a, b, c), (b, c, a), (c, a, b)):
+            key = (u, v) if u < v else (v, u)
+            edge_tris.setdefault(key, []).append(opp)
+    quads = [[u, v, opps[0], opps[1]] for (u, v), opps in edge_tris.items() if len(opps) == 2]
+    if quads:
+        return torch.tensor(quads, dtype=torch.long, device=device)
+    return torch.empty((0, 4), dtype=torch.long, device=device)
+
+
+def make_cloth_scene(
+    grid_n: int = 8,
+    layers: int = 1,
+    stiffness_mu: float = 80.0,
+    stiffness_lam: float = 200.0,
+    bending_k: float = 0.02,
+    stiffness_contrast: float = 1.0,
+    mass_contrast: float = 1.0,
+    dt: float = 1.0 / 60.0,
+    pin_corners: bool = True,
+    with_sphere: bool = True,
+    flattened_init: bool = False,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[UnifiedScene, UnifiedState]:
+    """Create a 1- or multi-layer nonlinear Stable Neo-Hookean cloth scene for contact tests."""
+    span = 1.0
+    step = span / grid_n
+    verts_per = (grid_n + 1) * (grid_n + 1)
+    pos_list, tri_list = [], []
+    for layer in range(layers):
+        y0 = 0.55 + 0.045 * layer
+        base = layer * verts_per
+        for iz in range(grid_n + 1):
+            for ix in range(grid_n + 1):
+                pos_list.append([ix * step - 0.5 * span, y0, iz * step - 0.5 * span])
+        stride = grid_n + 1
+        for iz in range(grid_n):
+            for ix in range(grid_n):
+                a = base + iz * stride + ix
+                b, c, d = a + 1, a + stride, a + stride + 1
+                tri_list.append([a, b, c])
+                tri_list.append([b, d, c])
+
+    rest_pos = torch.tensor(pos_list, dtype=dtype, device=device)
+    tris = torch.tensor(tri_list, dtype=torch.long, device=device)
+    N = rest_pos.shape[0]
+    Dm_inv, area = _compute_tri_rest_frames(rest_pos, tris)
+    quads = _extract_mesh_hinges(tri_list, device=rest_pos.device)
+
+    tri_cx = rest_pos[tris[:, 0], 0]
+    stiff_mult = torch.where(tri_cx > 0.0, stiffness_contrast, 1.0).to(dtype)
+    tri_mu = torch.full((tris.shape[0],), stiffness_mu, dtype=dtype, device=device) * stiff_mult
+    tri_lam = torch.full((tris.shape[0],), stiffness_lam, dtype=dtype, device=device) * stiff_mult
+
+    mass = torch.full((N,), 0.5 * (span * span) / N, dtype=dtype, device=device)
+    if mass_contrast != 1.0:
+        mass = torch.where(rest_pos[:, 0] > 0.0, mass * mass_contrast, mass)
+
+    free_mask = torch.ones(N, dtype=torch.bool, device=device)
+    if pin_corners:
+        free_mask[0] = False
+        free_mask[grid_n] = False
+
+    gravity = torch.tensor([0.0, -9.81, 0.0], dtype=dtype, device=device)
+    x0 = rest_pos.clone()
+    if flattened_init:
+        x0[:, 1] = 0.55
+        x0[:, 0] = x0[:, 0] * 0.25
+    x_tilde = x0 + (dt * dt) * gravity * free_mask.unsqueeze(-1).to(dtype)
+
+    planes = [
+        PlaneObstacle(
+            point=torch.tensor([0.0, 0.0, 0.0], dtype=dtype, device=device),
+            normal=torch.tensor([0.0, 1.0, 0.0], dtype=dtype, device=device),
+        )
+    ]
+    spheres = (
+        [
+            SphereObstacle(
+                center=torch.tensor([0.0, 0.28, 0.0], dtype=dtype, device=device),
+                radius=0.22,
+            )
+        ]
+        if with_sphere
+        else []
+    )
+
+    eye_R = torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(N, 3, 3).clone()
+    scene = UnifiedScene(
+        num_nodes=N,
+        free_mask=free_mask,
+        mass=mass,
+        x_tilde=x_tilde,
+        dt=dt,
+        gravity=gravity,
+        triangles=tris,
+        tri_Dm_inv=Dm_inv,
+        tri_area=area,
+        tri_mu=tri_mu,
+        tri_lam=tri_lam,
+        bend_quads=quads if quads.numel() > 0 else None,
+        bend_rest_angle=torch.zeros(quads.shape[0], dtype=dtype, device=device) if quads.numel() > 0 else None,
+        bend_stiffness=torch.full((quads.shape[0],), bending_k, dtype=dtype, device=device) if quads.numel() > 0 else None,
+        contacts=ContactSpec(planes=planes, spheres=spheres, d_hat=0.03, kappa=1.5e3),
+    )
+    state = UnifiedState(x=x0, x_prev=x0.clone(), R=eye_R, R_prev=eye_R.clone())
+    return scene, state
+
+
+def make_tet_softbody_scene(
+    nx: int = 5,
+    ny: int = 2,
+    nz: int = 2,
+    mu: float = 500.0,
+    lam: float = 1500.0,
+    stiffness_contrast: float = 1.0,
+    mass_contrast: float = 1.0,
+    dt: float = 1.0 / 60.0,
+    flattened_init: bool = False,
+    randomized_init: bool = False,
+    seed: int = 0,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[UnifiedScene, UnifiedState]:
+    """Create a 3D volumetric tetrahedral soft body (Stable Neo-Hookean) for contact tests."""
+    lx, ly, lz = 1.0, 0.3, 0.3
+    coords = []
+    for iz in range(nz + 1):
+        for iy in range(ny + 1):
+            for ix in range(nx + 1):
+                coords.append([ix * lx / nx, 0.4 + iy * ly / ny, iz * lz / nz - 0.5 * lz])
+    rest_pos = torch.tensor(coords, dtype=dtype, device=device)
+    N = rest_pos.shape[0]
+
+    def vid(ix: int, iy: int, iz: int) -> int:
+        return ix + (nx + 1) * (iy + (ny + 1) * iz)
+
+    tets_list = []
+    for iz in range(nz):
+        for iy in range(ny):
+            for ix in range(nx):
+                v000 = vid(ix, iy, iz)
+                v100 = vid(ix + 1, iy, iz)
+                v010 = vid(ix, iy + 1, iz)
+                v110 = vid(ix + 1, iy + 1, iz)
+                v001 = vid(ix, iy, iz + 1)
+                v101 = vid(ix + 1, iy, iz + 1)
+                v011 = vid(ix, iy + 1, iz + 1)
+                v111 = vid(ix + 1, iy + 1, iz + 1)
+                if (ix + iy + iz) % 2 == 0:
+                    tets_list.extend([
+                        [v000, v100, v110, v101],
+                        [v000, v110, v010, v011],
+                        [v000, v011, v001, v101],
+                        [v110, v111, v011, v101],
+                        [v000, v110, v011, v101],
+                    ])
+                else:
+                    tets_list.extend([
+                        [v100, v110, v010, v111],
+                        [v000, v100, v010, v001],
+                        [v100, v101, v111, v001],
+                        [v010, v011, v111, v001],
+                        [v100, v010, v111, v001],
+                    ])
+
+    tets = torch.tensor(tets_list, dtype=torch.long, device=device)
+    p0, p1, p2, p3 = rest_pos[tets[:, 0]], rest_pos[tets[:, 1]], rest_pos[tets[:, 2]], rest_pos[tets[:, 3]]
+    Dm = torch.stack([p1 - p0, p2 - p0, p3 - p0], dim=-1)
+    det_Dm = torch.linalg.det(Dm)
+    neg = det_Dm < 0.0
+    if neg.any():
+        tets[neg, 2], tets[neg, 3] = tets[neg, 3].clone(), tets[neg, 2].clone()
+        p0, p1, p2, p3 = rest_pos[tets[:, 0]], rest_pos[tets[:, 1]], rest_pos[tets[:, 2]], rest_pos[tets[:, 3]]
+        Dm = torch.stack([p1 - p0, p2 - p0, p3 - p0], dim=-1)
+        det_Dm = torch.linalg.det(Dm)
+    Dm_inv = torch.linalg.inv(Dm)
+    tet_vol = (det_Dm / 6.0).abs()
+
+    tet_cx = rest_pos[tets[:, 0], 0]
+    s_mult = torch.where(tet_cx > 0.5 * lx, stiffness_contrast, 1.0).to(dtype)
+    tet_mu = torch.full((tets.shape[0],), mu, dtype=dtype, device=device) * s_mult
+    tet_lam = torch.full((tets.shape[0],), lam, dtype=dtype, device=device) * s_mult
+
+    mass = torch.zeros(N, dtype=dtype, device=device)
+    for k in range(4):
+        mass.index_add_(0, tets[:, k], 250.0 * tet_vol)
+    if mass_contrast != 1.0:
+        mass = torch.where(rest_pos[:, 0] > 0.5 * lx, mass * mass_contrast, mass)
+
+    free_mask = rest_pos[:, 0] > 1e-4
+    x0 = rest_pos.clone()
+    if flattened_init:
+        x0[:, 1] = 0.55
+    elif randomized_init:
+        g = torch.Generator().manual_seed(seed)
+        noise = torch.randn(x0.shape, generator=g, dtype=dtype).to(device)
+        x0 = x0 + 0.18 * noise * free_mask.unsqueeze(-1).to(dtype)
+
+    gravity = torch.tensor([0.0, -9.81, 0.0], dtype=dtype, device=device)
+    x_tilde = x0 + (dt * dt) * gravity * free_mask.unsqueeze(-1).to(dtype)
+    eye_R = torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(N, 3, 3).clone()
+
+    scene = UnifiedScene(
+        num_nodes=N,
+        free_mask=free_mask,
+        mass=mass,
+        x_tilde=x_tilde,
+        dt=dt,
+        gravity=gravity,
+        tets=tets,
+        tet_Dm_inv=Dm_inv,
+        tet_vol=tet_vol,
+        tet_mu=tet_mu,
+        tet_lam=tet_lam,
+        contacts=ContactSpec(
+            planes=[
+                PlaneObstacle(
+                    point=torch.tensor([0.0, 0.0, 0.0], dtype=dtype, device=device),
+                    normal=torch.tensor([0.0, 1.0, 0.0], dtype=dtype, device=device),
+                )
+            ],
+            d_hat=0.025,
+            kappa=2.0e3,
+        ),
+    )
+    state = UnifiedState(x=x0, x_prev=x0.clone(), R=eye_R, R_prev=eye_R.clone())
+    return scene, state
 
 Answer = Callable[[Tensor], Tensor]  # (unknowns, nrhs) -> K^{-1} rhs (or SPD preconditioner action)
 Solver = Callable[[Tensor], Answer]  # sparse SPD K -> Answer
@@ -214,8 +628,6 @@ class Skin:
 
 def step_and_force(scene: UnifiedScene, state: UnifiedState) -> tuple[Tensor, Tensor, Tensor]:
     """Assemble sparse element-wise PSD-projected `(K, f, M/h^2)` with `K >= diag(M/h^2)`."""
-    if bool((scene.fiber_kind != FIBER_DEFORMABLE).any()):
-        raise ValueError("only cloth, shells and solids, whose unknowns are places, can be held apart so far")
     scene, state = _double(scene), _double(state)
     scene = dataclasses.replace(scene, contacts=ContactSpec())
     nodes, x = scene.num_nodes, state.x
@@ -232,15 +644,11 @@ def step_and_force(scene: UnifiedScene, state: UnifiedState) -> tuple[Tensor, Te
         count, corners = element.shape
         own = torch.arange(count * corners, device=x.device).view(count, corners)
         torn_x = x[element.reshape(-1)]
-        turn = torch.eye(3, dtype=DOUBLE, device=x.device).expand(len(torn_x), 3, 3)
         torn = UnifiedScene(
             num_nodes=len(torn_x),
-            fiber_kind=torch.full((len(torn_x),), FIBER_DEFORMABLE, device=x.device),
             free_mask=torch.ones(len(torn_x), dtype=torch.bool, device=x.device),
             mass=torch.zeros_like(torn_x[:, 0]),
-            inertia_body=torch.zeros_like(torn_x),
             x_tilde=torn_x,
-            R_tilde=turn,
             dt=scene.dt,
             gravity=scene.gravity,
         )
@@ -250,7 +658,7 @@ def step_and_force(scene: UnifiedScene, state: UnifiedState) -> tuple[Tensor, Te
         size = 3 * corners
         with torch.enable_grad():
             place = torn_x.clone().requires_grad_(True)
-            energy = torn.energy(UnifiedState(x=place, x_prev=torn_x, R=turn, R_prev=turn))
+            energy = torn.energy(UnifiedState(x=place, x_prev=torn_x))
             (pull,) = torch.autograd.grad(energy, place, create_graph=True)
             pull = pull.reshape(count, size)
             block = torch.stack(
