@@ -88,8 +88,6 @@ from geode.spec import (
     GEODE_COARSEST_REG_SPAN,
     GEODE_EDGE_OUT_CHANNELS,
     GEODE_EDGE_SCALARS,
-    GEODE_MOM_OUT_CHANNELS,
-    GEODE_MOM_SCALARS,
     GEODE_NODE_SCALARS,
     GEODE_RG_GAIN_DELTA_MAX,
     GEODE_RG_GAIN_HIDDEN,
@@ -101,6 +99,9 @@ from geode.spec import (
     GEODE_SPD_OUT_CHANNELS,
     GeodeConfig,
 )
+
+GEODE_MOM_SCALARS = 18
+GEODE_MOM_OUT_CHANNELS = 3
 
 
 def _is_directional_vector_edge(level: AmgLevel, edges: SheafEdgeBatch, dir_norm: Tensor) -> Tensor:

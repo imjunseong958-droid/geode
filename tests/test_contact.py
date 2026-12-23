@@ -5,7 +5,7 @@ import dataclasses
 import pytest
 import torch
 
-from geode.coarse.contact import DOUBLE, THICK, Skin, _on_edges, _on_triangle, fall, hold_apart, step_and_force, touch, whole_system
+from geode.contact import DOUBLE, THICK, Skin, _on_edges, _on_triangle, fall, hold_apart, step_and_force, touch, whole_system
 from geode.physics import ContactSpec, PlaneObstacle, UnifiedState, make_cloth_scene, make_tet_softbody_scene
 
 

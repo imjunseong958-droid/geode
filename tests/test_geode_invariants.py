@@ -20,6 +20,7 @@ from geode.baselines import (
 )
 from geode.benchmarks import format_ascii_table, format_markdown_table, run_benchmark_suite
 from geode.kmdl import export_geode_to_kmdl, verify_and_read_kmdl
+from geode.spec import GEODE_MODEL_VERSION
 from geode.math_utils import (
     anderson_duffin_parallel_sum,
     skew,
@@ -611,26 +612,27 @@ def test_falsification_adversarial_extreme_regimes(tmp_path: Path):
     dq_ipc, _, _ = solver.propose_step(g_ipc, h_ipc, grad_ipc)
     assert torch.isfinite(dq_ipc).all()
 
-    # 3. FP32 -> FP16 .kmdl export roundtrip & quantization stability (GEODE 0004)
-    out_file = tmp_path / "geode_0004_core.kmdl"
+    # 3. FP32 -> FP16 .kmdl export roundtrip & quantization stability (GEODE 0006)
+    out_file = tmp_path / "geode_0006_core.kmdl"
     info = export_geode_to_kmdl(solver, out_file, dtype="f16")
     assert info["total_bytes"] < 48_000  # strictly < 48 KB (and well under 64 KB limit!)
     manifest, tensors, sha = verify_and_read_kmdl(out_file)
     assert sha == info["sha256"]
     assert manifest["family"] == "geode"
     assert manifest["architecture"] == "geode"
-    assert manifest["version"] == "0004"
+    assert manifest["version"] == GEODE_MODEL_VERSION
     assert manifest["config"]["hidden_node"] == 64
     assert manifest["config"]["max_levels"] == 8
-    assert manifest["metadata"]["generation"] == "0004"
+    assert manifest["metadata"]["generation"] == GEODE_MODEL_VERSION
     assert manifest["max_storage_buffers"] <= 8
-    assert tensors["geode_hyper"].shape == (32,)
+    assert "geode_hyper" not in tensors
 
     # Reload FP16 weights back into a fresh solver and verify < 2% PCG degradation
     solver_f16 = GeodeSolver(GeodeConfig.core())
     with torch.no_grad():
         for name, param in solver_f16.named_parameters():
-            param.copy_(torch.from_numpy(tensors[name].astype("float32")))
+            if name in tensors:
+                param.copy_(torch.from_numpy(tensors[name].astype("float32")))
     sc_bar, st_bar = make_3d_bending_bar_scene(nx=6, ny=2, nz=2)
     m32 = benchmark_linear_pcg(solver, sc_bar, st_bar, max_iters=120, tol=1e-6)
     m16 = benchmark_linear_pcg(solver_f16, sc_bar, st_bar, max_iters=120, tol=1e-6)
@@ -1641,7 +1643,8 @@ def test_track15_rg_fixed_point_bounds_head1_stage1_decoupling_and_kaporin():
         assert (c_lvl.scale_rot >= lo_s - 1e-6).all() and (c_lvl.scale_rot <= hi_s + 1e-6).all()
 
     # 2. Strict Head-1 / Stage-1 gradient decoupling with live K-step GRU BPTT
-    solver_dec = GeodeSolver(GeodeConfig.nano()).double()
+    dec_cfg = GeodeConfig(hidden_node=32, hidden_edge=16, num_levels=3, max_levels=8, mem_dim=4, use_scalar_memory=True, use_momentum_head=True)
+    solver_dec = GeodeSolver(dec_cfg).double()
     with torch.no_grad():
         assert solver_dec.mom_head is not None
         solver_dec.mom_head.weight.normal_(0.0, 0.1)
@@ -2618,14 +2621,10 @@ def test_all_presets_kmdl_export(tmp_path: Path):
         assert manifest["metadata"]["generation"] == GEODE_MODEL_VERSION
         assert manifest["max_storage_buffers"] <= 8
         assert meta["slab_bytes"] <= 64 * 1024
-        assert tensors["geode_hyper"].shape == (32,)
-        expected_h4 = [
-            float(cfg.hidden_node),
-            float(cfg.hidden_edge),
-            float(cfg.mem_dim if cfg.use_scalar_memory else 0),
-            float(cfg.num_levels),
-        ]
-        assert tensors["geode_hyper"][:4].tolist() == expected_h4
+        assert "geode_hyper" not in tensors
+        assert manifest["config"]["hidden_node"] == cfg.hidden_node
+        assert manifest["config"]["hidden_edge"] == cfg.hidden_edge
+        assert manifest["config"]["num_levels"] == cfg.num_levels
 
 
 def test_safe_optimizer_step_and_kmdl_corruption_guards(tmp_path: Path):
@@ -3222,7 +3221,8 @@ def test_stage1_norm_guard_val_gate_ebe_isolation_and_balanced_val_suite():
 
     torch.manual_seed(31)
     device = torch.device("cpu")
-    solver = GeodeSolver(GeodeConfig.nano()).eval()
+    stage1_cfg = GeodeConfig(hidden_node=32, hidden_edge=16, num_levels=3, max_levels=8, mem_dim=4, use_scalar_memory=True, use_momentum_head=True)
+    solver = GeodeSolver(stage1_cfg).eval()
     eta = solver.cfg.momentum_max_ratio
 
     # 1. Stage-1 relative-norm trust guard on huge downhill previous step s1 (||s1|| >> ||p_g||).
@@ -3302,7 +3302,7 @@ def test_stage1_norm_guard_val_gate_ebe_isolation_and_balanced_val_suite():
         assert req in names, f"Missing validation domain {req}"
 
     # Short train_geode run produces valid `val_stage1_ratio` telemetry.
-    s_tr = GeodeSolver(GeodeConfig.nano())
+    s_tr = GeodeSolver(stage1_cfg)
     hist = train_geode(
         s_tr, TrainConfig(total_steps=2, pool_size=6, batch_size=2, val_every=2, log_every=0, device="cpu")
     )
