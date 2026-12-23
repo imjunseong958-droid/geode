@@ -114,15 +114,16 @@ class MoriZwanzigClosure(nn.Module):
         # Canonical fixed-shape GEODE 0006 `mz.*` tensors (strictly independent of N and topology)
         # Positive-definite internal-state storage metric Q_z = L_Q L_Q^T + spd_floor * I (dz x dz)
         self.L_Q_raw = nn.Parameter(torch.eye(dz) * 0.5)
-        # Skew-symmetric internal precession J_z = A_J - A_J^T (dz x dz)
-        self.A_J = nn.Parameter(torch.zeros(dz, dz))
+        # Skew-symmetric internal precession J_z = A_J - A_J^T (dz x dz); non-zero init enables oscillatory modes
+        self.A_J = nn.Parameter(torch.randn(dz, dz) * 0.25)
         # Positive-semidefinite internal dissipation R_z = L_Rz L_Rz^T + diss_floor * I (dz x dz)
         self.L_Rz_raw = nn.Parameter(torch.eye(dz) * 0.25)
         # Resolved-velocity Rayleigh damping R_p = L_Rp L_Rp^T >= 0 (d x d)
         self.L_Rp_raw = nn.Parameter(torch.eye(d) * 0.1)
-        # Local & graph-neighbor reversible velocity-to-memory couplings (dz x d)
-        self.B_z = nn.Parameter(torch.randn(dz, d) * 0.01)
-        self.B_z_nbr = nn.Parameter(torch.randn(dz, d) * 0.01)
+        # Local & graph-neighbor reversible velocity-to-memory couplings (dz x d); non-zero init breaks
+        # the quadratic B^T Q_z B saddle point at B=0 so dL/dB and dL/dA_J are non-vanishing from step 0.
+        self.B_z = nn.Parameter(torch.randn(dz, d) * 0.25)
+        self.B_z_nbr = nn.Parameter(torch.randn(dz, d) * 0.15)
 
         # Optional topology-agnostic scalar bond potential parameters for standalone chain/graph rollouts
         if self.include_potential:
