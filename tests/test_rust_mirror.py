@@ -27,6 +27,7 @@ from geode.spec import (
     GEODE_FM_NODE_FEATURES,
     GEODE_MODEL_GENERATION,
     GEODE_MODEL_VERSION,
+    GEODE_MZ_TENSOR_NAMES,
     GEODE_NODE_SCALARS,
     GEODE_RG_GAIN_DELTA_MAX,
     GEODE_RG_GAIN_SCALARS,
@@ -47,6 +48,14 @@ def test_spec_presets_axioms_and_manifest_dict() -> None:
     assert GEODE_MODEL_VERSION == "0006"
     assert GEODE_AXIOM_COUNT == 8
     assert GEODE_FM_NODE_FEATURES == 12
+    assert GEODE_MZ_TENSOR_NAMES == (
+        "mz.L_Q_raw",
+        "mz.A_J",
+        "mz.L_Rz_raw",
+        "mz.L_Rp_raw",
+        "mz.B_z",
+        "mz.B_z_nbr",
+    )
     assert GEODE_AXIOM_NAMES == ("T", "D", "P", "W", "E", "S", "M", "R")
     assert GEODE_AXIOM_BITS == (
         AXIOM_TRANSPORT,

@@ -134,7 +134,7 @@ def test_bnn_deflation_spd_sheaf_synergy_and_grassmann_amortization():
     assert float((x @ my - mx @ y).abs()) < 1e-10 * float(x.norm() * my.norm())
     assert float(x @ mx) > 0.0
 
-    # Synergy with GEODE 0004 Sheaf V-cycle (`GeodeLinearOperator`) as base SPD preconditioner
+    # Synergy with Sheaf V-cycle (`GeodeLinearOperator`) as base SPD preconditioner
     sc, st = make_cloth_scene(grid_n=5, with_sphere=False)
     graph = sc.build_sheaf_graph(st)
     hier = build_amg_hierarchy(graph, num_levels=3, adaptive_levels=True)
@@ -203,13 +203,86 @@ def test_geode_fm_training_ood_certification_and_zero_shot_transfer():
     rep_res = evaluate_fm_problems(model, eval_res2x, tol=1e-6)
     assert rep_res["max_certified_residual"] <= 1e-6
     assert rep_res["mean_iter_speedup"] > 1.15
+    assert "mean_learned_speedup_vs_v_null" in rep_res
+    for stats in rep_res["per_axiom"].values():
+        assert "v_null_iters" in stats and "learned_speedup_vs_v_null" in stats
 
 
-def test_geode0006_kmdl_roundtrip_with_sheaf_fm_and_mz(tmp_path: Path):
+def test_canonical_12ch_features_coupled_pde_3d_axioms_and_iterative_hodge():
+    # 1. Canonical 12-channel contract: degenerate axis span < 1e-9 -> 0.0, median over free DOFs only
+    K_small = torch.diag(torch.tensor([1.0, 2.0, 4.0, 1e8, 1e8], dtype=torch.float64))
+    K_small[0, 1] = K_small[1, 0] = -0.2
+    K_small[1, 2] = K_small[2, 1] = -0.4
+    coords_flat = torch.tensor([[0.0, 5.0], [0.5, 5.0], [1.0, 5.0], [0.2, 5.0], [0.8, 5.0]], dtype=torch.float64)
+    free_mask = torch.tensor([True, True, True, False, False])
+    f_a = extract_dimensionless_node_features(WhitenedOperator.from_matrix(K_small), coords_flat, free_mask, cochain_grade=2)
+    # Degenerate y-axis (span=0 < 1e-9) and zero-padded z-axis must both be identically 0.0
+    assert torch.allclose(f_a[:, 1], torch.zeros(5), atol=1e-12)
+    assert torch.allclose(f_a[:, 2], torch.zeros(5), atol=1e-12)
+    # One-hot grade 2 at channel 10
+    assert torch.allclose(f_a[:, 8:12], torch.tensor([0.0, 0.0, 1.0, 0.0]).expand(5, 4))
+    # Changing pinned boundary penalties by 1e4x must NOT alter free DOFs' channel [3] median contrast!
+    K_small2 = K_small.clone()
+    K_small2[3, 3] = 1e12
+    K_small2[4, 4] = 1e12
+    f_b = extract_dimensionless_node_features(WhitenedOperator.from_matrix(K_small2), coords_flat, free_mask, cochain_grade=2)
+    assert torch.allclose(f_a[:3, 3], f_b[:3, 3], atol=1e-12)
+
+    # 2. Genuine coupled Electro-Thermal-Elastic P|D|E (0x0016): 4*n0 DOFs + non-zero P-D and D-E couplings
+    pde = generate_axiom_problem(AXIOM_POISSON | AXIOM_DIFFUSION | AXIOM_ELASTICITY, grid_n=5, seed=5, ood=True)
+    n0 = 6 * 6
+    assert pde.whitened.n == 4 * n0
+    Kd = pde.whitened.K_raw.to_dense()
+    assert torch.allclose(Kd, Kd.T, atol=1e-10)
+    assert float(Kd[:n0, n0 : 2 * n0].abs().max()) > 0.0  # non-zero P <-> D coupling
+    assert float(Kd[n0 : 2 * n0, 2 * n0 :].abs().max()) > 0.0  # non-zero D <-> E coupling
+    res_pde = certified_deflated_pcg(pde.whitened, pde.rhs, tol=1e-6, max_iters=600)
+    assert res_pde.converged and res_pde.rel_residual <= 1e-6
+
+    # 3. 3D Poisson, Diffusion, and Maxwell generators via build_grid_complex_3d
+    for ax in (AXIOM_POISSON, AXIOM_DIFFUSION, AXIOM_MAXWELL):
+        p3 = generate_axiom_problem(ax, grid_n=3, seed=13, ood=False, dim=3)
+        assert p3.coords.shape[1] == 3
+        pre3 = HiptmairXuPreconditioner(p3.whitened, p3.d0) if p3.d0 is not None else None
+        res3 = certified_deflated_pcg(p3.whitened, p3.rhs, precond_whitened=pre3, tol=1e-6, max_iters=400)
+        assert res3.converged and res3.rel_residual <= 1e-6
+
+    # 4. Sparse iterative PCG fallback in HiptmairXuPreconditioner (zero to_dense() path)
+    mx = generate_axiom_problem(AXIOM_MAXWELL, grid_n=10, seed=7, ood=True)
+    assert mx.d0 is not None
+    hx_iter = HiptmairXuPreconditioner(mx.whitened, mx.d0, force_iterative=True)
+    assert hx_iter._lu is None and hx_iter._chol is None and hx_iter._a0_sp is not None
+    x = torch.randn(mx.whitened.n, dtype=torch.float64)
+    y = torch.randn(mx.whitened.n, dtype=torch.float64)
+    bx, by = hx_iter(x), hx_iter(y)
+    assert float((x @ by - bx @ y).abs()) < 1e-7 * float(x.norm() * by.norm())
+    assert float(x @ bx) > 0.0
+    res_jac = certified_deflated_pcg(mx.whitened, mx.rhs, precond_whitened=None, tol=1e-6, max_iters=800)
+    res_hx = certified_deflated_pcg(mx.whitened, mx.rhs, precond_whitened=hx_iter, tol=1e-6, max_iters=800)
+    assert res_hx.converged and res_jac.iters >= 3 * res_hx.iters
+
+
+def test_geode0006_kmdl_roundtrip_pure_and_hybrid(tmp_path: Path):
+    from geode.spec import GEODE_MZ_TENSOR_NAMES
+
     sheaf = GeodeSolver(GeodeConfig.nano()).eval()
     fm = GeodeFM(GeodeFMConfig.small()).eval()
-    mz = MoriZwanzigClosure(MoriZwanzigConfig.default_closure(), num_nodes=8).eval()
+    mz = MoriZwanzigClosure(MoriZwanzigConfig.default_closure()).eval()
 
+    # 1. Pure GEODE 0006 capsule (solver=None -> has_sheaf="0", zero legacy Sheaf weights, fm.* + canonical 6 mz.*)
+    pure_path = tmp_path / "geode0006_pure.kmdl"
+    meta_pure = export_geode_to_kmdl(None, pure_path, model_id="kerf.geode.0006.pure", fm_model=fm, mz_model=mz, dtype="f16")
+    man_p, ten_p, sha_p = verify_and_read_kmdl(pure_path)
+    assert sha_p == meta_pure["sha256"]
+    assert man_p["version"] == GEODE_MODEL_VERSION == "0006"
+    assert man_p["metadata"]["has_sheaf"] == "0"
+    assert man_p["metadata"]["has_fm"] == "1"
+    assert man_p["metadata"]["has_mz"] == "1"
+    assert not any(k.startswith("edge_mlp.") for k in ten_p)
+    assert sorted(k for k in ten_p if k.startswith("mz.")) == sorted(GEODE_MZ_TENSOR_NAMES)
+    assert any(k.startswith("fm.") for k in ten_p)
+
+    # 2. Hybrid capsule with Sheaf + FM + MZ
     out_path = tmp_path / "geode0006_unified.kmdl"
     meta = export_geode_to_kmdl(sheaf, out_path, model_id="kerf.geode.0006", fm_model=fm, mz_model=mz, dtype="f16")
     manifest, tensors, sha = verify_and_read_kmdl(out_path)
@@ -220,8 +293,9 @@ def test_geode0006_kmdl_roundtrip_with_sheaf_fm_and_mz(tmp_path: Path):
     assert manifest["config"]["generation"] == 6
     assert manifest["config"]["fm_config"]["rank"] == 8
     assert manifest["config"]["mz_config"]["internal_dim"] == 4
+    assert manifest["metadata"]["has_sheaf"] == "1"
     assert "geode_hyper" not in tensors
     assert not any(k.startswith(("mom_enc.", "mom_head.", "mem_gate.", "mem_cand.")) for k in tensors)
     assert any(k.startswith("fm.") for k in tensors)
-    assert any(k.startswith("mz.") for k in tensors)
+    assert sorted(k for k in tensors if k.startswith("mz.")) == sorted(GEODE_MZ_TENSOR_NAMES)
     assert any(k.startswith("edge_mlp.") for k in tensors)

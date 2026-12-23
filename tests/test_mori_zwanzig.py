@@ -122,9 +122,9 @@ def test_mori_zwanzig_outperforms_memoryless_local_closure_and_stays_passive():
         if lock_memory:
             with torch.no_grad():
                 m.B_z.zero_()
-                m.B_z_diff.zero_()
+                m.B_z_nbr.zero_()
             m.B_z.requires_grad_(False)
-            m.B_z_diff.requires_grad_(False)
+            m.B_z_nbr.requires_grad_(False)
         opt = torch.optim.Adam([p for p in m.parameters() if p.requires_grad], lr=2e-2)
         for step in range(steps_opt):
             opt.zero_grad(set_to_none=True)
@@ -142,12 +142,11 @@ def test_mori_zwanzig_outperforms_memoryless_local_closure_and_stays_passive():
             opt.step()
         return m.eval()
 
-    # Memoryless 1-hop baseline (GEODE 0005-style: zero B_z, two_hop=False)
+    # Memoryless 1-hop baseline (zero B_z, two_hop=False)
     cfg_memless = MoriZwanzigConfig(state_dim=1, internal_dim=1, two_hop=False)
     m_base = fit(cfg_memless, lock_memory=True, steps_opt=70)
 
     # Full GEODE 0006 Mori-Zwanzig internal-state (z_c) + 2-hop nonlocal GENERIC closure
-    # Starts from the 1-hop baseline manifold and refines with z_c memory + 2-hop dispersion
     cfg_mz = MoriZwanzigConfig(state_dim=1, internal_dim=4, two_hop=True)
     m_mz = fit(cfg_mz, lock_memory=False, steps_opt=80)
 
@@ -169,3 +168,42 @@ def test_mori_zwanzig_outperforms_memoryless_local_closure_and_stays_passive():
     assert float((E_b[1:] - E_b[:-1]).max()) <= 1e-10
     # Mori-Zwanzig + 2-hop strictly improves long-horizon rollout accuracy over memoryless 1-hop
     assert err_m < err_b
+
+
+def test_mori_zwanzig_topology_agnostic_graph_and_stiff_dt_strict_passivity():
+    """Verify fixed-shape canonical tensors work across arbitrary graph topologies & stiff dt without energy blowup."""
+    from geode.spec import GEODE_MZ_TENSOR_NAMES
+
+    torch.manual_seed(19)
+    cfg = MoriZwanzigConfig(state_dim=3, internal_dim=4, two_hop=True)
+    # Pure closure (no num_nodes): named_parameters() must match canonical 6 fixed-shape tensors exactly
+    model = MoriZwanzigClosure(cfg).double()
+    param_names = tuple(f"mz.{n}" for n, _ in model.named_parameters())
+    assert param_names == GEODE_MZ_TENSOR_NAMES
+    assert sorted(model.canonical_tensors().keys()) == sorted(GEODE_MZ_TENSOR_NAMES)
+
+    # Large random weights to stress stiff implicit midpoint solver
+    for p in model.parameters():
+        torch.nn.init.normal_(p, std=2.5)
+
+    # Arbitrary non-chain graphs with different node counts (N=5 star+ring, N=13 irregular graph, N=4 empty edges)
+    graphs = [
+        (5, (torch.tensor([0, 0, 0, 1, 2, 3]), torch.tensor([1, 2, 3, 2, 3, 4]))),
+        (13, (torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 2, 5, 8]), torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 6, 9, 11, 12]))),
+        (4, (torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.long))),
+    ]
+    for n, edges in graphs:
+        v = torch.randn(2, n, 3, dtype=torch.float64)
+        w = torch.randn(2, n, 4, dtype=torch.float64)
+        assert torch.allclose((model._apply_B(v, edges=edges) * w).sum(), (v * model._apply_BT(w, edges=edges)).sum(), atol=1e-11)
+
+        st0 = MoriZwanzigState(
+            q=torch.randn(n, 3, dtype=torch.float64),
+            p=torch.randn(n, 3, dtype=torch.float64),
+            z=torch.randn(n, 4, dtype=torch.float64),
+        )
+        # Stiff dt=2.0 with large std=2.5 weights (bare 6-iter Picard diverges catastrophically here!)
+        _, energies = rollout_passive(model, st0, steps=20, dt=2.0, edges=edges, pin_ends=False)
+        assert bool(torch.isfinite(energies).all())
+        dE = energies[1:] - energies[:-1]
+        assert float(dE.max()) <= 1e-10 * max(1.0, float(energies[0]))

@@ -93,15 +93,16 @@ def train_geode_fm(
     model = GeodeFM(fm_cfg).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
-    # Precompute dimensionless features & smooth probe bases once per operator
+    # Precompute dimensionless features, smooth probes, and move WhitenedOperator onto `dev` once
     rng = torch.Generator().manual_seed(seed + 17 + rank * 97)
     prepared = []
     for prob in train_problems:
+        w_dev = prob.whitened.to(dev)
         feats = extract_dimensionless_node_features(
-            prob.whitened, prob.coords, prob.free_mask, prob.cochain_grade, dtype=torch.float32
-        ).to(dev)
-        probes = generate_smooth_probes(prob.whitened, num_probes=probes_per_op, rng=rng).to(dev)
-        prepared.append((prob, feats, probes))
+            w_dev, prob.coords, prob.free_mask, prob.cochain_grade, dtype=torch.float32
+        )
+        probes = generate_smooth_probes(w_dev, num_probes=probes_per_op, rng=rng)
+        prepared.append((prob, w_dev, feats, probes))
 
     losses: list[float] = []
     n_ops = len(prepared)
@@ -114,28 +115,34 @@ def train_geode_fm(
             g["lr"] = lr * warm * cos
 
         idx = (step - 1 + rank * 7) % n_ops
-        prob, feats, probes = prepared[idx]
+        prob, w_dev, feats, probes = prepared[idx]
         opt.zero_grad(set_to_none=True)
         out = model(feats, prob.axiom_mask)
         V_theta = out[0] if isinstance(out, tuple) else out
-        # Compute loss on CPU if sparse operator lives on CPU
-        V_for_op = V_theta.to(prob.whitened.device)
         loss = deflation_training_loss(
-            prob.whitened,
-            V_for_op,
-            probes.to(prob.whitened.device),
+            w_dev,
+            V_theta,
+            probes,
             smooth_steps=fm_cfg.smooth_steps,
             smooth_omega=fm_cfg.smooth_omega,
             unroll_steps=unroll_steps,
         )
-        loss.backward()
+        local_loss_ok = bool(torch.isfinite(loss))
+        if local_loss_ok:
+            loss.backward()
         if world_size > 1 and dist.is_initialized():
             for p in model.parameters():
-                if p.grad is not None:
-                    dist.all_reduce(p.grad)
-                    p.grad.div_(world_size)
+                if p.grad is None:
+                    p.grad = torch.zeros_like(p)
+                dist.all_reduce(p.grad)
+                p.grad.div_(world_size)
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        if bool(torch.isfinite(grad_norm)) and bool(torch.isfinite(loss)):
+        step_ok = local_loss_ok and bool(torch.isfinite(grad_norm))
+        if world_size > 1 and dist.is_initialized():
+            flag = torch.tensor(1 if step_ok else 0, dtype=torch.int32, device=dev)
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+            step_ok = bool(int(flag.item()) == 1)
+        if step_ok:
             opt.step()
             losses.append(float(loss.detach()))
     return model.eval(), losses
@@ -149,14 +156,33 @@ def evaluate_fm_problems(
     max_iters: int = 800,
     device: torch.device | str = "cpu",
 ) -> dict:
-    """Evaluate baseline vs `GEODE-FM` BNN Deflated PCG iterations, speedup, and certified residual."""
+    """Evaluate `base`, `v_null_only`, and `GEODE-FM` BNN Deflated PCG iterations & certified residual."""
     dev = torch.device(device)
     model.eval()
     per_axiom: dict[str, dict[str, list[float]]] = {}
 
     for prob in problems:
-        base_pre = HiptmairXuPreconditioner(prob.whitened, prob.d0) if (prob.d0 is not None and model.cfg.use_hodge_aux) else None
+        base_pre = (
+            HiptmairXuPreconditioner(prob.whitened, prob.d0)
+            if (prob.d0 is not None and model.cfg.use_hodge_aux)
+            else None
+        )
         base_res = certified_deflated_pcg(prob.whitened, prob.rhs, precond_whitened=base_pre, tol=tol, max_iters=max_iters)
+
+        if prob.V_null is not None and prob.V_null.numel() > 0:
+            null_basis = DeflationBasis.build(
+                prob.whitened,
+                V_theta=None,
+                V_null=prob.V_null,
+                smooth_steps=model.cfg.smooth_steps,
+                smooth_omega=model.cfg.smooth_omega,
+            )
+            null_bnn = BnnDeflatedOperator(null_basis, base_precond=base_pre)
+            v_null_res = certified_deflated_pcg(
+                prob.whitened, prob.rhs, precond_whitened=null_bnn, tol=tol, max_iters=max_iters
+            )
+        else:
+            v_null_res = base_res
 
         feats = extract_dimensionless_node_features(
             prob.whitened, prob.coords, prob.free_mask, prob.cochain_grade, dtype=torch.float32
@@ -174,30 +200,41 @@ def evaluate_fm_problems(
         bnn = BnnDeflatedOperator(basis, base_precond=base_pre)
         fm_res = certified_deflated_pcg(prob.whitened, prob.rhs, precond_whitened=bnn, tol=tol, max_iters=max_iters)
 
-        bucket = per_axiom.setdefault(prob.name, {"base_iters": [], "fm_iters": [], "speedup": [], "rel_res": []})
+        bucket = per_axiom.setdefault(
+            prob.name,
+            {"base_iters": [], "v_null_iters": [], "fm_iters": [], "speedup": [], "learned_speedup": [], "rel_res": []},
+        )
         bucket["base_iters"].append(float(base_res.iters))
+        bucket["v_null_iters"].append(float(v_null_res.iters))
         bucket["fm_iters"].append(float(fm_res.iters))
         bucket["speedup"].append(float(base_res.iters) / max(1.0, float(fm_res.iters)))
+        bucket["learned_speedup"].append(float(v_null_res.iters) / max(1.0, float(fm_res.iters)))
         bucket["rel_res"].append(float(fm_res.rel_residual))
 
     summary = {}
-    all_speedups, all_max_res = [], []
+    all_speedups, all_learned_speedups, all_max_res = [], [], []
     for name, b in per_axiom.items():
         avg_base = sum(b["base_iters"]) / len(b["base_iters"])
+        avg_vnull = sum(b["v_null_iters"]) / len(b["v_null_iters"])
         avg_fm = sum(b["fm_iters"]) / len(b["fm_iters"])
         avg_sp = sum(b["speedup"]) / len(b["speedup"])
+        avg_lsp = sum(b["learned_speedup"]) / len(b["learned_speedup"])
         max_r = max(b["rel_res"])
         summary[name] = {
             "base_iters": round(avg_base, 2),
+            "v_null_iters": round(avg_vnull, 2),
             "fm_iters": round(avg_fm, 2),
             "iter_speedup": round(avg_sp, 3),
+            "learned_speedup_vs_v_null": round(avg_lsp, 3),
             "max_certified_residual": max_r,
         }
         all_speedups.append(avg_sp)
+        all_learned_speedups.append(avg_lsp)
         all_max_res.append(max_r)
     return {
         "per_axiom": summary,
         "mean_iter_speedup": round(sum(all_speedups) / max(1, len(all_speedups)), 3),
+        "mean_learned_speedup_vs_v_null": round(sum(all_learned_speedups) / max(1, len(all_learned_speedups)), 3),
         "max_certified_residual": max(all_max_res, default=0.0),
     }
 
@@ -262,6 +299,7 @@ def main() -> None:
         print(json.dumps(report, indent=2))
 
     if world_size > 1 and dist.is_initialized():
+        dist.barrier()
         dist.destroy_process_group()
 
 

@@ -284,25 +284,43 @@ class HiptmairXuPreconditioner:
 
     In raw coordinates:     B_HX(r) = D^{-1} r + d_0 A_0^{-1} d_0^T r,   A_0 = d_0^T K d_0 + reg I.
     In whitened coordinates: B_tilde(r_tilde) = r_tilde + (D^{1/2} d_0) A_0^{-1} (D^{1/2} d_0)^T r_tilde.
+
+    Uses sparse LU on CPU, dense Cholesky on GPU only when `n0 <= dense_threshold`, and strictly
+    sparse Jacobi-PCG on GPU when `n0 > dense_threshold` (never densifying large `A_0`).
     """
 
-    def __init__(self, whitened: WhitenedOperator, d0: Tensor, reg: float = 1e-10):
+    def __init__(
+        self,
+        whitened: WhitenedOperator,
+        d0: Tensor,
+        reg: float = 1e-10,
+        dense_threshold: int = 1024,
+        pcg_tol: float = 1e-10,
+        pcg_max_iters: int = 400,
+        force_iterative: bool = False,
+    ):
         self.whitened = whitened
         self.d0 = d0.coalesce().to(device=whitened.device, dtype=torch.float64)
         self.d0_t = self.d0.t().coalesce()
         self.reg = float(reg)
+        self.pcg_tol = float(pcg_tol)
+        self.pcg_max_iters = int(pcg_max_iters)
 
         # Build auxiliary 0-form SPD system A_0 = d_0^T K_raw d_0 + reg I
         K_raw = whitened.K_raw
         if K_raw.is_sparse:
-            Kd0 = torch.sparse.mm(K_raw.to(torch.float64), self.d0)
+            Kd0 = torch.sparse.mm(K_raw.coalesce().to(torch.float64), self.d0)
             A0_sp = torch.sparse.mm(self.d0_t, Kd0).coalesce()
         else:
             A0_sp = (self.d0_t @ (K_raw.to(torch.float64) @ self.d0.to_dense())).to_sparse_coo().coalesce()
 
         self.n0 = int(self.d0.shape[1])
-        self._use_scipy = whitened.device.type == "cpu"
-        if self._use_scipy:
+        self._lu = None
+        self._chol: Optional[Tensor] = None
+        self._a0_sp: Optional[Tensor] = None
+        self._a0_inv_diag: Optional[Tensor] = None
+
+        if not force_iterative and whitened.device.type == "cpu":
             import scipy.sparse as sp
             import scipy.sparse.linalg as spla
 
@@ -312,21 +330,71 @@ class HiptmairXuPreconditioner:
             scale = max(1.0, float(abs(A0_csc.diagonal()).mean()))
             A0_csc = A0_csc + sp.eye(self.n0, format="csc") * (self.reg * scale)
             self._lu = spla.splu(A0_csc)
-            self._chol = None
-        else:
+        elif not force_iterative and self.n0 <= int(dense_threshold):
             A0_dense = A0_sp.to_dense()
             A0_dense = 0.5 * (A0_dense + A0_dense.T)
             scale = float(A0_dense.diagonal().abs().mean().clamp_min(1.0))
             A0_dense = A0_dense + (self.reg * scale) * torch.eye(self.n0, dtype=torch.float64, device=whitened.device)
             self._chol = torch.linalg.cholesky(A0_dense)
-            self._lu = None
+        else:
+            # Strictly sparse GPU/large-N path: zero to_dense() allocation, Jacobi-preconditioned CG
+            idx = A0_sp.indices()
+            on = idx[0] == idx[1]
+            diag = torch.zeros(self.n0, dtype=torch.float64, device=whitened.device)
+            diag.index_add_(0, idx[0][on], A0_sp.values()[on])
+            scale = float(diag.abs().mean().clamp_min(1.0))
+            reg_val = self.reg * scale
+            ar = torch.arange(self.n0, device=whitened.device)
+            reg_sp = torch.sparse_coo_tensor(
+                torch.stack([ar, ar]),
+                torch.full((self.n0,), reg_val, dtype=torch.float64, device=whitened.device),
+                (self.n0, self.n0),
+                dtype=torch.float64,
+                device=whitened.device,
+            )
+            A0_sym = (0.5 * (A0_sp + A0_sp.t()) + reg_sp).coalesce()
+            self._a0_sp = A0_sym
+            self._a0_inv_diag = 1.0 / (diag + reg_val).clamp_min(1e-30)
+
+    def _solve_a0_pcg(self, rhs0: Tensor) -> Tensor:
+        assert self._a0_sp is not None and self._a0_inv_diag is not None
+        x = torch.zeros_like(rhs0)
+        rhs_norm = float(rhs0.norm())
+        if rhs_norm <= 1e-30:
+            return x
+        r = rhs0.clone()
+        z = self._a0_inv_diag * r
+        p = z.clone()
+        rz = float(r @ z)
+        if rz <= 1e-300:
+            return x
+        target = (self.pcg_tol * rhs_norm) ** 2
+        max_it = max(self.pcg_max_iters, min(self.n0, 800))
+        for _ in range(max_it):
+            Ap = (self._a0_sp @ p.unsqueeze(-1)).squeeze(-1)
+            pAp = float(p @ Ap)
+            if pAp <= 1e-300:
+                break
+            alpha = rz / pAp
+            x = x + alpha * p
+            r = r - alpha * Ap
+            if float(r @ r) <= target:
+                break
+            z = self._a0_inv_diag * r
+            rz_new = float(r @ z)
+            if rz_new <= 1e-300:
+                break
+            p = z + (rz_new / rz) * p
+            rz = rz_new
+        return x
 
     def _solve_a0(self, rhs0: Tensor) -> Tensor:
         if self._lu is not None:
             return torch.from_numpy(self._lu.solve(rhs0.detach().cpu().numpy())).to(device=rhs0.device, dtype=rhs0.dtype)
-        assert self._chol is not None
-        y = torch.linalg.solve_triangular(self._chol, rhs0.unsqueeze(-1), upper=False)
-        return torch.linalg.solve_triangular(self._chol.transpose(-1, -2), y, upper=True).squeeze(-1)
+        if self._chol is not None:
+            y = torch.linalg.solve_triangular(self._chol, rhs0.unsqueeze(-1), upper=False)
+            return torch.linalg.solve_triangular(self._chol.transpose(-1, -2), y, upper=True).squeeze(-1)
+        return self._solve_a0_pcg(rhs0)
 
     def apply_whitened(self, r_tilde: Tensor) -> Tensor:
         """Apply strictly SPD Hodge-augmented smoother in whitened coordinates."""
