@@ -170,6 +170,34 @@ class MoriZwanzigConfig:
         return asdict(self)
 
 
+@dataclass
+class SymplecticReservoirSgsConfig:
+    """Configuration for Track 3C (#891) Stochastic GENERIC Symplectic Reservoir SGS closure."""
+
+    gamma_helical: float = 0.25
+    gamma_curl: float = 0.15
+    gamma_precession: float = 0.10
+    reservoir_stiffness: float = 1.0
+    reservoir_damping: float = 0.20
+    eddy_viscosity: float = 0.02
+    cascade_fraction: float = 1.0
+    bath_decay: float = 0.0
+    t_sgs_scale: float = 0.25
+    t_omega_gain: float = 0.50
+    t_sgs_floor: float = 0.0
+    cg_max_iters: int = 80
+    cg_tol: float = 1.0e-13
+    use_parseval_zero_mean: bool = True
+    field_mode: str = "velocity"  # "velocity" (u, r_omega, e_sgs) or "vorticity" (omega, r_omega, e_sgs)
+
+    @classmethod
+    def default_reservoir(cls) -> "SymplecticReservoirSgsConfig":
+        return cls()
+
+    def to_manifest_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 # Legacy Python-only Stage-1 fields excluded from the canonical GEODE 0006 `.kmdl` & Rust mirror schema.
 _LEGACY_PYTHON_ONLY_FIELDS: frozenset[str] = frozenset(
     {"mem_dim", "momentum_max_ratio", "use_r_trunc_feedback", "use_scalar_memory", "use_momentum_head"}

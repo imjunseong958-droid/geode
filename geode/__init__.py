@@ -44,6 +44,7 @@ from geode.spec import (
     GeodeConfig,
     GeodeFMConfig,
     MoriZwanzigConfig,
+    SymplecticReservoirSgsConfig,
 )
 
 try:
@@ -122,6 +123,7 @@ __all__ = [
     "SheafEdgeBatch",
     "SheafGaugeMap",
     "SheafGraph",
+    "SymplecticReservoirSgsConfig",
     "build_amg_hierarchy",
     "compute_anisotropic_sheaf_edge_tensors",
     "fuse_rigid_pairs_to_6dof_gauge",
