@@ -74,19 +74,25 @@ def _resolve_graph_edges(
         src = src[valid]
         dst = dst[valid]
 
-    node_w2 = torch.zeros(num_nodes, dtype=dtype, device=device)
+    node_diag = torch.zeros(num_nodes, dtype=dtype, device=device)
     if src.numel() == 0:
-        return src, dst, torch.empty(0, dtype=dtype, device=device), node_w2
+        return src, dst, torch.empty(0, dtype=dtype, device=device), node_diag
 
     deg = torch.zeros(num_nodes, dtype=dtype, device=device)
     ones = torch.ones(src.numel(), dtype=dtype, device=device)
     deg.index_add_(0, src, ones)
     deg.index_add_(0, dst, ones)
     w_e = torch.rsqrt((deg[src] * deg[dst]).clamp_min(1.0))
+    deg_w = torch.zeros(num_nodes, dtype=dtype, device=device)
+    deg_w.index_add_(0, src, w_e)
+    deg_w.index_add_(0, dst, w_e)
     w_sq = w_e * w_e
+    node_w2 = torch.zeros(num_nodes, dtype=dtype, device=device)
     node_w2.index_add_(0, src, w_sq)
     node_w2.index_add_(0, dst, w_sq)
-    return src, dst, w_e, node_w2
+    # Exact (i, i) diagonal of weighted Laplacian squared L_w^T L_w: (sum_{e|i} w_e)^2 + sum_{e|i} w_e^2
+    node_diag = deg_w * deg_w + node_w2
+    return src, dst, w_e, node_diag
 
 
 class MoriZwanzigClosure(nn.Module):
@@ -454,7 +460,6 @@ class MoriZwanzigClosure(nn.Module):
             max_iters=max_iters,
             tol=tol,
         )
-        ok = converged
         if enforce_passivity:
             with torch.no_grad():
                 e0 = self.total_energy(state, inv_mass=inv_mass, edges=edges, pin_ends=pin_ends)
@@ -462,7 +467,10 @@ class MoriZwanzigClosure(nn.Module):
                 e_scale = e0.abs().clamp_min(1.0)
                 finite_ok = bool(torch.isfinite(e1).all()) and bool(torch.isfinite(nxt.p).all()) and bool(torch.isfinite(nxt.z).all())
                 passive_ok = finite_ok and bool(((e1 - e0) <= 1e-11 * e_scale).all())
-            ok = ok and passive_ok
+            ok = converged and passive_ok
+        else:
+            with torch.no_grad():
+                ok = bool(torch.isfinite(nxt.q).all()) and bool(torch.isfinite(nxt.p).all()) and bool(torch.isfinite(nxt.z).all())
 
         if ok or depth >= max_substep_depth:
             return nxt
@@ -516,7 +524,6 @@ class MoriZwanzigClosure(nn.Module):
         """
         n = int(state.q.shape[-2])
         resolved = _resolve_graph_edges(n, edges, device=state.q.device, dtype=state.q.dtype)
-        # During unrolled autograd with very small iteration cap (e.g., 2), skip deep substepping unless non-finite
         enforce_passivity = not torch.is_grad_enabled() or fixed_point_iters >= 6
         effective_depth = max_substep_depth if enforce_passivity else min(2, max_substep_depth)
         return self._step_adaptive(

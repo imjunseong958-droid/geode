@@ -116,39 +116,49 @@ def test_mori_zwanzig_outperforms_memoryless_local_closure_and_stays_passive():
     inv_m = torch.full((n_coarse, 1), 1.0 / block, dtype=torch.float64)
     trajs = [coarse_tr1, coarse_tr2]
 
-    def fit(cfg: MoriZwanzigConfig, lock_memory: bool, steps_opt: int = 80) -> MoriZwanzigClosure:
-        torch.manual_seed(0)
-        m = MoriZwanzigClosure(cfg, num_nodes=n_coarse).double()
-        if lock_memory:
-            with torch.no_grad():
-                m.B_z.zero_()
-                m.B_z_nbr.zero_()
-            m.B_z.requires_grad_(False)
-            m.B_z_nbr.requires_grad_(False)
-        opt = torch.optim.Adam([p for p in m.parameters() if p.requires_grad], lr=2e-2)
+    def _run_opt(m: MoriZwanzigClosure, steps_opt: int, lr: float, rollout_len: int = 50) -> None:
+        opt = torch.optim.Adam([p for p in m.parameters() if p.requires_grad], lr=lr)
         for step in range(steps_opt):
             opt.zero_grad(set_to_none=True)
             tr = trajs[step % len(trajs)]
             p0 = ((tr[1] - tr[0]) / dt) * block
-            st = MoriZwanzigState(q=tr[0], p=p0, z=torch.zeros(n_coarse, cfg.internal_dim, dtype=torch.float64))
+            st = MoriZwanzigState(q=tr[0], p=p0, z=torch.zeros(n_coarse, m.cfg.internal_dim, dtype=torch.float64))
             qs = []
-            for _ in range(40):
+            for _ in range(rollout_len):
                 st = m.step_passive(st, dt=dt, inv_mass=inv_m, fixed_point_iters=2)
                 qs.append(st.q)
             pred = torch.stack(qs, dim=0)
-            loss = (pred - tr[1:41]).square().mean()
+            loss = (pred - tr[1 : rollout_len + 1]).square().mean()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(m.parameters(), 2.0)
             opt.step()
-        return m.eval()
 
-    # Memoryless 1-hop baseline (zero B_z, two_hop=False)
+    # Stage 1: Fit shared 1-hop memoryless baseline (zero B_z, two_hop=False)
+    torch.manual_seed(0)
     cfg_memless = MoriZwanzigConfig(state_dim=1, internal_dim=1, two_hop=False)
-    m_base = fit(cfg_memless, lock_memory=True, steps_opt=70)
+    m_base = MoriZwanzigClosure(cfg_memless, num_nodes=n_coarse).double()
+    with torch.no_grad():
+        m_base.B_z.zero_()
+        m_base.B_z_nbr.zero_()
+    m_base.B_z.requires_grad_(False)
+    m_base.B_z_nbr.requires_grad_(False)
+    _run_opt(m_base, steps_opt=90, lr=2e-2)
 
-    # Full GEODE 0006 Mori-Zwanzig internal-state (z_c) + 2-hop nonlocal GENERIC closure
+    # Stage 2 (apples-to-apples): refine both 1-hop baseline and full GEODE 0006 MZ+2-hop closure
+    # from the same converged 1-hop elastic manifold for the same budget & LR on the same training data
+    torch.manual_seed(0)
     cfg_mz = MoriZwanzigConfig(state_dim=1, internal_dim=4, two_hop=True)
-    m_mz = fit(cfg_mz, lock_memory=False, steps_opt=80)
+    m_mz = MoriZwanzigClosure(cfg_mz, num_nodes=n_coarse).double()
+    with torch.no_grad():
+        m_mz.raw_k1_lin.copy_(m_base.raw_k1_lin)
+        m_mz.raw_k1_nl.copy_(m_base.raw_k1_nl)
+        m_mz.raw_k_pin.copy_(m_base.raw_k_pin)
+        m_mz.L_Rp_raw.copy_(m_base.L_Rp_raw)
+
+    _run_opt(m_base, steps_opt=50, lr=5e-3)
+    _run_opt(m_mz, steps_opt=50, lr=5e-3)
+    m_base.eval()
+    m_mz.eval()
 
     with torch.no_grad():
         p_te0 = ((coarse_te[1] - coarse_te[0]) / dt) * block
