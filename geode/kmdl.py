@@ -6,15 +6,15 @@ Binary layout (little-endian, byte-for-byte compatible with `crates/core/kerf-km
     [12..16]             reserved flags = 0 (u32 LE)
     [16..48]             SHA-256 over (KMDL_MAGIC || u64_le(manifest_len) || manifest_json
                                        || u64_le(slab_len) || tensor_slab)
-    [48..48+m_len]       canonical UTF-8 JSON KmdlManifest (with free-form `config`)
+    [48..48+m_len]       canonical UTF-8 JSON KmdlManifest (with typed `config`)
     [..slab_start]       zero padding up to 64-byte boundary
     [slab_start..]       64-byte-aligned contiguous tensor slab (F16 or F32)
 
-Model-Centric Compatibility Policy:
-    This exporter follows `geode`'s evolving model architecture first. Whenever GEODE introduces
-    new tensors, feature dimensions, heads, or a new major generation, update Industrial Kerf's
-    `kerf-geode` / `kerf-kmdl` / `kerf-sim` consumers forward to match — never hold GEODE back
-    to preserve legacy `.kmdl` compatibility.
+GEODE 0006 Wire Contract:
+    - Single active revision `version = "0006"` (`GEODE_MODEL_GENERATION = 6`), JSON `manifest.config`.
+    - No legacy `geode_hyper[32]` tensor and no legacy Stage-1 momentum/GRU tensors (`mom_*`/`mem_*`).
+    - Optional `fm.*` (Transolver-3 Physics-Token Smoothed Deflation) and `mz.*` (Mori-Zwanzig
+      internal-state `z_c` passive GENERIC closure) tensor namespaces alongside Sheaf V-cycle weights.
 """
 
 from __future__ import annotations
@@ -23,25 +23,29 @@ import hashlib
 import json
 import struct
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 
-from geode.model import GeodeSolver
 from geode.spec import (
+    GEODE_AXIOM_COUNT,
     GEODE_EDGE_SCALARS,
-    GEODE_HYPER_LEN,
-    GEODE_MODEL_GENERATION,
+    GEODE_FM_NODE_FEATURES,
+    GEODE_MODEL_FAMILY,
     GEODE_MODEL_VERSION,
-    GEODE_MOM_SCALARS,
     GEODE_NODE_SCALARS,
     GEODE_NONCOMMERCIAL_LICENSE,
     GEODE_SGS_SCALARS,
+    GeodeConfig,
+    GeodeFMConfig,
+    MoriZwanzigConfig,
 )
 
 KMDL_MAGIC = b"KMDL\x02\x00\x00\x00"
 KMDL_ALIGNMENT = 64
 HEADER_BYTES = 48
+
+_LEGACY_MOM_PREFIXES: tuple[str, ...] = ("mom_enc.", "mom_head.", "mem_gate.", "mem_cand.")
 
 
 def _align_up(value: int, align: int = KMDL_ALIGNMENT) -> int:
@@ -60,7 +64,7 @@ def _compute_kmdl_sha256(manifest_json: bytes, tensor_slab: bytes) -> bytes:
 
 
 def write_kmdl(out_path: str | Path, manifest: dict[str, Any], tensors: dict[str, np.ndarray]) -> dict[str, Any]:
-    """Write a .kmdl v2 capsule of `tensors` under a `manifest`, which is given the list of where each one lies."""
+    """Write a .kmdl v2 capsule of `tensors` under a `manifest`, recording 64-byte-aligned offsets."""
     slab, specs = bytearray(), []
     for name, arr in tensors.items():
         if arr.dtype not in (np.float16, np.float32):
@@ -70,7 +74,15 @@ def write_kmdl(out_path: str | Path, manifest: dict[str, Any], tensors: dict[str
         raw = np.ascontiguousarray(arr).tobytes()
         slab.extend(b"\x00" * (_align_up(len(slab)) - len(slab)))
         label = "f16" if arr.dtype == np.float16 else "f32"
-        specs.append({"name": name, "dtype": label, "shape": [int(d) for d in arr.shape], "byte_offset": len(slab), "byte_len": len(raw)})
+        specs.append(
+            {
+                "name": name,
+                "dtype": label,
+                "shape": [int(d) for d in arr.shape],
+                "byte_offset": len(slab),
+                "byte_len": len(raw),
+            }
+        )
         slab.extend(raw)
     slab.extend(b"\x00" * (_align_up(len(slab)) - len(slab)))
     slab_bytes = bytes(slab)
@@ -81,76 +93,60 @@ def write_kmdl(out_path: str | Path, manifest: dict[str, Any], tensors: dict[str
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(blob)
-    return {"path": str(out_path), "total_bytes": len(blob), "slab_bytes": len(slab_bytes), "sha256": digest.hex(), "tensors": len(specs)}
+    return {
+        "path": str(out_path),
+        "total_bytes": len(blob),
+        "slab_bytes": len(slab_bytes),
+        "sha256": digest.hex(),
+        "tensors": len(specs),
+    }
 
 
 def export_geode_to_kmdl(
-    solver: GeodeSolver,
+    solver: Any,
     out_path: str | Path,
     model_id: str = "kerf.geode",
     version: str = GEODE_MODEL_VERSION,
     dtype: str = "f16",
+    fm_model: Optional[Any] = None,
+    mz_model: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Export trained GEODE 0002 weights to a verified, 64-byte-aligned .kmdl v2 binary capsule."""
+    """Export GEODE 0006 weights (Sheaf V-cycle + optional `fm.*` + optional `mz.*`) to `.kmdl` v2."""
     if dtype not in ("f16", "f32"):
         raise ValueError(f"Unsupported kmdl dtype '{dtype}', expected 'f16' or 'f32'")
 
     np_dtype = np.float16 if dtype == "f16" else np.float32
-    tensors = {name: param.detach().cpu().numpy().astype(np_dtype) for name, param in solver.named_parameters()}
+    tensors: dict[str, np.ndarray] = {}
 
-    # Pack full GEODE 0002 architectural hyperparameters into a compact 32-float f32 tensor
-    # (prefix-compatible with GEODE 1.x [0..10], 2.0 [10..18], 3.0 [18..26], + Tracks 11-15 [26..32]).
-    cfg = solver.cfg
-    hyper = np.array(
-        [
-            float(cfg.hidden_node),
-            float(cfg.hidden_edge),
-            float(cfg.mem_dim if cfg.use_scalar_memory else 0),
-            float(cfg.num_levels),
-            float(cfg.spd_floor),
-            float(cfg.edge_gain_max),
-            float(cfg.momentum_max_ratio),
-            1.0 if cfg.use_anisotropic_edge else 0.0,
-            float(cfg.coarse_poly_order),
-            1.0 if cfg.use_phi_gating else 0.0,
-            # GEODE 2.0 extensions [10..18]
-            1.0 if cfg.use_6dof_coarse else 0.0,
-            1.0 if cfg.use_true_sheaf else 0.0,
-            1.0 if cfg.use_smoothed_prolongation else 0.0,
-            float(cfg.prol_gain_max),
-            1.0 if cfg.use_momentum_head else 0.0,
-            1.0 if cfg.use_sgs_flux_head else 0.0,
-            float(GEODE_NODE_SCALARS),
-            float(GEODE_EDGE_SCALARS),
-            # GEODE 3.0 extensions [18..26] (Tracks 7-10)
-            1.0 if cfg.use_native_6dof_gauge else 0.0,
-            1.0 if cfg.use_anisotropic_rot_weight else 0.0,
-            1.0 if cfg.adaptive_levels else 0.0,
-            1.0 if cfg.use_continuous_rg_gain else 0.0,
-            1.0 if cfg.use_metriplectic_sgs else 0.0,
-            float(cfg.max_levels),
-            float(cfg.min_coarse_nodes),
-            float(cfg.sgs_rev_max_angle),
-            # Tracks 11-15 extensions [26..32] (GEODE 0002)
-            float(cfg.omega_max),
-            1.0 if cfg.use_aniso_tensor_sheaf else 0.0,
-            1.0 if cfg.use_galerkin_coarse else 0.0,
-            1.0 if cfg.use_multiplicative_vcycle else 0.0,
-            1.0 if cfg.use_coarsest_direct_solve else 0.0,
-            1.0 if cfg.use_residual_free_spd else 0.0,
-        ],
-        dtype=np.float32,
-    )
-    assert int(hyper.shape[0]) == GEODE_HYPER_LEN
-    tensors["geode_hyper"] = hyper
+    cfg: GeodeConfig = solver.cfg if solver is not None else GeodeConfig.nano()
+    if solver is not None:
+        for name, param in solver.named_parameters():
+            if name.startswith(_LEGACY_MOM_PREFIXES):
+                continue  # Stage-1 momentum/GRU weights are disposed in GEODE 0006
+            tensors[name] = param.detach().cpu().numpy().astype(np_dtype)
 
+    fm_cfg: Optional[GeodeFMConfig] = getattr(fm_model, "cfg", None) if fm_model is not None else cfg.fm_config
+    if fm_model is not None:
+        for name, param in fm_model.named_parameters():
+            tensors[f"fm.{name}"] = param.detach().cpu().numpy().astype(np_dtype)
+
+    mz_cfg: Optional[MoriZwanzigConfig] = getattr(mz_model, "cfg", None) if mz_model is not None else cfg.mz_config
+    if mz_model is not None:
+        for name, param in mz_model.named_parameters():
+            tensors[f"mz.{name}"] = param.detach().cpu().numpy().astype(np_dtype)
+
+    cfg_dict = cfg.to_manifest_dict()
+    cfg_dict["fm_config"] = fm_cfg.to_manifest_dict() if fm_cfg is not None else None
+    cfg_dict["mz_config"] = mz_cfg.to_manifest_dict() if mz_cfg is not None else None
+
+    total_params = sum(int(arr.size) for arr in tensors.values())
     manifest = {
         "model_id": model_id,
         "version": version,
-        "family": "geode",
+        "family": GEODE_MODEL_FAMILY,
         "slot": "variational_step",
-        "architecture": "geode",
-        "config": cfg.to_manifest_dict(),
+        "architecture": GEODE_MODEL_FAMILY,
+        "config": cfg_dict,
         "schema": {
             "inputs": [
                 {"name": "g_phys", "dtype": "f32", "dims": [-1, 3]},
@@ -164,25 +160,20 @@ def export_geode_to_kmdl(
         "max_storage_buffers": 6,
         "metadata": {
             "family": "GEODE",
-            "generation": GEODE_MODEL_VERSION,
+            "generation": version,
             "license": GEODE_NONCOMMERCIAL_LICENSE,
-            "domain_partition": "2-domain (ZeroModel + GEODE)",
-            "params": str(solver.num_parameters()),
+            "domain_partition": "5+2 (ZeroModel Exterior-GENERIC + GEODE-FM + GLINT-Physics)",
+            "params": str(total_params),
             "weight_dtype": dtype,
             "node_scalars": str(GEODE_NODE_SCALARS),
             "edge_scalars": str(GEODE_EDGE_SCALARS),
-            "mom_scalars": str(GEODE_MOM_SCALARS),
             "sgs_scalars": str(GEODE_SGS_SCALARS),
-            "equivariance": "Residual-Free Parity-Graded O(3)/SE(3)-AndersonDuffin-Galerkin-VCycle-Metriplectic-SPD",
-            "features": (
-                f"aniso_sheaf={int(cfg.use_aniso_tensor_sheaf)},galerkin={int(cfg.use_galerkin_coarse)},"
-                f"vcycle={int(cfg.use_multiplicative_vcycle)},coarsest_chol={int(cfg.use_coarsest_direct_solve)},"
-                f"res_free={int(cfg.use_residual_free_spd)},native6dof={int(cfg.use_native_6dof_gauge)},"
-                f"wrot={int(cfg.use_anisotropic_rot_weight)},rg={int(cfg.adaptive_levels)},"
-                f"rgmlp={int(cfg.use_continuous_rg_gain)},schur=1,metriplectic={int(cfg.use_metriplectic_sgs)},"
-                f"gamblet={int(cfg.use_smoothed_prolongation)},sgs={int(cfg.use_sgs_flux_head)},"
-                f"radiative_aniso=1,acoustic_flux=1,clumping=1"
-            ),
+            "fm_node_features": str(GEODE_FM_NODE_FEATURES),
+            "axiom_count": str(GEODE_AXIOM_COUNT),
+            "has_sheaf": str(int(solver is not None)),
+            "has_fm": str(int(fm_model is not None)),
+            "has_mz": str(int(mz_model is not None)),
+            "equivariance": "Residual-Free O(3)/SE(3)-Sheaf + BNN-SPD-SmoothedDeflation + MoriZwanzig-GENERIC",
         },
     }
     return write_kmdl(out_path, manifest, tensors) | {"dtype": dtype}
