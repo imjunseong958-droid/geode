@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import importlib.util
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
-from geode.export_rust_mirror import check_rust_mirror, export_rust_mirror, main, render_rust_schema
+import pytest
+
+from geode.export_rust_mirror import (
+    KERF_SCHEMA_REL_DIR,
+    check_rust_mirror,
+    default_out_dir,
+    export_rust_mirror,
+    main,
+    render_rust_schema,
+)
 from geode.spec import (
     AXIOM_DIFFUSION,
     AXIOM_ELASTICITY,
@@ -29,6 +41,8 @@ from geode.spec import (
     GeodeFMConfig,
     MoriZwanzigConfig,
 )
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_spec_presets_axioms_and_manifest_dict() -> None:
@@ -172,7 +186,66 @@ def test_rust_schema_mirror_consistency_and_check_flag(tmp_path: Path) -> None:
     assert main(["--check", "--out-dir", str(missing_dir)]) == 1
 
     # Verify torch was never imported when running in a zero-torch environment
-    import importlib.util
-
     if importlib.util.find_spec("torch") is None:
         assert "torch" not in sys.modules
+
+
+def _read_pyproject_license(pyproject_path: Path) -> str:
+    text = pyproject_path.read_text(encoding="utf-8")
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10 fallback without extra dependencies
+        match = re.search(
+            r'^\s*license\s*=\s*(?:\{\s*text\s*=\s*"([^"]+)"\s*\}|"([^"]+)")',
+            text,
+            re.MULTILINE,
+        )
+        assert match is not None, f"Could not find [project].license in {pyproject_path}"
+        return match.group(1) or match.group(2)
+    data = tomllib.loads(text)
+    license_entry = data["project"]["license"]
+    if isinstance(license_entry, dict):
+        return str(license_entry["text"])
+    return str(license_entry)
+
+
+def test_pyproject_license_matches_spec() -> None:
+    pyproject_path = REPO_ROOT / "pyproject.toml"
+    assert _read_pyproject_license(pyproject_path) == GEODE_NONCOMMERCIAL_LICENSE
+    assert "Apache-2.0" not in pyproject_path.read_text(encoding="utf-8")
+
+
+def test_kerf_repo_dir_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KERF_REPO_DIR", str(tmp_path))
+    expected_dir = tmp_path / KERF_SCHEMA_REL_DIR
+    assert default_out_dir() == expected_dir
+
+    # Missing schema under KERF_REPO_DIR must fail --check
+    assert main(["--check"]) == 1
+
+    # Export and --check without --out-dir must honor KERF_REPO_DIR
+    assert main([]) == 0
+    schema_path = expected_dir / "schema.rs"
+    assert schema_path.is_file()
+    assert main(["--check"]) == 0
+
+    # Drift must fail --check
+    schema_path.write_text(schema_path.read_text(encoding="utf-8") + "\n// drifted\n", encoding="utf-8")
+    assert main(["--check"]) == 1
+
+
+def test_sibling_industrial_kerf_rust_mirror_if_present() -> None:
+    kerf_repo = os.environ.get("KERF_REPO_DIR", "").strip()
+    if kerf_repo:
+        out_dir = Path(kerf_repo) / KERF_SCHEMA_REL_DIR
+        ok, diff = check_rust_mirror(out_dir)
+        assert ok, diff
+        assert main(["--check"]) == 0
+        return
+
+    sibling_dir = REPO_ROOT.parent / "industrial-kerf" / KERF_SCHEMA_REL_DIR
+    if not (sibling_dir / "schema.rs").is_file():
+        pytest.skip("sibling industrial-kerf checkout not present; set KERF_REPO_DIR to enforce")
+    ok, diff = check_rust_mirror(sibling_dir)
+    assert ok, diff
+    assert main(["--check", "--out-dir", str(sibling_dir)]) == 0
