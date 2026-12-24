@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "GEODE 0006: 5+2 Operator-Space Foundation Accelerator, Matrix-Free Contact & Mori-Zwanzig Closure"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = { text = "PolyForm-Noncommercial-1.0.0" }
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.11",

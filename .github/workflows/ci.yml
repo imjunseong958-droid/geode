@@ -22,8 +22,23 @@ jobs:
           python-version: "3.13"
       - name: Install pytest only
         run: python -m pip install --upgrade pip && pip install pytest
-      - name: Verify zero-torch spec and Rust schema mirror
+      - name: Verify zero-torch spec, license, and Rust schema mirror
         run: PYTHONPATH=. pytest -v tests/test_rust_mirror.py
+      - name: Verify export_rust_mirror CLI roundtrip and --check
+        run: |
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          PYTHONPATH=. python3 -m geode.export_rust_mirror --out-dir "$tmpdir"
+          PYTHONPATH=. python3 -m geode.export_rust_mirror --check --out-dir "$tmpdir"
+      - name: Verify Rust schema mirror against industrial-kerf (when present)
+        run: |
+          if [ -n "${KERF_REPO_DIR:-}" ]; then
+            PYTHONPATH=. python3 -m geode.export_rust_mirror --check
+          elif [ -f "../industrial-kerf/crates/compute/kerf-geode/src/generated/schema.rs" ]; then
+            PYTHONPATH=. python3 -m geode.export_rust_mirror --check
+          else
+            echo "Sibling industrial-kerf checkout not present; skipping cross-repo schema.rs check (set KERF_REPO_DIR to enforce)."
+          fi
 
   invariants:
     name: Invariants (Py${{ matrix.python-version }} / ${{ matrix.label }})
