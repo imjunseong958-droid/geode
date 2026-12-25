@@ -24,7 +24,7 @@ from geode.fm.deflation import (
 from geode.fm.hodge import HiptmairXuPreconditioner
 from geode.fm.transolver import GeodeFM
 from geode.fm.whitening import extract_dimensionless_node_features
-from geode.kmdl import export_geode_to_kmdl
+from geode.gmdl import export_geode_to_gmdl
 from geode.spec import (
     AXIOM_DIFFUSION,
     AXIOM_ELASTICITY,
@@ -283,8 +283,8 @@ def main() -> None:
         id_report = evaluate_fm_problems(model, eval_id, device=device)
         ood_report = evaluate_fm_problems(model, eval_ood, device=device)
         args.out.mkdir(parents=True, exist_ok=True)
-        kmdl_path = args.out / f"geode0006_fm_{args.tier}.kmdl"
-        meta = export_geode_to_kmdl(kmdl_path, fm_model=model, model_id=f"kerf.geode.fm.{args.tier}", dtype="f16")
+        gmdl_path = args.out / f"geode0006_fm_{args.tier}.gmdl"
+        meta = export_geode_to_gmdl(gmdl_path, fm_model=model, model_id=f"gauge.geode.fm.{args.tier}", dtype="f16")
         report = {
             "tier": args.tier,
             "params": model.num_parameters(),
@@ -292,7 +292,7 @@ def main() -> None:
             "final_loss": round(losses[-1], 6) if losses else None,
             "id": id_report,
             "ood": ood_report,
-            "kmdl": meta,
+            "gmdl": meta,
             "config": asdict(fm_cfg),
         }
         (args.out / f"geode0006_fm_{args.tier}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

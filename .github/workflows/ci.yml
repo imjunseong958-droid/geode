@@ -46,14 +46,14 @@ jobs:
           trap 'rm -rf "$tmpdir"' EXIT
           PYTHONPATH=. python3 -m geode.export_rust_mirror --out-dir "$tmpdir"
           PYTHONPATH=. python3 -m geode.export_rust_mirror --check --out-dir "$tmpdir"
-      - name: Verify Rust schema mirror against industrial-kerf (when present)
+      - name: Verify Rust schema mirror against gauge (when present)
         run: |
-          if [ -n "${KERF_REPO_DIR:-}" ]; then
+          if [ -n "${GAUGE_REPO_DIR:-}" ]; then
             PYTHONPATH=. python3 -m geode.export_rust_mirror --check
-          elif [ -f "../industrial-kerf/crates/compute/kerf-geode/src/generated/schema.rs" ]; then
+          elif [ -f "../gauge/crates/compute/gauge-geode/src/generated/schema.rs" ]; then
             PYTHONPATH=. python3 -m geode.export_rust_mirror --check
           else
-            echo "Sibling industrial-kerf checkout not present; skipping cross-repo schema.rs check (set KERF_REPO_DIR to enforce)."
+            echo "Sibling gauge checkout not present; skipping cross-repo schema.rs check (set GAUGE_REPO_DIR to enforce)."
           fi
 
   invariants:

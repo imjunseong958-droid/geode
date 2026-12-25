@@ -1,4 +1,4 @@
-"""GEODE 0006 Foundation Accelerator tests: whitening, DEC/Hodge-HX, Transolver-3, BNN deflation, scaling, OOD, & .kmdl."""
+"""GEODE 0006 Foundation Accelerator tests: whitening, DEC/Hodge-HX, Transolver-3, BNN deflation, scaling, OOD, & .gmdl."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from geode.fm import (
     generate_multi_axiom_dataset,
 )
 from geode.fm.train import ALL_8_AXIOMS, evaluate_fm_problems, train_geode_fm
-from geode.kmdl import export_geode_to_kmdl, verify_and_read_kmdl
+from geode.gmdl import export_geode_to_gmdl, verify_and_read_gmdl
 from geode.spec import (
     AXIOM_DIFFUSION,
     AXIOM_ELASTICITY,
@@ -241,16 +241,16 @@ def test_canonical_12ch_features_coupled_pde_3d_axioms_and_iterative_hodge():
     assert res_hx.converged and res_jac.iters >= 3 * res_hx.iters
 
 
-def test_geode0006_kmdl_roundtrip_pure_and_warm_start(tmp_path: Path):
+def test_geode0006_gmdl_roundtrip_pure_and_warm_start(tmp_path: Path):
     from geode.spec import GEODE_MZ_TENSOR_NAMES
 
     fm = GeodeFM(GeodeFMConfig.small()).eval()
     mz = MoriZwanzigClosure(MoriZwanzigConfig.default_closure(), include_potential=False).eval()
 
     # 1. Pure GEODE 0006 capsule (fm.* + canonical 6 velocity-memory mz.*, zero legacy Sheaf tensors)
-    pure_path = tmp_path / "geode0006_pure.kmdl"
-    meta_pure = export_geode_to_kmdl(pure_path, fm_model=fm, mz_model=mz, model_id="kerf.geode.nano", dtype="f16")
-    man_p, ten_p, sha_p = verify_and_read_kmdl(pure_path)
+    pure_path = tmp_path / "geode0006_pure.gmdl"
+    meta_pure = export_geode_to_gmdl(pure_path, fm_model=fm, mz_model=mz, model_id="gauge.geode.nano", dtype="f16")
+    man_p, ten_p, sha_p = verify_and_read_gmdl(pure_path)
     assert sha_p == meta_pure["sha256"]
     assert man_p["version"] == GEODE_MODEL_VERSION == "0006"
     assert man_p["family"] == "geode"
@@ -274,9 +274,9 @@ def test_geode0006_kmdl_roundtrip_pure_and_warm_start(tmp_path: Path):
     v_out, u0_out = fm_warm(x_test, AXIOM_POISSON)
     assert v_out.shape == (10, fm_warm_cfg.rank) and u0_out.shape == (10,)
 
-    warm_path = tmp_path / "geode0006_warm.kmdl"
-    meta_w = export_geode_to_kmdl(warm_path, fm_model=fm_warm, model_id="kerf.geode.0006.warm", dtype="f16")
-    man_w, ten_w, sha_w = verify_and_read_kmdl(warm_path)
+    warm_path = tmp_path / "geode0006_warm.gmdl"
+    meta_w = export_geode_to_gmdl(warm_path, fm_model=fm_warm, model_id="gauge.geode.0006.warm", dtype="f16")
+    man_w, ten_w, sha_w = verify_and_read_gmdl(warm_path)
     assert sha_w == meta_w["sha256"]
     assert man_w["config"]["fm_config"]["use_warm_start"] is True
     assert man_w["metadata"]["has_fm"] == "1"

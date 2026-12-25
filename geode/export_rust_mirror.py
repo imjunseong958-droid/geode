@@ -1,9 +1,9 @@
-"""Generate and check Industrial Kerf's pure GEODE 0006 Rust schema (`schema.rs`).
+"""Generate and check GAUGE's pure GEODE 0006 Rust schema (`schema.rs`).
 
 Model-Centric Staging (Futamura 1st Projection):
     `geode.spec` is the architectural source of truth for GEODE 0006. Running:
 
-        python3 -m geode.export_rust_mirror --out-dir ../industrial-kerf/crates/compute/kerf-geode/src/generated
+        python3 -m geode.export_rust_mirror --out-dir ../gauge/crates/compute/gauge-geode/src/generated
 
     regenerates `schema.rs` with identical dimensions, canonical 8-axiom bitmask constants,
     canonical 6-tensor `mz.*` names, and serde-backed `GeodeConfig` / `GeodeFMConfig` /
@@ -41,16 +41,22 @@ from geode.spec import (
     MoriZwanzigConfig,
 )
 
-KERF_SCHEMA_REL_DIR = Path("crates/compute/kerf-geode/src/generated")
-DEFAULT_OUT_DIR = f"../industrial-kerf/{KERF_SCHEMA_REL_DIR.as_posix()}"
+GAUGE_SCHEMA_REL_DIR = Path("crates/compute/gauge-geode/src/generated")
+DEFAULT_OUT_DIR = f"../gauge/{GAUGE_SCHEMA_REL_DIR.as_posix()}"
 
 
 def default_out_dir() -> Path:
-    """Resolve the default Rust schema output directory, honoring `KERF_REPO_DIR` when set."""
-    kerf_repo = os.environ.get("KERF_REPO_DIR", "").strip()
-    if kerf_repo:
-        return Path(kerf_repo) / KERF_SCHEMA_REL_DIR
-    return Path(DEFAULT_OUT_DIR)
+    """Resolve the default Rust schema output directory, honoring `GAUGE_REPO_DIR` when set."""
+    gauge_repo = os.environ.get("GAUGE_REPO_DIR", "").strip()
+    if gauge_repo:
+        return Path(gauge_repo) / GAUGE_SCHEMA_REL_DIR
+    primary = Path(DEFAULT_OUT_DIR)
+    if primary.exists():
+        return primary
+    legacy = Path("../industrial-kerf") / GAUGE_SCHEMA_REL_DIR
+    if legacy.exists():
+        return legacy
+    return primary
 
 
 def _rust_val(v: object) -> str:
@@ -95,7 +101,7 @@ def _mz_preset_body(cfg: MoriZwanzigConfig, indent: str = "        ") -> str:
 
 
 def render_rust_schema() -> str:
-    """Render pure GEODE 0006 `crates/compute/kerf-geode/src/generated/schema.rs`."""
+    """Render pure GEODE 0006 `crates/compute/gauge-geode/src/generated/schema.rs`."""
     fm_s = GeodeFMConfig.small()
     fm_m = GeodeFMConfig.medium()
     fm_l = GeodeFMConfig.large()
@@ -192,7 +198,7 @@ impl MoriZwanzigConfig {{
     }}
 }}
 
-/// Typed GEODE {GEODE_MODEL_VERSION} configuration deserialized directly from `.kmdl` JSON `manifest.config`.
+/// Typed GEODE {GEODE_MODEL_VERSION} configuration deserialized directly from `.gmdl` JSON `manifest.config`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeodeConfig {{
@@ -277,8 +283,8 @@ def main(argv: list[str] | None = None) -> int:
         "--out-dir",
         default=None,
         help=(
-            f"Output directory for schema.rs (default: $KERF_REPO_DIR/{KERF_SCHEMA_REL_DIR.as_posix()} "
-            f"when KERF_REPO_DIR is set, else {DEFAULT_OUT_DIR})"
+            f"Output directory for schema.rs (default: $GAUGE_REPO_DIR/{GAUGE_SCHEMA_REL_DIR.as_posix()} "
+            f"when GAUGE_REPO_DIR is set, else {DEFAULT_OUT_DIR})"
         ),
     )
     parser.add_argument(

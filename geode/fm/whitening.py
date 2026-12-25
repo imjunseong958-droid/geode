@@ -114,7 +114,7 @@ def extract_dimensionless_node_features(
 ) -> Tensor:
     """Extract canonical translation- & scale-invariant `(N, GEODE_FM_NODE_FEATURES=12)` node features.
 
-    Canonical 12-channel contract (matched byte-for-byte with Rust `kerf-sim::accel::DimensionlessOperatorSpec`):
+    Canonical 12-channel contract (matched byte-for-byte with Rust `gauge-sim::accel::DimensionlessOperatorSpec`):
         [0..3]  bbox-normalized coords `2*(c - c_min)/span - 1` when `span >= 1e-9`, else `0.0`
                 (zero-padded to 3D for 2D grids; translation/scale invariant, not O(3) rotation-invariant)
         [3]     `clamp(log10(max(D_ii, 1e-18) / max(median_free_D, 1e-18)), -8, 8) / 8.0`
