@@ -9,7 +9,7 @@ dynamical closure on `(q_c, p_c, z_c)` over any undirected graph edge set `E = {
     dp_c/dt = -grad U(q_c) - B^T Q_z z_c - R_p M_c^{-1} p_c
     dz_c/dt =  B M_c^{-1} p_c + (J_z - R_z) Q_z z_c
 
-Canonical fixed-shape `.kmdl` tensors (strictly independent of node count `N` and graph topology):
+Canonical fixed-shape `.gmdl` tensors (strictly independent of node count `N` and graph topology):
     - `mz.L_Q_raw`  `[dz, dz]` -> `L_Q = tril(L_Q_raw)`, `Q_z = L_Q L_Q^T + spd_floor * I > 0`
     - `mz.A_J`      `[dz, dz]` -> `J_z = A_J - A_J^T = -J_z^T` (reversible memory precession)
     - `mz.L_Rz_raw` `[dz, dz]` -> `L_Rz = tril(L_Rz_raw)`, `R_z = L_Rz L_Rz^T + diss_floor * I >= 0`
@@ -144,7 +144,7 @@ class MoriZwanzigClosure(nn.Module):
             self.register_parameter("raw_k2_nl", None)
 
     def canonical_tensors(self) -> dict[str, Tensor]:
-        """Return the exact 6 fixed-shape canonical GEODE 0006 `mz.*` `.kmdl` tensors."""
+        """Return the exact 6 fixed-shape canonical GEODE 0006 `mz.*` `.gmdl` tensors."""
         return {
             "mz.L_Q_raw": self.L_Q_raw,
             "mz.A_J": self.A_J,

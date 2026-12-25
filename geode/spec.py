@@ -1,10 +1,10 @@
 """Pure-Python (zero-torch) GEODE 0006 architectural specification — Single Source of Truth.
 
 Versioning policy: GEODE uses 4-digit zero-padded sequential revisions; GEODE `0006` is the active
-5+2 revision (`ZeroModel` Exterior-GENERIC + `GEODE` + `GLINT`), mirrored to Industrial Kerf via
+5+2 revision (`ZeroModel` Exterior-GENERIC + `GEODE` + `GLINT`), mirrored to GAUGE via
 `python3 -m geode.export_rust_mirror`.
 
-Both the PyTorch implementation (`geode.fm`, `geode.closure`, `geode.kmdl`) and the Industrial Kerf
+Both the PyTorch implementation (`geode.fm`, `geode.closure`, `geode.gmdl`) and the GAUGE
 Rust mirror code generator (`geode.export_rust_mirror`) read all dimensions, 8-axiom bitmasks,
 `GeodeConfig`, `GeodeFMConfig`, `MoriZwanzigConfig`, and presets from this file so Python and Rust
 never drift apart.
@@ -20,7 +20,7 @@ GEODE_MODEL_GENERATION = 6  # GEODE 0006: 5+2 Operator-Space Foundation Deflatio
 GEODE_MODEL_VERSION = f"{GEODE_MODEL_GENERATION:04d}"
 GEODE_NONCOMMERCIAL_LICENSE = "PolyForm-Noncommercial-1.0.0"
 
-# Canonical 8-Axiom u16 bitmask (shared identically with `kerf-sim` & `kerf-geode`).
+# Canonical 8-Axiom u16 bitmask (shared identically with `gauge-sim` & `gauge-geode`).
 # Coupled Dirac-port systems combine axioms via bitwise OR (e.g. Chip P|D|E = 0x0016).
 AXIOM_TRANSPORT = 0x0001   # T: Advection / hyperbolic transport
 AXIOM_DIFFUSION = 0x0002   # D: Transient heat / diffusion
@@ -141,7 +141,7 @@ class GeodeConfig:
         )
 
     def to_manifest_dict(self) -> dict[str, Any]:
-        """Serialize canonical GEODE 0006 typed config for `.kmdl` JSON `manifest.config`."""
+        """Serialize canonical GEODE 0006 typed config for `.gmdl` JSON `manifest.config`."""
         data = asdict(self)
         data["generation"] = GEODE_MODEL_GENERATION
         data["fm_node_features"] = GEODE_FM_NODE_FEATURES
