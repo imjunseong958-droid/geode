@@ -9,3 +9,5 @@ outputs/
 *.kmdl
 .venv/
 .DS_Store
+lean/.lake/
+

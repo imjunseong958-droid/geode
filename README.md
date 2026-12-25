@@ -23,6 +23,9 @@ It consists of four mathematically certified components:
 ```bash
 pip install -e ".[dev]"
 pytest -v tests/test_rust_mirror.py tests/test_contact.py tests/test_geode0006_fm.py tests/test_mori_zwanzig.py
+
+# Machine-checked Lean 4 proofs & kernel axiom audit (0 sorry, 0 custom axioms)
+(cd lean && lake build && lake test)
 ```
 
 ### 2. Sync & Check Industrial Kerf Rust Mirror (Zero-Torch)
