@@ -41,4 +41,18 @@ python3 -m geode.export_rust_mirror --check --out-dir ../gauge/crates/compute/ga
 python3 -m geode.fm.train --tier small --all-axioms --grid-n 16 --steps 300 --out outputs/geode0006
 ```
 
-On Kaggle, import [notebooks/geode0006_kaggle_t4x2.ipynb](notebooks/geode0006_kaggle_t4x2.ipynb) with **Accelerator: `GPU T4 x2`** and **Internet: `ON`**.
+### 4. Kaggle Console One-Command (`GPU T4 x2`, no `.ipynb` needed)
+
+With **Accelerator: `GPU T4 x2`**, **Internet: `ON`**, and a read-only GitHub token in **Add-ons → Secrets → `GITHUB_TOKEN`**, run one line directly in a Kaggle code cell or IPython Console:
+
+```bash
+!python3 -c 'import os,urllib.request as u;t=(os.getenv("GITHUB_TOKEN") or __import__("kaggle_secrets").UserSecretsClient().get_secret("GITHUB_TOKEN")).strip();exec(u.urlopen(u.Request("https://raw.githubusercontent.com/imjunseong958-droid/geode/main/kaggle_run.py",headers={"Authorization":f"Bearer {t}"})).read())'
+```
+
+Or from a Kaggle Bash Terminal (`GITHUB_TOKEN` exported):
+
+```bash
+curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://raw.githubusercontent.com/imjunseong958-droid/geode/main/kaggle_run.py | python3 -
+```
+
+Pass any flags directly at the end (for example `--branch <pr-branch> --preset kaggle-fast --tiers small:200,medium:300`). Once installed in the session, re-run directly with `geode kaggle [options]` (or `python -m geode.kaggle [options]`). It runs invariant tests, trains the 8-axiom scaling ladder (`S -> M -> L`) across both T4 GPUs via DDP, runs zero-shot transfer & AL-SSN contact benchmarks, certifies Mori–Zwanzig passivity, exports pure GEODE `0006` `.gmdl` capsules (`fm.* + mz.*`), and writes `kaggle_summary.json` under `/kaggle/working/geode`.

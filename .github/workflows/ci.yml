@@ -85,4 +85,4 @@ jobs:
         env:
           OMP_NUM_THREADS: "2"
           MKL_NUM_THREADS: "2"
-        run: pytest -v --tb=short tests/test_rust_mirror.py tests/test_contact.py tests/test_geode0006_fm.py tests/test_mori_zwanzig.py
+        run: pytest -v --tb=short tests/test_rust_mirror.py tests/test_contact.py tests/test_geode0006_fm.py tests/test_mori_zwanzig.py tests/test_kaggle.py

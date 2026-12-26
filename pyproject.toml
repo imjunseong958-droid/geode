@@ -20,6 +20,9 @@ dev = [
     "pytest>=8.0",
 ]
 
+[project.scripts]
+geode = "geode.cli:cli_main"
+
 [tool.setuptools.packages.find]
 include = ["geode*"]
 
