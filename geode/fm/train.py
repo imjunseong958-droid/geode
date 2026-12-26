@@ -239,7 +239,7 @@ def evaluate_fm_problems(
     }
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Train and evaluate GEODE 0006 multi-axiom Foundation Model")
     parser.add_argument("--tier", choices=("small", "medium", "large"), default="small")
     parser.add_argument("--all-axioms", action="store_true", help="Train on all 8 canonical axioms (T,D,P,W,E,S,M,R)")
@@ -249,7 +249,7 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--lr", type=float, default=3e-3)
     parser.add_argument("--out", type=Path, default=Path("outputs/geode0006"))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # Optional torchrun DDP initialization (e.g. Kaggle T4 x2)
     rank = int(os.environ.get("RANK", "0"))
